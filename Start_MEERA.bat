@@ -47,45 +47,36 @@ echo [MEERA] Checking and installing dependencies...
 
 set "PUPPETEER_SKIP_DOWNLOAD="
 call npm install >> "%LOG_FILE%" 2>&1
-if errorlevel 1 (
-  echo [MEERA] Initial npm install failed. Running SETUP_GUIDE.md recovery...
-  echo [%DATE% %TIME%] Initial npm install failed. Running EBUSY & Puppeteer recovery...>> "%LOG_FILE%"
+if not errorlevel 1 goto :INSTALL_OK
 
-  call :CLEAN_MEERA_LOCKS
+echo [MEERA] Initial npm install failed. Running SETUP_GUIDE.md recovery...
+echo [%DATE% %TIME%] Initial npm install failed. Running EBUSY and Puppeteer recovery...>> "%LOG_FILE%"
 
-  set "PUPPETEER_SKIP_DOWNLOAD=true"
-  call npm install >> "%LOG_FILE%" 2>&1
-  if errorlevel 1 (
-    echo [MEERA] Retrying npm install after lock cleanup...
-    timeout /t 2 /nobreak >nul
-    call npm install >> "%LOG_FILE%" 2>&1
-  )
+call :CLEAN_MEERA_LOCKS
 
-  echo [MEERA] Installing Chrome browser for Puppeteer (SETUP_GUIDE.md)...
-  call npx puppeteer browsers install chrome >> "%LOG_FILE%" 2>&1
-  call npm install >> "%LOG_FILE%" 2>&1
-  if errorlevel 1 (
-    echo [MEERA] Setup failed. See %LOG_FILE% for details.
-    echo [%DATE% %TIME%] Final npm install failed.>> "%LOG_FILE%"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('MEERA dependency installation failed. Check log: %LOG_FILE%', 'MEERA Setup Error', 'OK', 'Error')" >nul 2>&1
-    start "" notepad.exe "%LOG_FILE%"
-    exit /b 1
-  )
-)
+set "PUPPETEER_SKIP_DOWNLOAD=true"
+call npm install >> "%LOG_FILE%" 2>&1
+if not errorlevel 1 goto :PUPPETEER_CHROME
 
-if not exist "%APP_DIR%\dist\server.cjs" (
-  echo [MEERA] Building server bundle...
-  echo [%DATE% %TIME%] Building dist\server.cjs...>> "%LOG_FILE%"
-  call npm run build >> "%LOG_FILE%" 2>&1
-  if errorlevel 1 (
-    echo [MEERA] Build failed. See %LOG_FILE% for details.
-    echo [%DATE% %TIME%] npm run build failed.>> "%LOG_FILE%"
-    powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('MEERA build failed. Check log: %LOG_FILE%', 'MEERA Build Error', 'OK', 'Error')" >nul 2>&1
-    start "" notepad.exe "%LOG_FILE%"
-    exit /b 1
-  )
-)
+echo [MEERA] Retrying npm install after lock cleanup...
+timeout /t 2 /nobreak >nul
+call npm install >> "%LOG_FILE%" 2>&1
 
+:PUPPETEER_CHROME
+echo [MEERA] Installing Chrome browser for Puppeteer per SETUP_GUIDE.md...
+call npx puppeteer browsers install chrome >> "%LOG_FILE%" 2>&1
+call npm install >> "%LOG_FILE%" 2>&1
+if errorlevel 1 goto :INSTALL_FAILED
+
+:INSTALL_OK
+if exist "%APP_DIR%\dist\server.cjs" goto :BUILD_OK
+
+echo [MEERA] Building server bundle...
+echo [%DATE% %TIME%] Building dist\server.cjs...>> "%LOG_FILE%"
+call npm run build >> "%LOG_FILE%" 2>&1
+if errorlevel 1 goto :BUILD_FAILED
+
+:BUILD_OK
 call :WRITE_HASH
 echo [%DATE% %TIME%] Setup and build verified successfully.>> "%LOG_FILE%"
 
@@ -96,6 +87,20 @@ if not exist "%APP_DIR%\dist\server.cjs" (
 set "ELECTRON_RUN_AS_NODE="
 start "" "%APP_DIR%\node_modules\electron\dist\electron.exe" "%APP_DIR%\electron\main.cjs"
 exit /b 0
+
+:INSTALL_FAILED
+echo [MEERA] Setup failed. See %LOG_FILE% for details.
+echo [%DATE% %TIME%] Final npm install failed.>> "%LOG_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('MEERA dependency installation failed. Check log: ' + $env:LOG_FILE, 'MEERA Setup Error', 'OK', 'Error')" >nul 2>&1
+start "" notepad.exe "%LOG_FILE%"
+exit /b 1
+
+:BUILD_FAILED
+echo [MEERA] Build failed. See %LOG_FILE% for details.
+echo [%DATE% %TIME%] npm run build failed.>> "%LOG_FILE%"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Add-Type -AssemblyName PresentationFramework; [System.Windows.MessageBox]::Show('MEERA build failed. Check log: ' + $env:LOG_FILE, 'MEERA Build Error', 'OK', 'Error')" >nul 2>&1
+start "" notepad.exe "%LOG_FILE%"
+exit /b 1
 
 :CHECK_READY
 set "NEEDS_SETUP=0"
