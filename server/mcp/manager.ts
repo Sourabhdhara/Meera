@@ -15,6 +15,7 @@ export class McpManager {
   private pending = new Map<string, Pending>();
   private manuallyStopped = new Set<string>();
   private remoteUrls = new Map<string, string>();
+  private inFlightStarts = new Map<string, Promise<any>>();
   private sequence = 0;
   private toolMapping = new Map<string, { server: string; original: string }>();
 
@@ -59,15 +60,13 @@ export class McpManager {
     return this.configs;
   }
 
-  private async rpc(id: string, method: string, params: any = {}) {
+  private async rpc(id: string, method: string, params: any = {}, timeoutMs: number = 300000) {
     const child = this.processes.get(id); if (!child) throw new Error(`MCP server '${id}' is not running.`);
     const requestId = String(++this.sequence);
     return new Promise<any>((resolve, reject) => {
       this.pending.set(`${id}:${requestId}`, { resolve, reject });
       child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }) + "\n");
-      // Media uploads can legitimately take longer than ordinary MCP calls.
-      // Keep the process alive and allow WhatsApp up to two minutes to finish.
-      setTimeout(() => { if (this.pending.delete(`${id}:${requestId}`)) reject(new Error(`MCP request timed out: ${method}`)); }, 300000);
+      setTimeout(() => { if (this.pending.delete(`${id}:${requestId}`)) reject(new Error(`MCP request timed out: ${method}`)); }, timeoutMs);
     });
   }
 
@@ -186,7 +185,16 @@ export class McpManager {
     if (config.enabled === false) return { running: false, disabled: true, message: `MCP server '${id}' is disabled in mcp-servers.json.` };
     this.manuallyStopped.delete(id);
     if (this.processes.has(id)) return { running: true };
-    const tools = await this.connect(config);
+    const existingStart = this.inFlightStarts.get(id);
+    if (existingStart) {
+      const tools = await existingStart;
+      return { running: this.processes.has(id), tools };
+    }
+    const startPromise = this.connect(config).finally(() => {
+      this.inFlightStarts.delete(id);
+    });
+    this.inFlightStarts.set(id, startPromise);
+    const tools = await startPromise;
     return { running: this.processes.has(id), tools };
   }
 
@@ -219,7 +227,11 @@ export class McpManager {
     const enabledConfigs = this.configs.filter((s) => s.enabled !== false);
     const results = await Promise.allSettled(
       enabledConfigs.map(async (config) => {
-        const serverTools = await this.connect(config);
+        const res = await this.start(config.id);
+        let serverTools = Array.isArray(res?.tools) ? res.tools : [];
+        if (serverTools.length === 0 && this.processes.has(config.id)) {
+          serverTools = (await this.rpc(config.id, "tools/list"))?.tools || [];
+        }
         const mapped = serverTools.map((t: any) => {
           const geminiName = `mcp_${config.id}_${t.name}`.replace(/[^a-zA-Z0-9_]/g, "_");
           this.toolMapping.set(geminiName, { server: config.id, original: t.name });
@@ -328,8 +340,9 @@ export class McpManager {
     // Do not restart the MCP for a tool-level error. Invalid file paths,
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
+    const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload"))) ? 120000 : 22000;
     return this.remoteUrls.has(id)
       ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })
-      : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs });
+      : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs }, callTimeoutMs);
   }
 }

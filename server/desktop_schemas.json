@@ -1,6 +1,6 @@
 [{
     "name": "get_current_time",
-    "description": "Returns the authoritative current local date and time from this computer. Use this whenever the user asks for the current time or date; do not guess. Default timezone is Asia/Kolkata (IST).",
+    "description": "Returns the authoritative current local date and time from this computer. STRICT: ONLY call this tool when the user explicitly asks for the current time, clock, or date (or a date-bounded search like 'today'). NEVER call it on brief acknowledgments or ambiguous single-word interjections in any language. Default timezone is Asia/Kolkata (IST).",
     "parameters": { "type": "OBJECT", "properties": { "timezone": { "type": "STRING" } } }
   },
   {

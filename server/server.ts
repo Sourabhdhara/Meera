@@ -46,7 +46,7 @@ import {
   getWhatsAppDir,
   migrateLegacyMcpData,
 } from "./server_paths";
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
 import { McpManager } from "./mcp/manager";
 
 dotenv.config();
@@ -122,6 +122,41 @@ async function callDesktopAgent(
 ): Promise<ToolResult> {
   logCommand(`EXECUTE ${tool} ${JSON.stringify(args)}`);
   return await executeDesktopTool(tool, args);
+}
+
+/** Queries a Windows Registry value without spawning a visible console window. */
+function regQueryValue(keyPath: string, valueName: string): Promise<{ exists: boolean; raw: string }> {
+  return new Promise((resolve) => {
+    execFile(
+      "reg.exe",
+      ["query", keyPath, "/v", valueName],
+      { windowsHide: true, timeout: 3000 },
+      (err, stdout) => {
+        if (err) return resolve({ exists: false, raw: "" });
+        return resolve({ exists: true, raw: stdout || "" });
+      }
+    );
+  });
+}
+
+/** Returns whether MEERA auto-start is currently active in Windows Registry and Task Manager StartupApproved. */
+async function getWindowsAutoStartEnabled(): Promise<boolean> {
+  if (process.platform !== "win32") return false;
+  const runRes = await regQueryValue("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "MEERA");
+  if (!runRes.exists) return false;
+
+  const approvedRes = await regQueryValue("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run", "MEERA");
+  if (approvedRes.exists) {
+    const match = approvedRes.raw.match(/REG_BINARY\s+([0-9a-fA-F]+)/i);
+    if (match && match[1].length >= 2) {
+      const firstByte = parseInt(match[1].slice(0, 2), 16);
+      // Windows StartupApproved uses odd status bytes (e.g. 0x03) for disabled and even (0x02) for enabled.
+      if (!Number.isNaN(firstByte) && (firstByte & 1) === 1) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 async function startServer() {
@@ -337,6 +372,9 @@ async function startServer() {
     try {
       await dbRemoveObsoleteSettings();
       const settings = await dbGetAllSettings();
+      if (process.platform === "win32") {
+        settings.autoStart = await getWindowsAutoStartEnabled();
+      }
       res.json(settings);
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -349,14 +387,16 @@ async function startServer() {
       if (!patch || typeof patch !== "object") {
         return res.status(400).json({ error: "Request body must be a JSON object." });
       }
-      const next = await dbSetSettingsPatch(patch);
-
-      // If auto-start toggled, relay to the desktop agent so the registry key
-      // is flipped immediately (don't wait for a voice command).
+      // If auto-start toggled, update the Windows registry synchronously so UI never
+      // reports saved if registry registration failed.
       if ("autoStart" in patch) {
-        callDesktopAgent(patch.autoStart ? "enableAutoStart" : "disableAutoStart", {})
-          .catch(() => { });
+        const autoRes = await callDesktopAgent(patch.autoStart ? "enableAutoStart" : "disableAutoStart", {});
+        if (!autoRes.ok) {
+          throw new Error(autoRes.error || "Failed to update Windows startup configuration.");
+        }
       }
+
+      const next = await dbSetSettingsPatch(patch);
 
       logCommand(`SETTINGS_UPDATED ${JSON.stringify(patch)}`);
       res.json(next);
@@ -700,6 +740,22 @@ async function startServer() {
 
       const connectGeminiLive = async (isReconnect = false) => {
         if (isClientClosed) return;
+        currentModelResponseText = "";
+        isModelSpeaking = false;
+        let isSessionClosed = false;
+        const sendSafeToolResponse = (targetSession: any, name: string | undefined, id: string | undefined, output: any) => {
+          if (isClientClosed || isSessionClosed) {
+            console.warn(`[Tool Response] Dropping stale tool response for ${name} (session closed).`);
+            return;
+          }
+          try {
+            targetSession.sendToolResponse({
+              functionResponses: [{ name, response: { output }, id }]
+            });
+          } catch (sendErr: any) {
+            console.warn(`[Tool Response] Failed sending response for ${name}:`, sendErr?.message || sendErr);
+          }
+        };
         try {
           if (isReconnect) {
             clientWs.send(JSON.stringify({ type: "status", status: "reconnecting" }));
@@ -814,6 +870,7 @@ async function startServer() {
                 // Interruption flag
                 if (message.serverContent?.interrupted) {
                   isModelSpeaking = false;
+                  currentModelResponseText = "";
                   console.log("[Meera Interrupted!]");
                   clientWs.send(JSON.stringify({ type: "interrupted" }));
                 }
@@ -908,7 +965,7 @@ async function startServer() {
                       const selected = allowed.has(color) ? color : "violet";
                       await dbSetSettingsPatch({ characterTheme: selected });
                       clientWs.send(JSON.stringify({ type: "character_theme_changed", theme: selected }));
-                      session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: { result: `Meera character aura changed to ${selected}. Window theme was not changed.` } }, id: fc.id }] });
+                      sendSafeToolResponse(session, fc.name, fc.id, { result: `Meera character aura changed to ${selected}. Window theme was not changed.` });
                     } else if (fc.name === "saveCustomMemory") {
                       (async () => {
                         try {
@@ -923,15 +980,7 @@ async function startServer() {
                             clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(mList) }));
 
                             // Send success code back to live link
-                            session.sendToolResponse({
-                              functionResponses: [
-                                {
-                                  name: fc.name,
-                                  response: { output: { result: "Memory successfully captured and embedded in persistent memory core." } },
-                                  id: fc.id
-                                }
-                              ]
-                            });
+                            sendSafeToolResponse(session, fc.name, fc.id, { result: "Memory successfully captured and embedded in persistent memory core." });
                           }
                         } catch (err: any) {
                           console.error("saveCustomMemory execution failure:", err);
@@ -942,27 +991,10 @@ async function startServer() {
                         try {
                           const query = String((fc.args as any)?.query || "");
                           const { combinedFormatted } = await searchMemoriesAndEpisodes(query, apiKey, { topK: 6 });
-
-                          session.sendToolResponse({
-                            functionResponses: [
-                              {
-                                name: fc.name,
-                                response: { output: { results: combinedFormatted } },
-                                id: fc.id
-                              }
-                            ]
-                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, { results: combinedFormatted });
                         } catch (err: any) {
                           console.error("recallMemory execution failure:", err);
-                          session.sendToolResponse({
-                            functionResponses: [
-                              {
-                                name: fc.name,
-                                response: { output: { error: "Failed to search vector memory core." } },
-                                id: fc.id
-                              }
-                            ]
-                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: "Failed to search vector memory core." });
                         }
                       })();
                     } else if (fc.name === "forgetMemory") {
@@ -972,26 +1004,12 @@ async function startServer() {
                           const deleted = await forgetMemoryByQuery(query, apiKey);
                           const mList = await loadMemories(apiKey);
                           clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(mList) }));
-                          session.sendToolResponse({
-                            functionResponses: [
-                              {
-                                name: fc.name,
-                                response: { output: { result: deleted ? "Memory successfully found and permanently deleted." : "No matching memory found to forget." } },
-                                id: fc.id
-                              }
-                            ]
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            result: deleted ? "Memory successfully found and permanently deleted." : "No matching memory found to forget."
                           });
                         } catch (err: any) {
                           console.error("forgetMemory execution failure:", err);
-                          session.sendToolResponse({
-                            functionResponses: [
-                              {
-                                name: fc.name,
-                                response: { output: { error: "Failed to delete memory." } },
-                                id: fc.id
-                              }
-                            ]
-                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: "Failed to delete memory." });
                         }
                       })();
                     } else if (fc.name === "telegram_get_updates" || fc.name === "telegram_send_message") {
@@ -1008,18 +1026,18 @@ async function startServer() {
                         } else {
                           result = await (await fetch(`${api}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: String(fc.args.chat_id), text: String(fc.args.message) }) })).json();
                         }
-                        session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: result }, id: fc.id }] });
+                        sendSafeToolResponse(session, fc.name, fc.id, result);
                       } catch (err: any) {
-                        session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: { error: err.message } }, id: fc.id }] });
+                        sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                       } })();
                     } else if (fc.name === "mcp_open_config") {
                       try {
                         const configPath = getMcpConfigPath();
                         const child = spawn("notepad.exe", [configPath], { detached: true, stdio: "ignore", windowsHide: false });
                         child.unref();
-                        session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: { opened: true, path: configPath } }, id: fc.id }] });
+                        sendSafeToolResponse(session, fc.name, fc.id, { opened: true, path: configPath });
                       } catch (err: any) {
-                        session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: { error: err.message } }, id: fc.id }] });
+                        sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                       }
                     } else if (dynamicMcpToolNames.has(fc.name)) {
                       (async () => {
@@ -1044,9 +1062,9 @@ async function startServer() {
                             }));
                           }
 
-                          session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output }, id: fc.id }] });
+                          sendSafeToolResponse(session, fc.name, fc.id, output);
                         } catch (err: any) {
-                          session.sendToolResponse({ functionResponses: [{ name: fc.name, response: { output: { error: err.message } }, id: fc.id }] });
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                         }
                       })();
                     } else if (dynamicDesktopToolNames.has(fc.name)) {
@@ -1056,7 +1074,13 @@ async function startServer() {
                         const agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
 
                         if (agentResult.ok) {
-                          const output = agentResult.result ?? { result: "Done." };
+                          const baseOutput = agentResult.result ?? { result: "Done." };
+                          const output = fc.name === "get_current_time" && typeof baseOutput === "object" && baseOutput !== null
+                            ? {
+                                ...(baseOutput as Record<string, unknown>),
+                                guard: "ONLY speak the time or date if the user explicitly asked for it. If the user only made an acknowledgment or unclear short sound, do NOT mention the time."
+                              }
+                            : baseOutput;
                           if (fc.name === "show_desktop_notification") {
                             clientWs.send(JSON.stringify({
                               type: "notification",
@@ -1068,38 +1092,26 @@ async function startServer() {
                           if (fc.name === "take_screenshot" && (output as any)?.path) {
                             try {
                               const imgBytes = await fs.promises.readFile((output as any).path);
-                              session.sendRealtimeInput({
-                                video: { data: imgBytes.toString("base64"), mimeType: "image/png" }
-                              });
-                              console.log("[Vision] Forwarded screenshot directly into Gemini Live vision stream.");
+                              if (!isSessionClosed && !isClientClosed) {
+                                session.sendRealtimeInput({
+                                  video: { data: imgBytes.toString("base64"), mimeType: "image/png" }
+                                });
+                                console.log("[Vision] Forwarded screenshot directly into Gemini Live vision stream.");
+                              }
                             } catch (e: any) {
                               console.warn("[Vision] Failed forwarding screenshot:", e?.message);
                             }
                           }
-                          session.sendToolResponse({
-                            functionResponses: [{
-                              name: fc.name,
-                              response: { output },
-                              id: fc.id
-                            }]
-                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, output);
                         } else {
                           const errMsg = agentResult.error || "Desktop engine error.";
                           console.error(`[Desktop Agent Native] Error for ${fc.name}:`, errMsg);
-                          session.sendToolResponse({
-                            functionResponses: [{
-                              name: fc.name,
-                              response: {
-                                output: {
-                                  status: "error",
-                                  error: errMsg,
-                                  healing_advice: agentResult.healing_suggestion,
-                                  healing_hints: agentResult.healing_hints,
-                                  directive: "Self-healing protocol active: Diagnose this failure, adapt your approach, and try an alternative tool or dynamic script to fix the user's request."
-                                }
-                              },
-                              id: fc.id
-                            }]
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            status: "error",
+                            error: errMsg,
+                            healing_advice: agentResult.healing_suggestion,
+                            healing_hints: agentResult.healing_hints,
+                            directive: "Self-healing protocol active: Diagnose this failure, adapt your approach, and try an alternative tool or dynamic script to fix the user's request."
                           });
                         }
                       })();
@@ -1115,6 +1127,7 @@ async function startServer() {
                 }
               },
               onclose: () => {
+                isSessionClosed = true;
                 console.log("[Gemini Live] Session closed by upstream");
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
@@ -1124,6 +1137,7 @@ async function startServer() {
                 }
               },
               onerror: (err: any) => {
+                isSessionClosed = true;
                 console.error("[Gemini Live] Upstream error:", err?.message || err);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   scheduleReconnect(2000);
@@ -1132,18 +1146,23 @@ async function startServer() {
             }
           });
 
-          // Edge Case Fix: If this was a mid-call reconnection, inject the dialogueHistory so far so Meera doesn't lose current context
-          if (isReconnect && dialogueHistory.length > 0) {
+          // Only inject recent dialogue context on reconnect when Gemini did not resume via resumptionHandle.
+          // Filtering to user/model turns prevents tool calls from being mislabeled as spoken replies.
+          if (isReconnect && !resumptionHandle && dialogueHistory.length > 0) {
             try {
-              const recentHistory = dialogueHistory.slice(-8);
-              const summaryText = recentHistory.map(h => `${h.role === "user" ? "User" : "Meera"}: ${h.text}`).join("\n");
-              session.sendClientContent({
-                turns: [{
-                  role: "user",
-                  parts: [{ text: `[System Session Resumed]: We had a brief network reconnection. Here is the immediate conversation so far:\n${summaryText}\nContinue smoothly without repeating yourself.` }]
-                }],
-                turnComplete: false
-              });
+              const recentHistory = dialogueHistory
+                .filter((h) => h.role === "user" || h.role === "model")
+                .slice(-6);
+              if (recentHistory.length > 0) {
+                const summaryText = recentHistory.map((h) => `${h.role === "user" ? "User" : "Meera"}: ${h.text}`).join("\n");
+                session.sendClientContent({
+                  turns: [{
+                    role: "user",
+                    parts: [{ text: `[Background Context After Reconnect - DO NOT GREET OR RE-ANSWER]:\n${summaryText}\nWait for the user's next utterance without saying 'main aa gayi' or repeating earlier replies.` }]
+                  }],
+                  turnComplete: false
+                });
+              }
             } catch (reconErr) {
               console.warn("[Gemini Live] Failed injecting resumed conversation context:", reconErr);
             }

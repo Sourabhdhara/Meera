@@ -1,3 +1,5 @@
+import * as fs from "fs";
+import * as path from "path";
 import { BaseTool } from "../base";
 
 export class LaunchAppTool extends BaseTool {
@@ -178,8 +180,31 @@ export class EnableAutoStartTool extends BaseTool {
   description = "Enables Meera to launch automatically on Windows boot.";
 
   async run() {
-    await this.system.runPowerShell(`Set-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "MEERA" -Value '"${process.execPath}"'`);
-    return { ok: true, result: "Auto-start enabled in Windows registry." };
+    const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+    const vbsLauncher = path.join(appRoot, "Launch_MEERA.vbs");
+    const electronMain = path.join(appRoot, "electron", "main.cjs");
+
+    let launchCommand: string;
+    if (fs.existsSync(vbsLauncher)) {
+      launchCommand = `wscript.exe "${vbsLauncher}" --startup`;
+    } else if (fs.existsSync(electronMain) && process.execPath.toLowerCase().endsWith("electron.exe")) {
+      launchCommand = `"${process.execPath}" "${electronMain}"`;
+    } else {
+      launchCommand = `"${process.execPath}"`;
+    }
+
+    const escaped = launchCommand.replace(/'/g, "''");
+    const ps = [
+      `$runPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'`,
+      `if (-not (Test-Path $runPath)) { New-Item -Path $runPath -Force | Out-Null }`,
+      `Set-ItemProperty -Path $runPath -Name 'MEERA' -Value '${escaped}'`,
+      // Clear any prior Task Manager disabled override so toggling ON in Settings always takes effect.
+      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`
+    ].join("; ");
+
+    const res = await this.system.runPowerShell(ps);
+    if (!res.ok) this.fail(res.stderr || "Failed to write Windows startup registry entry.");
+    return { ok: true, result: "Auto-start enabled in Windows registry.", command: launchCommand };
   }
 }
 
@@ -188,7 +213,12 @@ export class DisableAutoStartTool extends BaseTool {
   description = "Disables Meera automatic startup on Windows boot.";
 
   async run() {
-    await this.system.runPowerShell(`Remove-ItemProperty -Path "HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run" -Name "MEERA" -ErrorAction SilentlyContinue`);
+    const ps = [
+      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`,
+      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`
+    ].join("; ");
+    const res = await this.system.runPowerShell(ps);
+    if (!res.ok) this.fail(res.stderr || "Failed to remove Windows startup registry entry.");
     return { ok: true, result: "Auto-start disabled in Windows registry." };
   }
 }

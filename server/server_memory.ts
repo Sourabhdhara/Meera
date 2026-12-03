@@ -569,10 +569,10 @@ export function formatSystemInstructionsWithMemories(
   let memoryBlock =
     "\n\n" +
     "=== MEERA PERSISTENT MEMORY CORE (SQLITE VECTOR RETRIEVAL) ===\n" +
-    "Below are your persistent recollections of who TECH is.\n" +
+    "Below are your persistent recollections of who the user is.\n" +
     "CRITICAL COGNITIVE PRINCIPLES:\n" +
     "- INTEGRATE MEMORIES INSTINCTIVELY: Always make conversational references feel completely smooth, natural, and human. NEVER say 'According to my database...', 'My record says...', or 'On date X...'. Instead, speak of these details casually and supportively as a true friend would.\n" +
-    "- VECTOR RECALL: If TECH asks about past conversations, projects, or details you don't immediately see here, you can use your 'recallMemory' tool to search your deep vector brain.\n\n" +
+    "- VECTOR RECALL: If the user asks about past conversations, projects, or details you don't immediately see here, you can use your 'recallMemory' tool to search your deep vector brain.\n\n" +
     "ACTIVE WORKING MEMORIES:\n";
 
   const categoriesOrdered = [
@@ -628,7 +628,7 @@ export function formatSystemInstructionsWithMemories(
       "1. GROUNDING IN TRANSCRIPT ONLY: If the user asks 'hum kya kar rahe the?', 'kya baat chal rahi thi?', or references past talk, answer STRICTLY using the exact transcript lines above. If something is not in the transcript, say honestly that you don't recall it.\n" +
       "2. DEEP HISTORIC RECALL ON-DEMAND: If the user explicitly asks about older sessions beyond the immediate transcript, call 'recallMemory' to search deep SQLite vector brain.\n" +
       "3. TASK-FIRST PRIORITY: If the user's opening message is an urgent command or task, EXECUTE IT IMMEDIATELY without small-talk delay.\n" +
-      "4. HUMAN CONVERSATIONAL RHYTHM: Speak in short, warm, punchy 1-3 sentences per turn. Never speak like a corporate customer-support bot. Speak like a true, sweet anime-heroine friend.\n" +
+      "4. HUMAN CONVERSATIONAL RHYTHM: Speak in short, natural, charming 1-3 sentences per turn like a real Indian girl talking to a close friend — never end replies with formal customer-support prompts like 'kuch aur madad chahiye?'.\n" +
       "======================================================\n";
   }
 

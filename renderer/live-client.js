@@ -148,9 +148,9 @@ class MeeraLiveClient {
             const rms = Math.sqrt(sumSquares / inputData.length);
 
             // Real-Time Interruption (Barge-In):
-            // When Meera is speaking, direct user speech (>= 0.028) streams through
+            // When Meera is speaking, direct user speech (>= 0.022) streams through
             // to Gemini Live, triggering instant interruption so Meera stops and listens to you!
-            if (this.currentState === 'speaking' && rms < 0.028) {
+            if (this.currentState === 'speaking' && rms < 0.022) {
               return;
             }
 
@@ -333,13 +333,13 @@ class MeeraLiveClient {
         const index = this.activeSources.indexOf(source);
         if (index > -1) this.activeSources.splice(index, 1);
         if (this.activeSources.length === 0 && this.currentState === 'speaking') {
-          // 180ms grace window: fast turnaround without cutting sentence tails
+          // 40ms grace window: prevents tail overlap without clipping immediate "Okay" replies
           setTimeout(() => {
             if (this.activeSources.length === 0 && this.currentState === 'speaking') {
               this.setState('listening');
               this.nextStartTime = 0;
             }
-          }, 180);
+          }, 40);
         }
       };
 

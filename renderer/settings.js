@@ -32,23 +32,30 @@ function applyAnimationPreference(enabled) {
   document.body.classList.toggle('animations-disabled', enabled === false);
 }
 
-async function loadSettings() {
-  try {
-    const saved = await request('/api/settings');
-    for (const control of controls) {
-      const key = control.dataset.setting;
-      if (edited.has(key)) continue;
-      const value = saved[key];
-      if (key === 'animations') applyAnimationPreference(value !== false);
-      if (control.type === 'checkbox') {
-        if (typeof value === 'boolean') control.checked = value;
-      } else if (typeof value === (control.type === 'range' ? 'number' : 'string')) {
-        control.value = value;
+async function loadSettings(retries = 8) {
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const saved = await request('/api/settings');
+      for (const control of controls) {
+        const key = control.dataset.setting;
+        if (edited.has(key)) continue;
+        const value = saved[key];
+        if (key === 'animations') applyAnimationPreference(value !== false);
+        if (control.type === 'checkbox') {
+          if (typeof value === 'boolean') control.checked = value;
+        } else if (typeof value === (control.type === 'range' ? 'number' : 'string')) {
+          control.value = value;
+        }
+      }
+      if (!edited.size) showFeedback('');
+      return;
+    } catch {
+      if (attempt < retries - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
       }
     }
-  } catch {
-    if (!edited.size) showFeedback('Could not load saved settings. Showing defaults.', true);
   }
+  if (!edited.size) showFeedback('Could not load saved settings. Showing defaults.', true);
 }
 
 async function loadHealth() {

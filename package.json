@@ -3,6 +3,14 @@
   "productName": "MEERA",
   "private": true,
   "version": "1.0.0",
+  "description": "MEERA — Desktop AI Companion powered by Gemini Live, native desktop automation, and MCP.",
+  "author": "Sourabh Dhara (@Sourabhdhara) <https://github.com/Sourabhdhara>",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/Sourabhdhara/Meera",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sourabhdhara/Meera.git"
+  },
   "type": "module",
   "main": "electron/main.cjs",
   "scripts": {
