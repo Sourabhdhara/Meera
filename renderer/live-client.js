@@ -10,19 +10,23 @@ function floatTo16BitPCM(input) {
   return output;
 }
 
-function pcm16Base64ToFloat32(base64) {
+function pcm16Base64ToFloat32(base64, pendingByte = null) {
   const binaryString = window.atob(base64);
-  const len = binaryString.length;
-  const numSamples = Math.floor(len / 2);
+  const hasPending = pendingByte !== null && pendingByte !== undefined;
+  const totalBytes = binaryString.length + (hasPending ? 1 : 0);
+  const usableBytes = totalBytes - (totalBytes % 2);
+  const numSamples = usableBytes / 2;
   const float32 = new Float32Array(numSamples);
+  const byteAt = (idx) => (hasPending ? (idx === 0 ? pendingByte : binaryString.charCodeAt(idx - 1)) : binaryString.charCodeAt(idx));
   for (let i = 0; i < numSamples; i++) {
-    const low = binaryString.charCodeAt(i * 2);
-    const high = binaryString.charCodeAt(i * 2 + 1);
+    const low = byteAt(i * 2);
+    const high = byteAt(i * 2 + 1);
     let sample = (high << 8) | low;
     if (sample >= 0x8000) sample -= 0x10000;
     float32[i] = sample / 32768.0;
   }
-  return float32;
+  const nextPendingByte = totalBytes % 2 === 1 ? byteAt(totalBytes - 1) : null;
+  return { float32, nextPendingByte };
 }
 
 function arrayBufferToBase64(buffer) {
@@ -42,10 +46,12 @@ class MeeraLiveClient {
     this.outputAudioCtx = null;
     this.micStream = null;
     this.micSourceNode = null;
+    this.micFilterNode = null;
     this.micProcessorNode = null;
     this.outputGainNode = null;
     this.nextStartTime = 0;
     this.activeSources = [];
+    this._pendingPcmByte = null;
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
     this.reconnectTimer = null;
@@ -94,7 +100,7 @@ class MeeraLiveClient {
           if (!AudioContextClass) throw new Error('Web Audio API not supported');
 
           this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
-          this.outputAudioCtx = new AudioContextClass({ sampleRate: 24000 });
+          this.outputAudioCtx = new AudioContextClass({ latencyHint: 'interactive' });
 
           if (this.inputAudioCtx.state === 'suspended') await this.inputAudioCtx.resume().catch(() => {});
           if (this.outputAudioCtx.state === 'suspended') await this.outputAudioCtx.resume().catch(() => {});
@@ -102,12 +108,24 @@ class MeeraLiveClient {
           this.outputGainNode = this.outputAudioCtx.createGain();
           this.outputGainNode.connect(this.outputAudioCtx.destination);
 
-          // Get microphone stream
+          // Get microphone stream (prefer 16kHz mono; fallback to standard audio constraints)
           let stream;
           try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-            });
+            try {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                  channelCount: 1,
+                  sampleRate: 16000,
+                  echoCancellation: true,
+                  noiseSuppression: true,
+                  autoGainControl: true
+                }
+              });
+            } catch {
+              stream = await navigator.mediaDevices.getUserMedia({
+                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+              });
+            }
           } catch (e) {
             console.warn('[Meera Live] Mic not accessible, using silent link:', e);
             stream = this.inputAudioCtx.createMediaStreamDestination().stream;
@@ -120,11 +138,16 @@ class MeeraLiveClient {
 
           this.micStream = stream;
           this.micSourceNode = this.inputAudioCtx.createMediaStreamSource(this.micStream);
+          // 85Hz high-pass removes fan/desk rumble so quiet vowels stay crisp for ASR
+          this.micFilterNode = this.inputAudioCtx.createBiquadFilter();
+          this.micFilterNode.type = 'highpass';
+          this.micFilterNode.frequency.value = 85;
           // Smaller frames reduce the time before Gemini receives the end of a
           // spoken phrase. 1024 samples at 16 kHz is ~64 ms vs ~128 ms.
           this.micProcessorNode = this.inputAudioCtx.createScriptProcessor(1024, 1, 1);
 
-          this.micSourceNode.connect(this.micProcessorNode);
+          this.micSourceNode.connect(this.micFilterNode);
+          this.micFilterNode.connect(this.micProcessorNode);
           // Route through a zero-gain node to keep processor active without echoing mic to speakers
           const micMuteNode = this.inputAudioCtx.createGain();
           micMuteNode.gain.value = 0;
@@ -148,9 +171,8 @@ class MeeraLiveClient {
             const rms = Math.sqrt(sumSquares / inputData.length);
 
             // Real-Time Interruption (Barge-In):
-            // When Meera is speaking, direct user speech (>= 0.022) streams through
-            // to Gemini Live, triggering instant interruption so Meera stops and listens to you!
-            if (this.currentState === 'speaking' && rms < 0.022) {
+            // 0.015 avoids clipping soft opening syllables (e.g. 'Re-' of 'Resume') near turn end.
+            if (this.currentState === 'speaking' && rms < 0.015) {
               return;
             }
 
@@ -161,7 +183,10 @@ class MeeraLiveClient {
             const pcmBuffer = floatTo16BitPCM(inputData);
             const base64Audio = arrayBufferToBase64(pcmBuffer);
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(JSON.stringify({ audio: base64Audio }));
+              this.ws.send(JSON.stringify({
+                audio: base64Audio,
+                sampleRate: this.inputAudioCtx?.sampleRate || 16000
+              }));
             }
           };
 
@@ -200,7 +225,7 @@ class MeeraLiveClient {
           }
           if (msg.type === 'audio' && msg.audio) {
             console.log('[Meera Audio] Received chunk, bytes:', msg.audio.length);
-            this.playAudioPCMChunk(msg.audio);
+            this.playAudioPCMChunk(msg.audio, msg.sampleRate);
           }
           if (msg.type === 'interrupted') {
             console.log('[Meera] Interrupted');
@@ -300,20 +325,24 @@ class MeeraLiveClient {
     });
     this.activeSources = [];
     this.nextStartTime = 0;
+    this._pendingPcmByte = null;
     this.setState('listening');
   }
 
-  playAudioPCMChunk(base64Audio) {
+  playAudioPCMChunk(base64Audio, sampleRate = 24000) {
     if (!this.outputAudioCtx || !this.outputGainNode) return;
     try {
       if (this.outputAudioCtx.state === 'suspended') {
         this.outputAudioCtx.resume().catch(() => {});
       }
       this.setState('speaking');
-      const float32 = pcm16Base64ToFloat32(base64Audio);
+      const { float32, nextPendingByte } = pcm16Base64ToFloat32(base64Audio, this._pendingPcmByte);
+      this._pendingPcmByte = nextPendingByte;
       if (!float32 || float32.length === 0) return;
 
-      const buffer = this.outputAudioCtx.createBuffer(1, float32.length, 24000);
+      const parsedRate = Number(sampleRate);
+      const bufferRate = Number.isFinite(parsedRate) && parsedRate >= 8000 && parsedRate <= 96000 ? Math.round(parsedRate) : 24000;
+      const buffer = this.outputAudioCtx.createBuffer(1, float32.length, bufferRate);
       buffer.getChannelData(0).set(float32);
 
       const source = this.outputAudioCtx.createBufferSource();
@@ -321,10 +350,12 @@ class MeeraLiveClient {
       source.connect(this.outputGainNode);
 
       const currentTime = this.outputAudioCtx.currentTime;
-      // Audio Jitter & Low-Latency Headroom:
-      // Balanced at 75ms: tight enough for snappy instant reply, safe enough against jitter stutter.
-      if (this.nextStartTime < currentTime) {
-        this.nextStartTime = currentTime + 0.075;
+      // Only add initial pre-buffer headroom at the start of a turn;
+      // mid-utterance catchup stays tight (4ms) to avoid choppy syllable breaks.
+      if (this.nextStartTime <= 0) {
+        this.nextStartTime = currentTime + 0.06;
+      } else if (this.nextStartTime < currentTime) {
+        this.nextStartTime = currentTime + 0.004;
       }
       source.start(this.nextStartTime);
       this.nextStartTime += buffer.duration;
@@ -338,6 +369,7 @@ class MeeraLiveClient {
             if (this.activeSources.length === 0 && this.currentState === 'speaking') {
               this.setState('listening');
               this.nextStartTime = 0;
+              this._pendingPcmByte = null;
             }
           }, 40);
         }
@@ -370,6 +402,10 @@ class MeeraLiveClient {
       try { this.micProcessorNode.disconnect(); } catch {}
       this.micProcessorNode = null;
     }
+    if (this.micFilterNode) {
+      try { this.micFilterNode.disconnect(); } catch {}
+      this.micFilterNode = null;
+    }
     if (this.micSourceNode) {
       try { this.micSourceNode.disconnect(); } catch {}
       this.micSourceNode = null;
@@ -388,6 +424,7 @@ class MeeraLiveClient {
     });
     this.activeSources = [];
     this.nextStartTime = 0;
+    this._pendingPcmByte = null;
   }
 
   toggleAwaken() {

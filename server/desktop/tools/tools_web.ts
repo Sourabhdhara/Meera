@@ -40,11 +40,21 @@ export class SearchGoogleTool extends BaseTool {
 
 export class SearchYouTubeTool extends BaseTool {
   name = "search_youtube";
-  description = "Searches for a video, artist, or song on YouTube and opens the results page in the browser.";
+  description = "Opens the YouTube search results page when the user explicitly wants to browse results. Use 'play_youtube_video' instead whenever they want to play a song or video.";
 
   async run(args: { query: string }) {
     const res = this.network.searchYouTube(args.query);
     return { result: res.result };
+  }
+}
+
+export class PlayYouTubeTool extends BaseTool {
+  name = "play_youtube_video";
+  description = "Finds and directly plays the top matching song, bhajan, or video on YouTube inside the user's browser. Always prefer this tool whenever the user asks to play a song or video.";
+
+  async run(args: { query: string }) {
+    if (!args?.query || !args.query.trim()) this.fail("Song or video query is required.");
+    return this.network.playYouTubeVideo(args.query);
   }
 }
 

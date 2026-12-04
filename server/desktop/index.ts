@@ -104,7 +104,8 @@ import {
   OpenUrlTool,
   SearchWebHeadlessTool,
   SearchGoogleTool,
-  SearchYouTubeTool
+  SearchYouTubeTool,
+  PlayYouTubeTool
 } from "./tools/tools_web";
 
 // Instantiate all derived tools
@@ -184,6 +185,7 @@ const toolsList: BaseTool[] = [
   new SearchWebHeadlessTool(),
   new SearchGoogleTool(),
   new SearchYouTubeTool(),
+  new PlayYouTubeTool(),
   new GetCurrentTimeTool()
 ];
 

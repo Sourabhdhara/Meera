@@ -303,5 +303,50 @@ export class NetworkEngine {
     spawn("cmd.exe", ["/c", "start", "", u], { detached: true, stdio: "ignore" }).unref();
     return { ok: true, result: `Searched YouTube for '${query}' in browser.` };
   }
+
+  public async playYouTubeVideo(query: string): Promise<{ ok: boolean; result: string; url: string }> {
+    const cleaned = query.trim();
+    const searchUrl = `https://www.youtube.com/results?search_query=${encodeURIComponent(cleaned)}`;
+    let targetUrl = searchUrl;
+    let videoTitle = "";
+
+    try {
+      const https = await import("https");
+      const html: string = await new Promise((resolve) => {
+        const req = https.get(
+          searchUrl,
+          { headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36" } },
+          (res) => {
+            let body = "";
+            res.on("data", (chunk) => { body += chunk; });
+            res.on("end", () => resolve(body));
+          }
+        );
+        req.on("error", () => resolve(""));
+        req.setTimeout(4000, () => { req.destroy(); resolve(""); });
+      });
+
+      const match = html.match(/"videoRenderer":\{"videoId":"([a-zA-Z0-9_-]{11})"/)
+        || html.match(/"videoId":"([a-zA-Z0-9_-]{11})"/);
+      if (match?.[1]) {
+        targetUrl = `https://www.youtube.com/watch?v=${match[1]}`;
+        const titleMatch = html.slice(match.index || 0, (match.index || 0) + 1200)
+          .match(/"title":\{"runs":\[\{"text":"([^"]+)"/);
+        if (titleMatch?.[1]) {
+          videoTitle = titleMatch[1].replace(/\\u0026/g, "&");
+        }
+      }
+    } catch { }
+
+    spawn("cmd.exe", ["/c", "start", "", targetUrl], { detached: true, stdio: "ignore" }).unref();
+    const label = videoTitle ? `'${videoTitle}' (${targetUrl})` : targetUrl;
+    return {
+      ok: true,
+      url: targetUrl,
+      result: targetUrl.includes("/watch?v=")
+        ? `Opened and started playing ${label} in the browser.`
+        : `Opened YouTube search results for '${cleaned}' in the browser.`
+    };
+  }
 }
 

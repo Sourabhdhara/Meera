@@ -2,7 +2,7 @@ import { BaseTool } from "../base";
 
 export class GetCurrentTimeTool extends BaseTool {
   name = "get_current_time";
-  description = "Returns the authoritative current local date and time from the user's computer. STRICT: ONLY call this tool when the user explicitly asks for the current time, clock, or date (or a date-bounded search like 'today'). NEVER call it on brief acknowledgments or ambiguous single-word interjections in any language.";
+  description = "Returns the authoritative current local date and time from the user's computer. STRICT: ONLY call this tool when the user explicitly asks for the current time, clock, or date. NEVER call it on greetings, short interjections, media controls, or garbled/unclear speech.";
 
   async run(args: any = {}) {
     const systemTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata";

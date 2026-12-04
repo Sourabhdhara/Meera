@@ -90,7 +90,7 @@ let dynamicMcpToolNames = new Set<string>();
 function registerMcpTools(rawTools: any[]): void {
   // Get active servers from config so disabled servers' tools are never registered
   const activeConfigs = new Set(mcpManager.getConfigs().filter((s) => s.enabled !== false).map((s) => s.id));
-  
+
   // Filter out manual-only lifecycle tools and tools from disabled servers
   dynamicMcpTools = (rawTools || []).filter((tool: any) => {
     if (["whatsapp_delink", "mcp_whatsapp_start", "mcp_whatsapp_stop", "mcp_whatsapp_restart"].includes(tool.name)) return false;
@@ -173,14 +173,14 @@ async function startServer() {
         if (fs.existsSync(popupScript)) {
           spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was restored from safe backup. Recent session notes synced."], { windowsHide: true });
         }
-      } catch (_) {}
+      } catch (_) { }
     } else if (dbRecoveryState === "FRESH_DB_CREATED") {
       try {
         const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
         if (fs.existsSync(popupScript)) {
           spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was missing or corrupted. Fresh new database created."], { windowsHide: true });
         }
-      } catch (_) {}
+      } catch (_) { }
     }
   } catch (err) {
     console.error("[Server] Failed to initialize database on startup:", err);
@@ -195,14 +195,14 @@ async function startServer() {
         const cached = JSON.parse(fs.readFileSync(cachedToolsPath, "utf8"));
         registerMcpTools(cached);
         console.log(`[MCP] Instantly hydrated ${dynamicMcpTools.length} active MCP tools from centralized cache.`);
-      } catch {}
+      } catch { }
     }
 
     // Refresh live tools asynchronously without blocking server listen
     mcpManager.discover().then((liveTools) => {
       if (liveTools && liveTools.length > 0) {
         registerMcpTools(liveTools);
-        try { fs.writeFileSync(cachedToolsPath, JSON.stringify(liveTools, null, 2), "utf8"); } catch {}
+        try { fs.writeFileSync(cachedToolsPath, JSON.stringify(liveTools, null, 2), "utf8"); } catch { }
         console.log(`[MCP] Refreshed ${dynamicMcpTools.length} live MCP tools in background.`);
       }
     }).catch((err) => {
@@ -261,10 +261,10 @@ async function startServer() {
       await mcpManager.stop("whatsapp");
       const waDir = getWhatsAppDir();
       const authPath = path.join(waDir, "session");
-      await fs.promises.rm(authPath, { recursive: true, force: true }).catch(() => {});
+      await fs.promises.rm(authPath, { recursive: true, force: true }).catch(() => { });
       const statusPath = path.join(waDir, ".mcp-status.json");
       const unlinkedPayload = JSON.stringify({ state: "unlinked", qr_required: true, updated_at: new Date().toISOString() }, null, 2);
-      try { await fs.promises.writeFile(statusPath, unlinkedPayload, "utf8"); } catch {}
+      try { await fs.promises.writeFile(statusPath, unlinkedPayload, "utf8"); } catch { }
       res.json({ ok: true, state: "unlinked", message: "WhatsApp session removed. Start the server to generate a new QR code." });
     } catch (error: any) { res.status(500).json({ error: error.message }); }
   });
@@ -277,7 +277,7 @@ async function startServer() {
       const waDir = getWhatsAppDir();
       const statusPath = path.join(waDir, ".mcp-status.json");
       const stoppedPayload = JSON.stringify({ state: "stopped", qr_required: false, qr: "", updated_at: new Date().toISOString() }, null, 2);
-      try { await fs.promises.writeFile(statusPath, stoppedPayload, "utf8"); } catch {}
+      try { await fs.promises.writeFile(statusPath, stoppedPayload, "utf8"); } catch { }
       res.json(output);
     } catch (error: any) { res.status(500).json({ error: error.message }); }
   });
@@ -672,7 +672,7 @@ async function startServer() {
       const coreDirectivesList = await dbGetCoreDirectives(2);
       const finalSystemInstructions = coreDirectivesList.length > 0
         ? coreDirectivesList.map((d, i) => `${i + 1}. ${d}`).join("\n\n")
-        : "You are Meera, a warm, sweet, gentle Indian companion holding an intimate voice call with the user. Always reply warmly and mirror user language.";
+        : "You are Meera, a warm, soft-spoken, incredibly cute high-pitched anime-heroine companion (50% shy, 30% caring, 20% playful; +20% to +35% higher pitch; 0.9x to 0.95x gentle pace). Speak respectfully with 'tum'/'aap', articulate Hindi using crisp native Devanagari phonetics ('बिल्कुल' = bilkul, never balkul), never leak system/computer jargon, and mirror user language smoothly.";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -709,8 +709,21 @@ async function startServer() {
       let reconnectionAttempts = 0;
       let reconnectTimer: NodeJS.Timeout | null = null;
       const MAX_RECONNECT_ATTEMPTS = 5;
-      const pendingAudioQueue: string[] = [];
+      const pendingAudioQueue: { data: string; rate: number }[] = [];
       let resumptionHandle: string | undefined = undefined;
+      const SUPPORTED_MEERA_VOICES = new Set(["Leda", "Achernar", "Sulafat", "Despina", "Vindemiatrix", "Zephyr", "Kore", "Aoede"]);
+      const DEFAULT_MEERA_VOICE = "Aoede";
+      let useTranscriptionLanguageHints = true;
+      const disableLanguageHintsIfRejected = (errText: string, code?: number) => {
+        if (useTranscriptionLanguageHints && (code === 1007 || /language|transcription|invalid/i.test(errText))) {
+          console.warn("[Gemini Live] Upstream rejected inputAudioTranscription.languageCodes; falling back to auto.");
+          useTranscriptionLanguageHints = false;
+        }
+      };
+      const resolveAudioRate = (rateValue: any, fallback = 16000) => {
+        const parsed = Number(rateValue);
+        return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? Math.round(parsed) : fallback;
+      };
 
       const scheduleReconnect = (baseDelayMs: number) => {
         if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
@@ -769,18 +782,26 @@ async function startServer() {
           const recentTurns = (isReconnect || resumptionHandle) ? [] : await dbGetRecentDialogueTurns(12);
           const currentInstructions = formatSystemInstructionsWithMemories(finalSystemInstructions, currentMemories, recentTurns);
 
+          const currentSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
+          const requestedVoice = typeof currentSettings?.voiceName === "string" ? currentSettings.voiceName.trim() : "";
+          const activeVoiceName = SUPPORTED_MEERA_VOICES.has(requestedVoice) ? requestedVoice : DEFAULT_MEERA_VOICE;
+          console.log(`[Gemini Live] Connecting with voiceName="${activeVoiceName}"`);
+
+          let receivedAnyUpstreamPacket = false;
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
             realtimeInputConfig: {
               automaticActivityDetection: {
-                prefixPaddingMs: 40,
+                prefixPaddingMs: 180,
                 silenceDurationMs: 250
               }
             },
             speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: "Aoede" } },
+              voiceConfig: { prebuiltVoiceConfig: { voiceName: activeVoiceName } },
             },
-            inputAudioTranscription: {},
+            inputAudioTranscription: useTranscriptionLanguageHints
+              ? { languageCodes: ["hi-IN", "en-IN"] }
+              : {},
             outputAudioTranscription: {},
             systemInstruction: currentInstructions,
             contextWindowCompression: {
@@ -854,16 +875,23 @@ async function startServer() {
             config: liveConfig,
             callbacks: {
               onmessage: async (message: LiveServerMessage) => {
+                receivedAnyUpstreamPacket = true;
                 if ((message as any)?.sessionResumptionUpdate?.newHandle) {
                   resumptionHandle = (message as any).sessionResumptionUpdate.newHandle;
                 }
 
-                // Audio Stream Chunk (model response audio play, 24kHz raw PCM)
+                // Audio Stream Chunk (model response audio play, default 24kHz raw PCM)
                 const parts = message.serverContent?.modelTurn?.parts || [];
                 for (const part of parts) {
                   if (part.inlineData?.data) {
                     isModelSpeaking = true;
-                    clientWs.send(JSON.stringify({ type: "audio", audio: part.inlineData.data }));
+                    const rateMatch = /rate=(\d+)/i.exec(part.inlineData.mimeType || "");
+                    const chunkSampleRate = rateMatch ? resolveAudioRate(rateMatch[1], 24000) : 24000;
+                    clientWs.send(JSON.stringify({
+                      type: "audio",
+                      audio: part.inlineData.data,
+                      sampleRate: chunkSampleRate
+                    }));
                   }
                 }
 
@@ -1013,23 +1041,25 @@ async function startServer() {
                         }
                       })();
                     } else if (fc.name === "telegram_get_updates" || fc.name === "telegram_send_message") {
-                      (async () => { try {
-                        const configPath = getMcpConfigPath();
-                        const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
-                        const token = cfg.servers.find((server: any) => server.id === "telegram")?.environment?.TELEGRAM_BOT_API_TOKEN;
-                        if (!token) throw new Error("Telegram bot token is not configured.");
-                        const api = `https://api.telegram.org/bot${token}`;
-                        let result: any;
-                        if (fc.name === "telegram_get_updates") {
-                          const limit = Math.min(100, Math.max(1, Number(fc.args?.limit || 20)));
-                          result = await (await fetch(`${api}/getUpdates?limit=${limit}`)).json();
-                        } else {
-                          result = await (await fetch(`${api}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: String(fc.args.chat_id), text: String(fc.args.message) }) })).json();
+                      (async () => {
+                        try {
+                          const configPath = getMcpConfigPath();
+                          const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
+                          const token = cfg.servers.find((server: any) => server.id === "telegram")?.environment?.TELEGRAM_BOT_API_TOKEN;
+                          if (!token) throw new Error("Telegram bot token is not configured.");
+                          const api = `https://api.telegram.org/bot${token}`;
+                          let result: any;
+                          if (fc.name === "telegram_get_updates") {
+                            const limit = Math.min(100, Math.max(1, Number(fc.args?.limit || 20)));
+                            result = await (await fetch(`${api}/getUpdates?limit=${limit}`)).json();
+                          } else {
+                            result = await (await fetch(`${api}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: String(fc.args.chat_id), text: String(fc.args.message) }) })).json();
+                          }
+                          sendSafeToolResponse(session, fc.name, fc.id, result);
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                         }
-                        sendSafeToolResponse(session, fc.name, fc.id, result);
-                      } catch (err: any) {
-                        sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
-                      } })();
+                      })();
                     } else if (fc.name === "mcp_open_config") {
                       try {
                         const configPath = getMcpConfigPath();
@@ -1078,7 +1108,7 @@ async function startServer() {
                           const output = fc.name === "get_current_time" && typeof baseOutput === "object" && baseOutput !== null
                             ? {
                                 ...(baseOutput as Record<string, unknown>),
-                                guard: "ONLY speak the time or date if the user explicitly asked for it. If the user only made an acknowledgment or unclear short sound, do NOT mention the time."
+                                guard: "CRITICAL: ONLY speak the time or date if the user explicitly asked what time/date it is. Never mention the clock time or time-of-day remarks after casual greetings or garbled short audio."
                               }
                             : baseOutput;
                           if (fc.name === "show_desktop_notification") {
@@ -1126,9 +1156,11 @@ async function startServer() {
                   }
                 }
               },
-              onclose: () => {
+              onclose: (ev: any) => {
                 isSessionClosed = true;
-                console.log("[Gemini Live] Session closed by upstream");
+                const reason = String(ev?.reason || "");
+                console.log(`[Gemini Live] Session closed by upstream${ev?.code ? ` (${ev.code}: ${reason})` : ""}`);
+                if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(reason, ev?.code);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
                   scheduleReconnect(1500);
@@ -1138,7 +1170,9 @@ async function startServer() {
               },
               onerror: (err: any) => {
                 isSessionClosed = true;
-                console.error("[Gemini Live] Upstream error:", err?.message || err);
+                const errText = String(err?.message || err || "");
+                console.error("[Gemini Live] Upstream error:", errText);
+                if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(errText);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   scheduleReconnect(2000);
                 }
@@ -1176,219 +1210,201 @@ async function startServer() {
           // Warm Open-Loop Continuity Greeting (Proactive Initiative)
           if (!hasGreetedThisSession && !isReconnect) {
             if (greetingTimer) clearTimeout(greetingTimer);
-          greetingTimer = setTimeout(async () => {
-            if (
-              activeSession &&
-              !isClientClosed &&
-              !isReconnecting &&
-              clientWs.readyState === WebSocket.OPEN &&
-              !isModelSpeaking &&
-              Date.now() - lastUserActivity > 2500
-            ) {
-              try {
-                hasGreetedThisSession = true;
-                const latestEpisode = await dbGetLatestEpisode();
-                // Desktop toast alert only (voice prompt remains clean & natural)
-                if (dbRecoveryState === "RESTORED_FROM_BACKUP") {
-                  try {
-                    const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
-                    if (fs.existsSync(popupScript)) {
-                      spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was restored from safe backup. Recent session notes synced."], { windowsHide: true });
-                    }
-                  } catch (_) {}
-                } else if (dbRecoveryState === "FRESH_DB_CREATED") {
-                  try {
-                    const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
-                    if (fs.existsSync(popupScript)) {
-                      spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was missing or corrupted. Fresh new database created."], { windowsHide: true });
-                    }
-                  } catch (_) {}
+            greetingTimer = setTimeout(async () => {
+              if (
+                activeSession &&
+                !isClientClosed &&
+                !isReconnecting &&
+                clientWs.readyState === WebSocket.OPEN &&
+                !isModelSpeaking &&
+                Date.now() - lastUserActivity > 2500
+              ) {
+                try {
+                  hasGreetedThisSession = true;
+                  const latestEpisode = await dbGetLatestEpisode();
+                  // Desktop toast alert only (voice prompt remains clean & natural)
+                  if (dbRecoveryState === "RESTORED_FROM_BACKUP") {
+                    try {
+                      const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
+                      if (fs.existsSync(popupScript)) {
+                        spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was restored from safe backup. Recent session notes synced."], { windowsHide: true });
+                      }
+                    } catch (_) { }
+                  } else if (dbRecoveryState === "FRESH_DB_CREATED") {
+                    try {
+                      const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
+                      if (fs.existsSync(popupScript)) {
+                        spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was missing or corrupted. Fresh new database created."], { windowsHide: true });
+                      }
+                    } catch (_) { }
+                  }
+
+                const prompt = `[Startup Check-In]: The user has just launched MEERA. First check unread WhatsApp messages silently (via mcp_whatsapp_whatsapp_get_unread_messages). If there are unread messages, share them warmly in 1-2 short, natural sentences; if there are none, simply give a sweet, soft 1-sentence companion greeting (for example a cozy welcome or asking how they are feeling). NEVER say 'how can I help you?', NEVER announce the clock time unless asked, and NEVER mention 'system' or 'startup briefing'.`;
+
+                  console.log("[Proactive Initiative] Triggering warm Jarvis startup briefing...");
+                  clientWs.send(JSON.stringify({
+                    type: "proactive_greeting",
+                    title: latestEpisode?.title || "Welcome back"
+                  }));
+
+                  activeSession.sendClientContent({
+                    turns: [{
+                      role: "user",
+                      parts: [{ text: prompt }]
+                    }],
+                    turnComplete: true
+                  });
+                } catch (e: any) {
+                  console.warn("[Proactive Initiative] Greeting skipped or failed:", e?.message);
                 }
-
-                const prompt = `[System Event - Jarvis Startup Briefing]: The user has just launched MEERA. Greet the user warmly in your natural companion voice. Check if you have unread messages on WhatsApp (via mcp_whatsapp_whatsapp_get_unread_messages). Brief them smoothly like Jarvis with any new incoming messages or updates, or simply ask how you can help if there are none. Remember: NEVER volunteer or announce the current time unless asked.`;
-
-                console.log("[Proactive Initiative] Triggering warm Jarvis startup briefing...");
-                clientWs.send(JSON.stringify({
-                  type: "proactive_greeting",
-                  title: latestEpisode?.title || "Welcome back"
-                }));
-
-                activeSession.sendClientContent({
-                  turns: [{
-                    role: "user",
-                    parts: [{ text: prompt }]
-                  }],
-                  turnComplete: true
-                });
-              } catch (e: any) {
-                console.warn("[Proactive Initiative] Greeting skipped or failed:", e?.message);
               }
-            }
-          }, 3000);
-        }
+            }, 3000);
+          }
 
           // Flush any audio queued while reconnecting
           while (pendingAudioQueue.length > 0) {
-          const chunk = pendingAudioQueue.shift();
-          if (chunk) {
-            try {
-              activeSession.sendRealtimeInput({
-                audio: { data: chunk, mimeType: "audio/pcm;rate=16000" }
-              });
-            } catch { }
-          }
-        }
-      } catch (err: any) {
-        console.error("Error connecting to Gemini Live API:", err);
-        // Reset resumption handle on error so next retry starts with clean session
-        resumptionHandle = undefined;
-        if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
-          scheduleReconnect(2000);
-        } else {
-          clientWs.send(JSON.stringify({
-            type: "error",
-            error: `Could not connect to Gemini: ${err.message || err}`
-          }));
-          clientWs.close();
-        }
-      }
-    };
-
-    await connectGeminiLive(false);
-
-    // -----------------------------------------------------------------------
-    // ObserverDaemon: Zero-Token Local Heuristic Watcher
-    // Runs every 30 seconds to monitor local system health & session habits.
-    // -----------------------------------------------------------------------
-    const RAM_ALERT_COOLDOWN = 20 * 60 * 1000;   // 20 minutes
-    const BREAK_ALERT_COOLDOWN = 90 * 60 * 1000; // 90 minutes
-    const CONTINUOUS_WORK_THRESHOLD = 90 * 60 * 1000; // 90 minutes
-
-    observerInterval = setInterval(async () => {
-      try {
-        if (
-          isClientClosed ||
-          isReconnecting ||
-          !activeSession ||
-          clientWs.readyState !== WebSocket.OPEN ||
-          isModelSpeaking
-        ) {
-          return;
-        }
-
-        const now = Date.now();
-        const idleTime = now - lastUserActivity;
-
-        // Never interrupt the user while they are actively talking or interacting (< 4 seconds)
-        if (idleTime < 4000) {
-          return;
-        }
-
-        // Heuristic A: Critical High RAM Alert (>= 92% memory utilized)
-        const totalMem = os.totalmem();
-        const freeMem = os.freemem();
-        const usedPct = ((totalMem - freeMem) / totalMem) * 100;
-
-        if (usedPct >= 92 && (now - lastRamAlert > RAM_ALERT_COOLDOWN)) {
-          lastRamAlert = now;
-          console.log(`[ObserverDaemon] High RAM usage detected: ${usedPct.toFixed(1)}%. Triggering proactive alert...`);
-
-          clientWs.send(JSON.stringify({
-            type: "proactive_alert",
-            category: "system_ram",
-            level: "warning",
-            message: `System RAM is at ${usedPct.toFixed(0)}%.`
-          }));
-
-          activeSession.sendClientContent({
-            turns: [{
-              role: "user",
-              parts: [{
-                text: `[System Proactive Alert]: System RAM usage has reached ${usedPct.toFixed(0)}%. In a single, brief, caring sentence, let the user know memory is tight and ask if they'd like help checking or closing heavy background applications.`
-              }]
-            }],
-            turnComplete: true
-          });
-          return;
-        }
-
-        // Heuristic B: Ergonomics & Continuous Session Break (after 90+ minutes of continuous activity)
-        const sessionDuration = now - sessionStartTime;
-        if (
-          sessionDuration > CONTINUOUS_WORK_THRESHOLD &&
-          (now - lastBreakAlert > BREAK_ALERT_COOLDOWN) &&
-          idleTime > 15000 // User has paused for at least 15s (good natural break moment)
-        ) {
-          lastBreakAlert = now;
-          console.log("[ObserverDaemon] Session duration threshold reached. Triggering ergonomic reminder...");
-
-          clientWs.send(JSON.stringify({
-            type: "proactive_alert",
-            category: "ergonomics",
-            message: "Time for a healthy posture check and water break."
-          }));
-
-          activeSession.sendClientContent({
-            turns: [{
-              role: "user",
-              parts: [{
-                text: `[System Proactive Alert]: The user has been working continuously for over an hour and a half. In a gentle, warm companion tone (1 short sentence), remind them to stretch, rest their eyes, or grab a glass of water.`
-              }]
-            }],
-            turnComplete: true
-          });
-        }
-      } catch (obsErr: any) {
-        console.warn("[ObserverDaemon] Tick error:", obsErr?.message);
-      }
-    }, 30000);
-
-    clientWs.on("message", (rawMsg) => {
-      try {
-        const msg = JSON.parse(rawMsg.toString());
-        if (msg.audio) {
-          lastUserActivity = Date.now();
-          if (isReconnecting || !activeSession) {
-            if (pendingAudioQueue.length < 50) {
-              pendingAudioQueue.push(msg.audio);
-            }
-          } else {
-            activeSession.sendRealtimeInput({
-              audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" }
-            });
-          }
-        } else if (msg.type === "video" && msg.video) {
-          lastUserActivity = Date.now();
-          if (!isScreenSharingActive) {
-            isScreenSharingActive = true;
-            console.log("[Vision] Live screen sharing stream started.");
-            if (activeSession && !isReconnecting) {
+            const chunk = pendingAudioQueue.shift();
+            if (chunk) {
               try {
-                activeSession.sendClientContent({
-                  turns: [{
-                    role: "user",
-                    parts: [{
-                      text: "[System Event]: The user has started Screen Sharing. You can now visually perceive their screen in real-time."
-                    }]
-                  }],
-                  turnComplete: false
+                activeSession.sendRealtimeInput({
+                  audio: { data: chunk.data, mimeType: `audio/pcm;rate=${chunk.rate}` }
                 });
               } catch { }
             }
           }
+        } catch (err: any) {
+          console.error("Error connecting to Gemini Live API:", err);
+          disableLanguageHintsIfRejected(String(err?.message || err || ""), err?.code);
+          // Reset resumption handle on error so next retry starts with clean session
+          resumptionHandle = undefined;
+          if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+            scheduleReconnect(2000);
+          } else {
+            clientWs.send(JSON.stringify({
+              type: "error",
+              error: `Could not connect to Gemini: ${err.message || err}`
+            }));
+            clientWs.close();
+          }
+        }
+      };
 
-          if (screenShareWatchdog) clearTimeout(screenShareWatchdog);
-          screenShareWatchdog = setTimeout(() => {
-            if (isScreenSharingActive) {
-              isScreenSharingActive = false;
-              console.log("[Vision] Screen sharing stream ended (no frames for 4.5s).");
-              if (activeSession && !isReconnecting && !isClientClosed) {
+      await connectGeminiLive(false);
+
+      // -----------------------------------------------------------------------
+      // ObserverDaemon: Zero-Token Local Heuristic Watcher
+      // Runs every 30 seconds to monitor local system health & session habits.
+      // -----------------------------------------------------------------------
+      const RAM_ALERT_COOLDOWN = 20 * 60 * 1000;   // 20 minutes
+      const BREAK_ALERT_COOLDOWN = 90 * 60 * 1000; // 90 minutes
+      const CONTINUOUS_WORK_THRESHOLD = 90 * 60 * 1000; // 90 minutes
+
+      observerInterval = setInterval(async () => {
+        try {
+          if (
+            isClientClosed ||
+            isReconnecting ||
+            !activeSession ||
+            clientWs.readyState !== WebSocket.OPEN ||
+            isModelSpeaking
+          ) {
+            return;
+          }
+
+          const now = Date.now();
+          const idleTime = now - lastUserActivity;
+
+          // Never interrupt the user while they are actively talking or interacting (< 4 seconds)
+          if (idleTime < 4000) {
+            return;
+          }
+
+          // Heuristic A: Critical High RAM Alert (>= 92% memory utilized)
+          const totalMem = os.totalmem();
+          const freeMem = os.freemem();
+          const usedPct = ((totalMem - freeMem) / totalMem) * 100;
+
+          if (usedPct >= 92 && (now - lastRamAlert > RAM_ALERT_COOLDOWN)) {
+            lastRamAlert = now;
+            console.log(`[ObserverDaemon] High RAM usage detected: ${usedPct.toFixed(1)}%. Triggering proactive alert...`);
+
+            clientWs.send(JSON.stringify({
+              type: "proactive_alert",
+              category: "system_ram",
+              level: "warning",
+              message: `System RAM is at ${usedPct.toFixed(0)}%.`
+            }));
+
+            activeSession.sendClientContent({
+              turns: [{
+                role: "user",
+                parts: [{
+                  text: `[System Proactive Alert]: System RAM usage has reached ${usedPct.toFixed(0)}%. In a single, brief, caring sentence, let the user know memory is tight and ask if they'd like help checking or closing heavy background applications.`
+                }]
+              }],
+              turnComplete: true
+            });
+            return;
+          }
+
+          // Heuristic B: Ergonomics & Continuous Session Break (after 90+ minutes of continuous activity)
+          const sessionDuration = now - sessionStartTime;
+          if (
+            sessionDuration > CONTINUOUS_WORK_THRESHOLD &&
+            (now - lastBreakAlert > BREAK_ALERT_COOLDOWN) &&
+            idleTime > 15000 // User has paused for at least 15s (good natural break moment)
+          ) {
+            lastBreakAlert = now;
+            console.log("[ObserverDaemon] Session duration threshold reached. Triggering ergonomic reminder...");
+
+            clientWs.send(JSON.stringify({
+              type: "proactive_alert",
+              category: "ergonomics",
+              message: "Time for a healthy posture check and water break."
+            }));
+
+            activeSession.sendClientContent({
+              turns: [{
+                role: "user",
+                parts: [{
+                  text: `[System Proactive Alert]: The user has been working continuously for over an hour and a half. In a gentle, warm companion tone (1 short sentence), remind them to stretch, rest their eyes, or grab a glass of water.`
+                }]
+              }],
+              turnComplete: true
+            });
+          }
+        } catch (obsErr: any) {
+          console.warn("[ObserverDaemon] Tick error:", obsErr?.message);
+        }
+      }, 30000);
+
+      clientWs.on("message", (rawMsg) => {
+        try {
+          const msg = JSON.parse(rawMsg.toString());
+          if (msg.audio) {
+            lastUserActivity = Date.now();
+            const inputRate = resolveAudioRate(msg.sampleRate, 16000);
+            if (isReconnecting || !activeSession) {
+              if (pendingAudioQueue.length < 50) {
+                pendingAudioQueue.push({ data: msg.audio, rate: inputRate });
+              }
+            } else {
+              activeSession.sendRealtimeInput({
+                audio: { data: msg.audio, mimeType: `audio/pcm;rate=${inputRate}` }
+              });
+            }
+          } else if (msg.type === "video" && msg.video) {
+            lastUserActivity = Date.now();
+            if (!isScreenSharingActive) {
+              isScreenSharingActive = true;
+              console.log("[Vision] Live screen sharing stream started.");
+              if (activeSession && !isReconnecting) {
                 try {
                   activeSession.sendClientContent({
                     turns: [{
                       role: "user",
                       parts: [{
-                        text: "[System Event]: Screen sharing has stopped. You can NO LONGER see the user's screen. If asked to click any button, link, or text, call 'click_screen_element' directly (uses Windows Native OCR). If asked to describe general visuals or camera, remind the user to click Share Screen again."
+                        text: "[System Event]: The user has started Screen Sharing. You can now visually perceive their screen in real-time."
                       }]
                     }],
                     turnComplete: false
@@ -1396,106 +1412,126 @@ async function startServer() {
                 } catch { }
               }
             }
-          }, 4500);
 
-          if (activeSession && !isReconnecting) {
-            activeSession.sendRealtimeInput({
-              video: { data: msg.video, mimeType: "image/jpeg" }
-            });
-          }
-        } else if (msg.type === "toolResponse") {
-          lastUserActivity = Date.now();
-          if (activeSession) {
-            activeSession.sendToolResponse({
-              functionResponses: [
-                {
-                  name: msg.name,
-                  response: { output: msg.output },
-                  id: msg.id
+            if (screenShareWatchdog) clearTimeout(screenShareWatchdog);
+            screenShareWatchdog = setTimeout(() => {
+              if (isScreenSharingActive) {
+                isScreenSharingActive = false;
+                console.log("[Vision] Screen sharing stream ended (no frames for 4.5s).");
+                if (activeSession && !isReconnecting && !isClientClosed) {
+                  try {
+                    activeSession.sendClientContent({
+                      turns: [{
+                        role: "user",
+                        parts: [{
+                          text: "[System Event]: Screen sharing has stopped. You can NO LONGER see the user's screen. If asked to click any button, link, or text, call 'click_screen_element' directly (uses Windows Native OCR). If asked to describe general visuals or camera, remind the user to click Share Screen again."
+                        }]
+                      }],
+                      turnComplete: false
+                    });
+                  } catch { }
                 }
-              ]
-            });
-          }
-        }
-      } catch (e) {
-        console.error("Error editing/forwarding client frame message:", e);
-      }
-    });
+              }
+            }, 4500);
 
-    clientWs.on("close", () => {
-      console.log("Client disconnected, closing Gemini session");
-      isClientClosed = true;
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
-      if (greetingTimer) {
-        clearTimeout(greetingTimer);
-        greetingTimer = null;
-      }
-      if (observerInterval) {
-        clearInterval(observerInterval);
-        observerInterval = null;
-      }
-      if (screenShareWatchdog) {
-        clearTimeout(screenShareWatchdog);
-        screenShareWatchdog = null;
-      }
-      if (episodeDebounceTimer) {
-        clearTimeout(episodeDebounceTimer);
-        episodeDebounceTimer = null;
-      }
-      try {
-        activeSession?.close();
-      } catch (e) { }
-
-      // Episodic Diary Consolidation: synthesize session episode if conversation has substance
-      if (dialogueHistory.length >= 1) {
-        synthesizeSessionEpisode(apiKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
-          .then((ep) => {
-            if (ep) {
-              console.log(`[Session Diary] Recorded episode: "${ep.title}" (${ep.id})`);
+            if (activeSession && !isReconnecting) {
+              activeSession.sendRealtimeInput({
+                video: { data: msg.video, mimeType: "image/jpeg" }
+              });
             }
-          })
-          .catch((err) => {
-            console.error("[Session Diary] Error recording episode:", err);
-          })
-          .finally(() => {
-            flushToDiskSync();
-          });
-      }
-    });
+          } else if (msg.type === "toolResponse") {
+            lastUserActivity = Date.now();
+            if (activeSession) {
+              activeSession.sendToolResponse({
+                functionResponses: [
+                  {
+                    name: msg.name,
+                    response: { output: msg.output },
+                    id: msg.id
+                  }
+                ]
+              });
+            }
+          }
+        } catch (e) {
+          console.error("Error editing/forwarding client frame message:", e);
+        }
+      });
 
-  } catch (err: any) {
-    console.error("Error connecting to Gemini Live API:", err);
-    clientWs.send(JSON.stringify({
-      type: "error",
-      error: `Could not connect to Gemini: ${err.message || err}`
-    }));
-    clientWs.close();
-  }
-});
+      clientWs.on("close", () => {
+        console.log("Client disconnected, closing Gemini session");
+        isClientClosed = true;
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (greetingTimer) {
+          clearTimeout(greetingTimer);
+          greetingTimer = null;
+        }
+        if (observerInterval) {
+          clearInterval(observerInterval);
+          observerInterval = null;
+        }
+        if (screenShareWatchdog) {
+          clearTimeout(screenShareWatchdog);
+          screenShareWatchdog = null;
+        }
+        if (episodeDebounceTimer) {
+          clearTimeout(episodeDebounceTimer);
+          episodeDebounceTimer = null;
+        }
+        try {
+          activeSession?.close();
+        } catch (e) { }
 
-// Serve custom static assets folder
-const assetsDir = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "assets");
-app.use("/assets", express.static(assetsDir));
+        // Episodic Diary Consolidation: synthesize session episode if conversation has substance
+        if (dialogueHistory.length >= 1) {
+          synthesizeSessionEpisode(apiKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
+            .then((ep) => {
+              if (ep) {
+                console.log(`[Session Diary] Recorded episode: "${ep.title}" (${ep.id})`);
+              }
+            })
+            .catch((err) => {
+              console.error("[Session Diary] Error recording episode:", err);
+            })
+            .finally(() => {
+              flushToDiskSync();
+            });
+        }
+      });
 
-// API Status fallback for non-API web queries
-app.get('*', (_req, res) => {
-  res.json({ name: 'MEERA AI Companion', status: 'online' });
-});
+    } catch (err: any) {
+      console.error("Error connecting to Gemini Live API:", err);
+      clientWs.send(JSON.stringify({
+        type: "error",
+        error: `Could not connect to Gemini: ${err.message || err}`
+      }));
+      clientWs.close();
+    }
+  });
 
-server.listen(PORT, "127.0.0.1", () => {
-  logStartup(`MEERA V2 server started on http://127.0.0.1:${PORT}`);
-  console.log(`[Server] Running on http://127.0.0.1:${PORT}`);
-  console.log(`[Desktop Agent Native] 54 native desktop tools active with 0 ms bridge latency.`);
-});
+  // Serve custom static assets folder
+  const assetsDir = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "assets");
+  app.use("/assets", express.static(assetsDir));
 
-// Ensure database is safely and synchronously flushed to disk on shutdown
-process.on("beforeExit", () => { flushToDiskSync(); });
-process.on("exit", () => { flushToDiskSync(); });
-process.on("SIGINT", () => { flushToDiskSync(); process.exit(0); });
-process.on("SIGTERM", () => { flushToDiskSync(); process.exit(0); });
+  // API Status fallback for non-API web queries
+  app.get('*', (_req, res) => {
+    res.json({ name: 'MEERA AI Companion', status: 'online' });
+  });
+
+  server.listen(PORT, "127.0.0.1", () => {
+    logStartup(`MEERA V2 server started on http://127.0.0.1:${PORT}`);
+    console.log(`[Server] Running on http://127.0.0.1:${PORT}`);
+    console.log(`[Desktop Agent Native] 54 native desktop tools active with 0 ms bridge latency.`);
+  });
+
+  // Ensure database is safely and synchronously flushed to disk on shutdown
+  process.on("beforeExit", () => { flushToDiskSync(); });
+  process.on("exit", () => { flushToDiskSync(); });
+  process.on("SIGINT", () => { flushToDiskSync(); process.exit(0); });
+  process.on("SIGTERM", () => { flushToDiskSync(); process.exit(0); });
 }
 
 startServer().catch((error) => {

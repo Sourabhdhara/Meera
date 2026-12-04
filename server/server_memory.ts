@@ -609,13 +609,14 @@ export function formatSystemInstructionsWithMemories(
     }
 
     memoryBlock +=
-      "\n=== LIVE CONVERSATION CONTEXT (VERBATIM HISTORIC TRANSCRIPT) ===\n" +
+      "\n=== RECENT CONVERSATION RECAP (VERBATIM TRANSCRIPT) ===\n" +
       `Current State: ${situationContext}\n\n` +
-      "CRITICAL SOURCE OF TRUTH (VERBATIM DIALOGUE):\n" +
-      "Below are the EXACT word-to-word exchanges from the last session. You know and remember everything spoken here.\n" +
-      "- ALWAYS base your memory of 'what we were doing or talking about' STRICTLY on these actual spoken words.\n" +
-      "- NEVER invent, assume, or guess files, projects, or tasks that are NOT spoken in this transcript.\n" +
-      "- Do NOT repeat, re-answer, or recite past turns unprompted. Prioritize responding to the user's latest incoming speech.\n\n";
+      "CRITICAL SOURCE OF TRUTH & STYLE GUARD:\n" +
+      "Below are the EXACT exchanges from the last session. Use them ONLY as factual memory.\n" +
+      "- ALWAYS base your recall of 'what we were talking about' STRICTLY on these actual spoken words.\n" +
+      "- NEVER invent files, projects, or computer/system terms unless directly asked.\n" +
+      "- Do NOT repeat or re-answer past turns unprompted. Prioritize the user's new speech.\n" +
+      "- STYLE GUARD: Maintain your gentle, unhurried, plain-spoken companion voice; ignore any robotic service closers, clipped fillers, emojis, or awkward phrasing from older turns above.\n\n";
 
     for (const t of recentDialogueTurns) {
       const speaker = t.role === "user" ? "USER" : "MEERA";
@@ -628,7 +629,7 @@ export function formatSystemInstructionsWithMemories(
       "1. GROUNDING IN TRANSCRIPT ONLY: If the user asks 'hum kya kar rahe the?', 'kya baat chal rahi thi?', or references past talk, answer STRICTLY using the exact transcript lines above. If something is not in the transcript, say honestly that you don't recall it.\n" +
       "2. DEEP HISTORIC RECALL ON-DEMAND: If the user explicitly asks about older sessions beyond the immediate transcript, call 'recallMemory' to search deep SQLite vector brain.\n" +
       "3. TASK-FIRST PRIORITY: If the user's opening message is an urgent command or task, EXECUTE IT IMMEDIATELY without small-talk delay.\n" +
-      "4. HUMAN CONVERSATIONAL RHYTHM: Speak in short, natural, charming 1-3 sentences per turn like a real Indian girl talking to a close friend — never end replies with formal customer-support prompts like 'kuch aur madad chahiye?'.\n" +
+      "4. POLITE COMPANION RHYTHM: Speak slowly and affectionately in 1-3 short, gentle spoken sentences (no emojis) using respectful phrasing, and rest comfortably on a settled thought rather than appending service check-ins or closing prompts. If incoming audio sounds garbled, ask warmly to repeat instead of guessing.\n" +
       "======================================================\n";
   }
 

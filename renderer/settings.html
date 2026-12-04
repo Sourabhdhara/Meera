@@ -30,7 +30,22 @@
           </div>
           <button type="submit" class="action">Save</button>
         </form>
-        <h2>Startup &amp; appearance</h2>
+        <h2>Voice &amp; appearance</h2>
+        <div class="row">
+          <div class="field-group">
+            <label for="voice-select">Companion voice</label>
+            <small>Applies on next live voice connection</small>
+            <select id="voice-select" class="field" data-setting="voiceName">
+              <option value="Aoede" selected>Aoede · Original Natural (Default)</option>
+              <option value="Leda">Leda · Youthful &amp; High-Pitched</option>
+              <option value="Sulafat">Sulafat · Warm &amp; Smooth Hindi</option>
+              <option value="Achernar">Achernar · Soft &amp; Gentle</option>
+              <option value="Despina">Despina · Smooth &amp; Melodic</option>
+              <option value="Vindemiatrix">Vindemiatrix · Calm &amp; Tender</option>
+              <option value="Zephyr">Zephyr · Bright &amp; Clear</option>
+            </select>
+          </div>
+        </div>
         <label class="row">
           <span>Launch at startup<small>Start Meera when Windows logs in</small></span>
           <input type="checkbox" class="switch" data-setting="autoStart">

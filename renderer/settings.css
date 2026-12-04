@@ -155,6 +155,7 @@
 }
 
 .field::placeholder { color: var(--subtle); }
+.field option { background: #0f172a; color: var(--text); }
 #sens { display: block; width: 100%; accent-color: var(--cyan); margin: 8px 0 0; }
 
 .switch {
