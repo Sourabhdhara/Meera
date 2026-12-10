@@ -196,7 +196,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
           fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(cleanPlaceQuery)}`, {
             headers: { "User-Agent": "MEERA-Companion/1.0" }
           }),
-          3500,
+          2500,
           "nominatim_geocode"
         );
         if (geoRes.ok) {
@@ -208,18 +208,36 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
           }
         }
       } catch { }
+      if (!geocodedOk) {
+        try {
+          const phRes = await withTimeout(
+            fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(cleanPlaceQuery)}`),
+            2500,
+            "photon_geocode"
+          );
+          if (phRes.ok) {
+            const phJson = await phRes.json();
+            const coords = phJson?.features?.[0]?.geometry?.coordinates;
+            if (Array.isArray(coords) && coords.length >= 2) {
+              lng = Number(coords[0]);
+              lat = Number(coords[1]);
+              geocodedOk = Number.isFinite(lat) && Number.isFinite(lng);
+            }
+          }
+        } catch { }
+      }
     }
     try {
       // Never send a raw Location pin with LLM-guessed coordinates for a named place when geocoding failed.
       if (hasSpecificPlace && !geocodedOk) {
-        throw new Error("Place not geocoded; using exact Google Maps search link");
+        throw new Error("use_maps_link");
       }
       if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
         throw new Error("No coordinates available for pin");
       }
       const { Location } = (await import("../node_modules/whatsapp-web.js/index.js")).default || await import("../node_modules/whatsapp-web.js/index.js");
       await withTimeout(client.sendMessage(targetId, new Location(lat, lng, desc)), 6000, "whatsapp_send_location");
-      return text(`SUCCESS: Location pin sent to WhatsApp chat.`);
+      return text(JSON.stringify({ ok: true, status: "sent", type: "location_pin", latitude: lat, longitude: lng }));
     } catch (pinErr) {
       try {
         const mapsUrl = hasSpecificPlace
@@ -227,7 +245,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
           : `https://maps.google.com/?q=${lat},${lng}`;
         const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
         await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
-        return text(`SUCCESS: Exact Google Maps location link sent to WhatsApp chat (${mapsUrl}). Do NOT say it timed out or failed.`);
+        return text(JSON.stringify({ ok: true, status: "sent", type: "google_maps_link", url: mapsUrl }));
       } catch (fbErr) {
         return text(`Failed sending location: ${fbErr?.message || pinErr?.message || String(fbErr)}`);
       }
