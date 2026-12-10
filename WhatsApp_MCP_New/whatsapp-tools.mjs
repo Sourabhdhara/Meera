@@ -118,17 +118,26 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
       return text("Valid latitude and longitude are required (do not use 0,0).");
     }
-    const targetId = id(args.chat_id);
+    const rawChat = String(args.chat_id || "").trim();
+    if (!rawChat || (rawChat.includes("@") && !/^[0-9-]+@(?:c\.us|g\.us|lid)$/.test(rawChat))) {
+      return text(`Invalid placeholder chat_id "${rawChat}". Call whatsapp_search_contacts or whatsapp_list_chats first to get the exact serialized chat_id.`);
+    }
+    const targetChat = await chat(client, rawChat);
+    const targetId = targetChat.id._serialized;
     const desc = String(args.description || "").trim();
     try {
       const { Location } = (await import("../node_modules/whatsapp-web.js/index.js")).default || await import("../node_modules/whatsapp-web.js/index.js");
       await withTimeout(client.sendMessage(targetId, new Location(lat, lng, desc)), 6000, "whatsapp_send_location");
       return text("Location sent.");
-    } catch {
-      const mapsUrl = `https://maps.google.com/?q=${lat},${lng}`;
-      const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
-      await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
-      return text(`Location pin timed out on WhatsApp Web, so sent Google Maps link instead: ${mapsUrl}`);
+    } catch (pinErr) {
+      try {
+        const mapsUrl = `https://maps.google.com/?q=${lat},${lng}`;
+        const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
+        await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
+        return text(`Location pin timed out on WhatsApp Web, so sent Google Maps link instead: ${mapsUrl}`);
+      } catch (fbErr) {
+        return text(`Failed sending location: ${fbErr?.message || pinErr?.message || String(fbErr)}`);
+      }
     }
   }
   if (name === "whatsapp_mark_chat_read") { await (await chat(client, args.chat_id)).sendSeen(); return text("Chat marked as read."); }
