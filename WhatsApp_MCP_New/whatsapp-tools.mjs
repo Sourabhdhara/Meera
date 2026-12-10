@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import fsSync from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -79,9 +80,24 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (name === "whatsapp_get_contact") return text(await client.getContactById(String(args.contact_id)));
   if (name === "whatsapp_send_message") { await client.sendMessage(id(args.chat_id), args.message); return text("Message sent."); }
   if (name === "whatsapp_send_file") {
-    const filePath = String(args.file_path || "").trim();
-    if (!filePath) return text("File path is required.");
-    const resolvedPath = path.isAbsolute(filePath) ? filePath : path.resolve(process.cwd(), filePath);
+    let rawFilePath = String(args.file_path || "").trim();
+    if (!rawFilePath) return text("File path is required.");
+    if (rawFilePath.includes("%")) {
+      rawFilePath = rawFilePath.replace(/%([^%]+)%/g, (_, k) => process.env[k] || "");
+    }
+    if (rawFilePath.startsWith("~/") || rawFilePath.startsWith("~\\")) {
+      rawFilePath = path.join(os.homedir(), rawFilePath.slice(2));
+    }
+    let resolvedPath = path.isAbsolute(rawFilePath) ? rawFilePath : path.resolve(process.cwd(), rawFilePath);
+    if (!fsSync.existsSync(resolvedPath) && !path.isAbsolute(rawFilePath)) {
+      for (const base of [os.homedir(), path.join(os.homedir(), "OneDrive")]) {
+        const candidate = path.resolve(base, rawFilePath);
+        if (fsSync.existsSync(candidate)) {
+          resolvedPath = candidate;
+          break;
+        }
+      }
+    }
     let fileInfo;
     try { fileInfo = await fs.stat(resolvedPath); } catch { return text(`File not found: ${resolvedPath}`); }
     if (!fileInfo.isFile()) return text(`Not a regular file: ${resolvedPath}`);
