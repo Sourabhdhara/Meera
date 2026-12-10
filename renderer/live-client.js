@@ -11,7 +11,8 @@ function floatTo16BitPCM(input) {
 }
 
 function pcm16Base64ToFloat32(base64, pendingByte = null) {
-  const binaryString = window.atob(base64);
+  const normalized = String(base64 || '').replace(/-/g, '+').replace(/_/g, '/');
+  const binaryString = window.atob(normalized);
   const hasPending = pendingByte !== null && pendingByte !== undefined;
   const totalBytes = binaryString.length + (hasPending ? 1 : 0);
   const usableBytes = totalBytes - (totalBytes % 2);
@@ -48,10 +49,18 @@ class MeeraLiveClient {
     this.micSourceNode = null;
     this.micFilterNode = null;
     this.micProcessorNode = null;
+    this.micMuteNode = null;
     this.outputGainNode = null;
+    this.playerWorkletNode = null;
+    this.workletReady = false;
     this.nextStartTime = 0;
     this.activeSources = [];
     this._pendingPcmByte = null;
+    this.serverTurnActive = false;
+    this._lastAudioChunkAt = 0;
+    this.echoGraceUntil = 0;
+    this._bargeInStreak = 0;
+    this._bargeInHoldFrames = 0;
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
     this.reconnectTimer = null;
@@ -100,13 +109,47 @@ class MeeraLiveClient {
           if (!AudioContextClass) throw new Error('Web Audio API not supported');
 
           this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
-          this.outputAudioCtx = new AudioContextClass({ latencyHint: 'interactive' });
+          this.outputAudioCtx = new AudioContextClass({ latencyHint: 'playback' });
 
           if (this.inputAudioCtx.state === 'suspended') await this.inputAudioCtx.resume().catch(() => {});
           if (this.outputAudioCtx.state === 'suspended') await this.outputAudioCtx.resume().catch(() => {});
 
           this.outputGainNode = this.outputAudioCtx.createGain();
           this.outputGainNode.connect(this.outputAudioCtx.destination);
+          this.playerWorkletNode = null;
+          this.workletReady = false;
+
+          if (this.outputAudioCtx.audioWorklet) {
+            try {
+              await this.outputAudioCtx.audioWorklet.addModule('./pcm-player-worklet.js');
+              if (!this.isActivated || !this.outputAudioCtx) return;
+              this.playerWorkletNode = new AudioWorkletNode(this.outputAudioCtx, 'meera-pcm-player', {
+                numberOfInputs: 0,
+                numberOfOutputs: 1,
+                outputChannelCount: [1]
+              });
+              this.playerWorkletNode.connect(this.outputGainNode);
+              this.playerWorkletNode.port.onmessage = (ev) => {
+                const d = ev.data;
+                if (!d) return;
+                if (d.type === 'underrun') {
+                  this.sendDiag('worklet_underrun', { count: d.count });
+                } else if (d.type === 'drained') {
+                  if (!this.serverTurnActive && this.currentState === 'speaking') {
+                    this.echoGraceUntil = Date.now() + 220;
+                    this._pendingPcmByte = null;
+                    this.setState('listening');
+                  }
+                }
+              };
+              this.workletReady = true;
+              this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
+            } catch (wkErr) {
+              this.workletReady = false;
+              this.playerWorkletNode = null;
+              this.sendDiag('audio_player_mode', { mode: 'fallback_buffer_source', err: wkErr?.message || String(wkErr) });
+            }
+          }
 
           // Get microphone stream (prefer 16kHz mono; fallback to standard audio constraints)
           let stream;
@@ -148,11 +191,11 @@ class MeeraLiveClient {
 
           this.micSourceNode.connect(this.micFilterNode);
           this.micFilterNode.connect(this.micProcessorNode);
-          // Route through a zero-gain node to keep processor active without echoing mic to speakers
-          const micMuteNode = this.inputAudioCtx.createGain();
-          micMuteNode.gain.value = 0;
-          this.micProcessorNode.connect(micMuteNode);
-          micMuteNode.connect(this.inputAudioCtx.destination);
+          // Route through a retained zero-gain node so Chromium GC never collects the mic processor
+          this.micMuteNode = this.inputAudioCtx.createGain();
+          this.micMuteNode.gain.value = 0;
+          this.micProcessorNode.connect(this.micMuteNode);
+          this.micMuteNode.connect(this.inputAudioCtx.destination);
 
           this.micProcessorNode.onaudioprocess = (e) => {
             // Ensure speaker output buffer for mic processor is completely silent
@@ -170,10 +213,38 @@ class MeeraLiveClient {
             }
             const rms = Math.sqrt(sumSquares / inputData.length);
 
-            // Real-Time Interruption (Barge-In):
-            // 0.015 avoids clipping soft opening syllables (e.g. 'Re-' of 'Resume') near turn end.
-            if (this.currentState === 'speaking' && rms < 0.015) {
-              return;
+            // Real-Time Interruption (Barge-In) & Echo-Tail Guard:
+            // Protect only while audio is actually playing/streaming (or within brief decay grace)
+            // so tool pauses never block the user's microphone mid-conversation.
+            const hasQueuedAudio = this.workletReady
+              ? (this.currentState === 'speaking')
+              : (this.activeSources.length > 0);
+            const isAudioStreaming =
+              hasQueuedAudio ||
+              (this.serverTurnActive && (Date.now() - this._lastAudioChunkAt < 350));
+            const isEchoProtected =
+              this.currentState === 'speaking' ||
+              isAudioStreaming ||
+              Date.now() < this.echoGraceUntil;
+
+            if (isEchoProtected) {
+              if (this._bargeInHoldFrames > 0) {
+                this._bargeInHoldFrames--;
+              } else if (rms >= 0.028) {
+                this._bargeInStreak++;
+                if (this._bargeInStreak >= 2) {
+                  // Sustained close-mic user speech detected -> allow barge-in for next ~400ms
+                  this._bargeInHoldFrames = 6;
+                } else {
+                  return;
+                }
+              } else {
+                this._bargeInStreak = 0;
+                return;
+              }
+            } else {
+              this._bargeInStreak = 0;
+              this._bargeInHoldFrames = 0;
             }
 
             // While listening, keep sending quiet frames too. Gemini's server-side
@@ -202,7 +273,6 @@ class MeeraLiveClient {
         try {
           const rawText = typeof event.data === 'string' ? event.data : await event.data.text();
           const msg = JSON.parse(rawText);
-          console.log('[Meera Packet]:', msg.type);
 
           if (msg.type === 'error') {
             console.error('[Meera Live] Server error:', msg.error);
@@ -213,18 +283,29 @@ class MeeraLiveClient {
           if (msg.type === 'status') {
             console.log('[Meera WS Status]:', msg.status);
             if (msg.status === 'connected') {
+              this.serverTurnActive = false;
+              this._lastAudioChunkAt = 0;
+              this.echoGraceUntil = 0;
               this.setState('listening');
             } else if (msg.status === 'reconnecting') {
+              this.serverTurnActive = false;
+              this._lastAudioChunkAt = 0;
               this.setState('connecting');
             } else if (msg.status === 'offline') {
+              this.serverTurnActive = false;
+              this._lastAudioChunkAt = 0;
               this.setState('offline');
             } else if (msg.status === 'session_closed') {
+              this.serverTurnActive = false;
+              this._lastAudioChunkAt = 0;
               this.disconnect();
             }
             return;
           }
           if (msg.type === 'audio' && msg.audio) {
-            console.log('[Meera Audio] Received chunk, bytes:', msg.audio.length);
+            this.serverTurnActive = true;
+            this._lastAudioChunkAt = Date.now();
+            this.echoGraceUntil = 0;
             this.playAudioPCMChunk(msg.audio, msg.sampleRate);
           }
           if (msg.type === 'interrupted') {
@@ -233,11 +314,19 @@ class MeeraLiveClient {
           }
           if (msg.type === 'turnComplete') {
             console.log('[Meera] Turn complete');
-            setTimeout(() => {
-              if (this.activeSources.length === 0 && this.currentState === 'speaking') {
-                this.setState('listening');
-              }
-            }, 100);
+            this.serverTurnActive = false;
+            if (this.workletReady && this.playerWorkletNode) {
+              try { this.playerWorkletNode.port.postMessage({ type: 'flush' }); } catch {}
+            } else {
+              setTimeout(() => {
+                if (!this.serverTurnActive && this.activeSources.length === 0 && this.currentState === 'speaking') {
+                  this.echoGraceUntil = Date.now() + 240;
+                  this.nextStartTime = 0;
+                  this._pendingPcmByte = null;
+                  this.setState('listening');
+                }
+              }, 140);
+            }
           }
           if (msg.type === 'transcription') {
             console.log(`[Meera Transcription] ${msg.role}: ${msg.text}`);
@@ -313,6 +402,14 @@ class MeeraLiveClient {
     }
   }
 
+  sendDiag(eventName, detail = {}) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      try {
+        this.ws.send(JSON.stringify({ type: 'diag', event: eventName, detail }));
+      } catch {}
+    }
+  }
+
   sendToolResponse(callId, name, output) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'toolResponse', id: callId, name, output }));
@@ -320,12 +417,20 @@ class MeeraLiveClient {
   }
 
   handleInterruption() {
+    if (this.playerWorkletNode) {
+      try { this.playerWorkletNode.port.postMessage({ type: 'clear' }); } catch {}
+    }
     this.activeSources.forEach((src) => {
       try { src.stop(); } catch {}
     });
     this.activeSources = [];
     this.nextStartTime = 0;
     this._pendingPcmByte = null;
+    this.serverTurnActive = false;
+    this._lastAudioChunkAt = 0;
+    this.echoGraceUntil = 0;
+    this._bargeInStreak = 0;
+    this._bargeInHoldFrames = 0;
     this.setState('listening');
   }
 
@@ -333,15 +438,25 @@ class MeeraLiveClient {
     if (!this.outputAudioCtx || !this.outputGainNode) return;
     try {
       if (this.outputAudioCtx.state === 'suspended') {
+        this.sendDiag('output_ctx_suspended', {});
         this.outputAudioCtx.resume().catch(() => {});
       }
-      this.setState('speaking');
       const { float32, nextPendingByte } = pcm16Base64ToFloat32(base64Audio, this._pendingPcmByte);
       this._pendingPcmByte = nextPendingByte;
       if (!float32 || float32.length === 0) return;
 
+      this.setState('speaking');
       const parsedRate = Number(sampleRate);
       const bufferRate = Number.isFinite(parsedRate) && parsedRate >= 8000 && parsedRate <= 96000 ? Math.round(parsedRate) : 24000;
+
+      if (this.workletReady && this.playerWorkletNode) {
+        this.playerWorkletNode.port.postMessage(
+          { type: 'push', samples: float32, rate: bufferRate },
+          [float32.buffer]
+        );
+        return;
+      }
+
       const buffer = this.outputAudioCtx.createBuffer(1, float32.length, bufferRate);
       buffer.getChannelData(0).set(float32);
 
@@ -350,12 +465,12 @@ class MeeraLiveClient {
       source.connect(this.outputGainNode);
 
       const currentTime = this.outputAudioCtx.currentTime;
-      // Only add initial pre-buffer headroom at the start of a turn;
-      // mid-utterance catchup stays tight (4ms) to avoid choppy syllable breaks.
+      // Cushion 140ms initial pre-buffer and 65ms underrun recovery on Windows fallback path
       if (this.nextStartTime <= 0) {
-        this.nextStartTime = currentTime + 0.06;
+        this.nextStartTime = currentTime + 0.14;
       } else if (this.nextStartTime < currentTime) {
-        this.nextStartTime = currentTime + 0.004;
+        this.sendDiag('fallback_underrun', { lateMs: Math.round((currentTime - this.nextStartTime) * 1000) });
+        this.nextStartTime = currentTime + 0.065;
       }
       source.start(this.nextStartTime);
       this.nextStartTime += buffer.duration;
@@ -364,19 +479,21 @@ class MeeraLiveClient {
         const index = this.activeSources.indexOf(source);
         if (index > -1) this.activeSources.splice(index, 1);
         if (this.activeSources.length === 0 && this.currentState === 'speaking') {
-          // 40ms grace window: prevents tail overlap without clipping immediate "Okay" replies
+          // Wait for server turnComplete before opening mic gate, plus 220ms room echo decay grace.
           setTimeout(() => {
-            if (this.activeSources.length === 0 && this.currentState === 'speaking') {
+            if (!this.serverTurnActive && this.activeSources.length === 0 && this.currentState === 'speaking') {
+              this.echoGraceUntil = Date.now() + 220;
               this.setState('listening');
               this.nextStartTime = 0;
               this._pendingPcmByte = null;
             }
-          }, 40);
+          }, 120);
         }
       };
 
       this.activeSources.push(source);
     } catch (e) {
+      this.sendDiag('pcm_playback_error', { err: e?.message || String(e) });
       console.error('[Meera Live] PCM chunk playback error:', e);
     }
   }
@@ -402,6 +519,10 @@ class MeeraLiveClient {
       try { this.micProcessorNode.disconnect(); } catch {}
       this.micProcessorNode = null;
     }
+    if (this.micMuteNode) {
+      try { this.micMuteNode.disconnect(); } catch {}
+      this.micMuteNode = null;
+    }
     if (this.micFilterNode) {
       try { this.micFilterNode.disconnect(); } catch {}
       this.micFilterNode = null;
@@ -415,6 +536,14 @@ class MeeraLiveClient {
       this.inputAudioCtx = null;
     }
     if (this.outputAudioCtx) {
+      try {
+        if (this.playerWorkletNode) {
+          this.playerWorkletNode.port.postMessage({ type: 'clear' });
+          this.playerWorkletNode.disconnect();
+        }
+      } catch {}
+      this.playerWorkletNode = null;
+      this.workletReady = false;
       try { this.outputAudioCtx.close(); } catch {}
       this.outputAudioCtx = null;
     }
@@ -425,6 +554,11 @@ class MeeraLiveClient {
     this.activeSources = [];
     this.nextStartTime = 0;
     this._pendingPcmByte = null;
+    this.serverTurnActive = false;
+    this._lastAudioChunkAt = 0;
+    this.echoGraceUntil = 0;
+    this._bargeInStreak = 0;
+    this._bargeInHoldFrames = 0;
   }
 
   toggleAwaken() {

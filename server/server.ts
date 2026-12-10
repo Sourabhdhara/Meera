@@ -8,7 +8,6 @@ import * as fs from "fs";
 import * as os from "os";
 import {
   loadMemories,
-  saveMemories,
   addMemory,
   deleteMemory,
   searchMemories,
@@ -36,7 +35,6 @@ import {
 import { Memory } from "./src/lib/memoryTypes";
 import {
   DATA_DIR,
-  dataFile,
   getGeminiApiKey,
   hasGeminiApiKey,
   setGeminiApiKey,
@@ -70,13 +68,52 @@ function appendLog(fileName: string, message: string): void {
 const logCommand = (m: string) => appendLog("commands.log", m);
 const logStartup = (m: string) => appendLog("startup.log", m);
 const logError = (m: string) => appendLog("errors.log", m);
+const logLiveTrace = (event: string, detail?: Record<string, unknown>) =>
+  appendLog("live_trace.log", detail ? `${event} ${JSON.stringify(detail)}` : event);
+
+function formatLogArg(arg: unknown): string {
+  if (arg instanceof Error) return arg.stack || arg.message || String(arg);
+  if (typeof arg === "string") return arg;
+  try {
+    return JSON.stringify(arg);
+  } catch {
+    return String(arg);
+  }
+}
+
+// Dynamically mirror every console.error and unhandled runtime failure into errors.log.
+const originalConsoleError = console.error.bind(console);
+console.error = (...args: unknown[]) => {
+  originalConsoleError(...args);
+  logError(args.map(formatLogArg).join(" ").slice(0, 1000));
+};
+process.on("uncaughtException", (err) => {
+  logError(`UNCAUGHT_EXCEPTION: ${formatLogArg(err).slice(0, 1000)}`);
+});
+process.on("unhandledRejection", (reason) => {
+  logError(`UNHANDLED_REJECTION: ${formatLogArg(reason).slice(0, 1000)}`);
+});
+
+function extractToolErrorSummary(output: any): string | null {
+  if (!output || typeof output !== "object") return null;
+  if (output.isError) {
+    const text = Array.isArray(output.content)
+      ? output.content.map((c: any) => c?.text || "").join(" ").trim()
+      : formatLogArg(output);
+    return text || "Tool returned isError=true";
+  }
+  if (output.error) return formatLogArg(output.error);
+  if (output.status === "error" || output.ok === false) {
+    return formatLogArg(output.message || output.reason || output);
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // MEERA Desktop Control Agent — Direct Soul Native Node.js Engine
 // ---------------------------------------------------------------------------
 import {
   getDesktopToolSchemas,
-  isDesktopTool,
   executeDesktopTool,
   ToolResult
 } from "./desktop/index";
@@ -114,6 +151,11 @@ function registerMcpTools(rawTools: any[]): void {
   }
 
   dynamicMcpToolNames = new Set(dynamicMcpTools.map((t: any) => t.name));
+}
+
+function hasExplicitTimeOrDateRequest(text: string): boolean {
+  const s = (text || "").toLowerCase();
+  return /\b(time|clock|date|day|today|tomorrow|yesterday|month|year|weekday|calendar|alarm|timer|remind\w*|schedule|samay|waqt|vakt|baje|tarikh|tareekh|din|aaj|kal|kab|ghadi|(?:kitne|kitna)\s+baje)\b|टाइम|समय|बज|तारीख|दिनांक|तिथि|दिन|वार|सप्ताह|महीना|साल|वर्ष|आज|कल|कब|घड़ी|বাজে|সময়|সময়|তারিখ|দিন|আজ/i.test(s);
 }
 
 async function callDesktopAgent(
@@ -759,6 +801,10 @@ async function startServer() {
         isModelSpeaking = false;
         let isSessionClosed = false;
         const sendSafeToolResponse = (targetSession: any, name: string | undefined, id: string | undefined, output: any) => {
+          const toolErr = extractToolErrorSummary(output);
+          if (toolErr) {
+            logError(`TOOL_ERROR ${name || "unknown"}: ${toolErr.slice(0, 800)}`);
+          }
           if (isClientClosed || isSessionClosed) {
             console.warn(`[Tool Response] Dropping stale tool response for ${name} (session closed).`);
             return;
@@ -781,8 +827,14 @@ async function startServer() {
           const currentMemories = await loadMemories(apiKey);
           // On reconnection or resumption, do not inject recent turns into system instructions
           // because the live session either already has session context or we inject it via clientContent.
-          const recentTurns = (isReconnect || resumptionHandle) ? [] : await dbGetRecentDialogueTurns(12);
-          const currentInstructions = formatSystemInstructionsWithMemories(finalSystemInstructions, currentMemories, recentTurns);
+          const recentTurns = (isReconnect || resumptionHandle) ? [] : await dbGetRecentDialogueTurns(32);
+          const recentEpisodes = (isReconnect || resumptionHandle) ? [] : await dbGetRecentEpisodes(5);
+          const currentInstructions = formatSystemInstructionsWithMemories(
+            finalSystemInstructions,
+            currentMemories,
+            recentTurns,
+            recentEpisodes
+          );
 
           const currentSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
           const requestedVoice = typeof currentSettings?.voiceName === "string" ? currentSettings.voiceName.trim() : "";
@@ -790,6 +842,9 @@ async function startServer() {
           console.log(`[Gemini Live] Connecting with voiceName="${activeVoiceName}"`);
 
           let receivedAnyUpstreamPacket = false;
+          let turnAudioChunks = 0;
+          let turnAudioBytes = 0;
+          let turnStartMs = 0;
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
             realtimeInputConfig: {
@@ -839,7 +894,7 @@ async function startServer() {
                   },
                   {
                     name: "recallMemory",
-                    description: "Searches Meera's deep semantic vector memory for facts, goals, projects, preferences, or past topics discussed with the user.",
+                    description: "Searches Meera's persistent vector memories, past session summaries, AND exact verbatim conversation transcripts. ALWAYS call this whenever the user references earlier conversations, drafted messages, or asks what you talked about last time.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -865,7 +920,7 @@ async function startServer() {
                       required: ["query"]
                     }
                   },
-                  ...(dynamicDesktopTools as any[]),
+                  ...dynamicDesktopTools as any[],
                   ...geminiMcpTools
                 ]
               }
@@ -886,29 +941,61 @@ async function startServer() {
                 const parts = message.serverContent?.modelTurn?.parts || [];
                 for (const part of parts) {
                   if (part.inlineData?.data) {
+                    if (turnAudioChunks === 0) {
+                      turnStartMs = Date.now();
+                      logLiveTrace("AUDIO_TURN_START", { session: sessionEpisodeId });
+                    }
+                    turnAudioChunks++;
+                    turnAudioBytes += Buffer.byteLength(part.inlineData.data, "base64");
                     isModelSpeaking = true;
                     const rateMatch = /rate=(\d+)/i.exec(part.inlineData.mimeType || "");
                     const chunkSampleRate = rateMatch ? resolveAudioRate(rateMatch[1], 24000) : 24000;
-                    clientWs.send(JSON.stringify({
-                      type: "audio",
-                      audio: part.inlineData.data,
-                      sampleRate: chunkSampleRate
-                    }));
+                    if (clientWs.readyState === WebSocket.OPEN) {
+                      clientWs.send(JSON.stringify({
+                        type: "audio",
+                        audio: part.inlineData.data,
+                        sampleRate: chunkSampleRate
+                      }));
+                    }
                   }
                 }
 
                 // Interruption flag
                 if (message.serverContent?.interrupted) {
+                  logLiveTrace("INTERRUPTED", {
+                    session: sessionEpisodeId,
+                    chunks: turnAudioChunks,
+                    bytes: turnAudioBytes,
+                    spokenSoFar: currentModelResponseText.trim().slice(0, 120)
+                  });
+                  turnAudioChunks = 0;
+                  turnAudioBytes = 0;
                   isModelSpeaking = false;
                   currentModelResponseText = "";
                   console.log("[Meera Interrupted!]");
-                  clientWs.send(JSON.stringify({ type: "interrupted" }));
+                  if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(JSON.stringify({ type: "interrupted" }));
+                  }
                 }
 
                 // Turn Complete
                 if (message.serverContent?.turnComplete) {
+                  if (turnAudioChunks > 0 || currentModelResponseText.trim()) {
+                    logLiveTrace("TURN_COMPLETE", {
+                      session: sessionEpisodeId,
+                      chunks: turnAudioChunks,
+                      bytes: turnAudioBytes,
+                      elapsedMs: turnStartMs ? Date.now() - turnStartMs : 0,
+                      text: currentModelResponseText.trim().slice(0, 120)
+                    });
+                  }
+                  turnAudioChunks = 0;
+                  turnAudioBytes = 0;
+                  turnStartMs = 0;
                   isModelSpeaking = false;
-                  clientWs.send(JSON.stringify({ type: "turnComplete" }));
+                  if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(JSON.stringify({ type: "turnComplete" }));
+                  }
 
                   if (currentModelResponseText.trim()) {
                     const meeraSpeech = currentModelResponseText.trim();
@@ -965,8 +1052,9 @@ async function startServer() {
 
                 if (isMetaSilenceReply && !userRequestedSilence) {
                   console.log("[Silence Guard] Intercepted and silenced unsolicited meta-speech:", currentModelResponseText);
+                  logLiveTrace("SILENCE_GUARD", { session: sessionEpisodeId, text: currentModelResponseText });
                   isModelSpeaking = false;
-                  clientWs.send(JSON.stringify({ type: "interrupted" }));
+                  if (clientWs.readyState === WebSocket.OPEN) clientWs.send(JSON.stringify({ type: "interrupted" }));
                   currentModelResponseText = "";
                 }
 
@@ -1074,14 +1162,21 @@ async function startServer() {
                     } else if (dynamicMcpToolNames.has(fc.name)) {
                       (async () => {
                         try {
+                          logCommand(`MCP_CALL ${fc.name} ${JSON.stringify(fc.args || {})}`);
                           const output = await mcpManager.call(fc.name, fc.args || {});
 
                           // Edge case: OAuth Interceptor & Self-Healing URL opener
-                          // When an MCP tool returns auth_required or an authorization URL, automatically open it
+                          // Only open explicit OAuth authorization endpoints when the MCP tool actually
+                          // indicates an authentication prompt/error — never open links found inside emails or files.
                           const contentText = Array.isArray(output?.content)
                             ? output.content.map((c: any) => c.text || "").join(" ")
                             : JSON.stringify(output || "");
-                          const authUrlMatch = contentText.match(/https:\/\/(accounts\.google\.com|github\.com\/login\/oauth|api\.notion\.com|open\.spotify\.com\/authorize)[^\s"'<>]+/i);
+                          const isAuthPrompt =
+                            Boolean((output as any)?.isError) ||
+                            /(?:auth(?:entication|orize|orization)?\s+required|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+authorize|token\s+expired)/i.test(contentText);
+                          const authUrlMatch = isAuthPrompt
+                            ? contentText.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i)
+                            : null;
                           if (authUrlMatch) {
                             const authUrl = authUrlMatch[0];
                             console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
@@ -1102,6 +1197,23 @@ async function startServer() {
                     } else if (dynamicDesktopToolNames.has(fc.name)) {
                       // Desktop control tools: execute natively via Node.js Direct Soul Engine
                       (async () => {
+                        if (fc.name === "get_current_time") {
+                          let latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
+                          if (!hasExplicitTimeOrDateRequest(latestUserText)) {
+                            // Briefly yield in case inputTranscription lands just after toolCall.
+                            await new Promise((r) => setTimeout(r, 220));
+                            latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
+                          }
+                          if (!hasExplicitTimeOrDateRequest(latestUserText)) {
+                            console.log(`[Time Guard] Suppressed unrequested get_current_time for user text: "${latestUserText}"`);
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              suppressed: true,
+                              reason: "User did not ask for the time or date. Do NOT mention clock time, date, or time-of-day; simply reply naturally to what the user said."
+                            });
+                            return;
+                          }
+                        }
+
                         console.log(`[Desktop Agent Native] Executing ${fc.name} via Node.js Direct Soul Engine...`);
                         const agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
 
@@ -1159,21 +1271,27 @@ async function startServer() {
                 }
               },
               onclose: (ev: any) => {
+                if (isSessionClosed) return;
                 isSessionClosed = true;
+                if (activeSession === session) activeSession = null;
                 const reason = String(ev?.reason || "");
                 console.log(`[Gemini Live] Session closed by upstream${ev?.code ? ` (${ev.code}: ${reason})` : ""}`);
+                logLiveTrace("GEMINI_CLOSED", { session: sessionEpisodeId, code: ev?.code, reason });
                 if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(reason, ev?.code);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
                   scheduleReconnect(1500);
-                } else {
+                } else if (clientWs.readyState === WebSocket.OPEN) {
                   clientWs.send(JSON.stringify({ type: "status", status: "session_closed" }));
                 }
               },
               onerror: (err: any) => {
+                if (isSessionClosed) return;
                 isSessionClosed = true;
+                if (activeSession === session) activeSession = null;
                 const errText = String(err?.message || err || "");
                 console.error("[Gemini Live] Upstream error:", errText);
+                logLiveTrace("GEMINI_ERROR", { session: sessionEpisodeId, err: errText });
                 if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(errText);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   scheduleReconnect(2000);
@@ -1207,6 +1325,7 @@ async function startServer() {
           activeSession = session;
           isReconnecting = false;
           reconnectionAttempts = 0;
+          logLiveTrace("LIVE_CONNECTED", { session: sessionEpisodeId, isReconnect, voice: activeVoiceName });
           clientWs.send(JSON.stringify({ type: "status", status: "connected" }));
 
           // Warm Open-Loop Continuity Greeting (Proactive Initiative)
@@ -1391,10 +1510,14 @@ async function startServer() {
                 pendingAudioQueue.push({ data: msg.audio, rate: inputRate });
               }
             } else {
-              activeSession.sendRealtimeInput({
-                audio: { data: msg.audio, mimeType: `audio/pcm;rate=${inputRate}` }
-              });
+              try {
+                activeSession.sendRealtimeInput({
+                  audio: { data: msg.audio, mimeType: `audio/pcm;rate=${inputRate}` }
+                });
+              } catch {}
             }
+          } else if (msg.type === "diag" && msg.event) {
+            logLiveTrace(`CLIENT_${String(msg.event).toUpperCase()}`, msg.detail || {});
           } else if (msg.type === "video" && msg.video) {
             lastUserActivity = Date.now();
             if (!isScreenSharingActive) {

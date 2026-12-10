@@ -92,9 +92,9 @@ export class LockWorkstationTool extends BaseTool {
 
 export class OpenPathOrFileTool extends BaseTool {
   name = "open_path_or_file";
-  description = "Opens a file, document, or directory in its default Windows associated program (e.g. a PDF in PDF reader, an image in Photos, a project folder in Explorer).";
+  description = "Opens a file, document, or directory in its default Windows associated program, or inside Notepad safely without executing scripts when open_in_notepad=true (always set open_in_notepad=true when viewing .bat, .cmd, .ps1, or code files in Notepad).";
 
-  async run(args: { path: string }) {
+  async run(args: { path: string; open_in_notepad?: boolean }) {
     if (!args?.path) this.fail("Path is required.");
     // Safety guard: open_path_or_file is strictly for local files/directories.
     // If model attempts to pass an HTTP/HTTPS URL, route safely to web browser opener or reject
@@ -102,7 +102,7 @@ export class OpenPathOrFileTool extends BaseTool {
       console.warn(`[Security Guard] Blocked attempt by model to open web URL '${args.path}' via open_path_or_file without explicit user command.`);
       throw new Error(`'${args.path}' is a web URL, not a local file or directory. To open web links, user confirmation is required.`);
     }
-    const res = this.system.openPathOrFile(args.path);
+    const res = this.system.openPathOrFile(args.path, Boolean(args?.open_in_notepad));
     if (!res.ok) {
       throw new Error(res.error || `Failed to open '${args.path}'`);
     }
@@ -195,11 +195,14 @@ export class EnableAutoStartTool extends BaseTool {
 
     const escaped = launchCommand.replace(/'/g, "''");
     const ps = [
+      `$ErrorActionPreference = 'Stop'`,
       `$runPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'`,
       `if (-not (Test-Path $runPath)) { New-Item -Path $runPath -Force | Out-Null }`,
       `Set-ItemProperty -Path $runPath -Name 'MEERA' -Value '${escaped}'`,
-      // Clear any prior Task Manager disabled override so toggling ON in Settings always takes effect.
-      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`
+      // Clear any prior Task Manager disabled override if present (checking first avoids exit code 1 when absent).
+      `$approvedPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run'`,
+      `if ((Test-Path $approvedPath) -and ($null -ne (Get-ItemProperty -Path $approvedPath -Name 'MEERA' -ErrorAction SilentlyContinue))) { Remove-ItemProperty -Path $approvedPath -Name 'MEERA' }`,
+      `exit 0`
     ].join("; ");
 
     const res = await this.system.runPowerShell(ps);
@@ -214,8 +217,11 @@ export class DisableAutoStartTool extends BaseTool {
 
   async run() {
     const ps = [
-      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`,
-      `Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run' -Name 'MEERA' -ErrorAction SilentlyContinue`
+      `$ErrorActionPreference = 'Stop'`,
+      `foreach ($regPath in @('HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run')) {`,
+      `  if ((Test-Path $regPath) -and ($null -ne (Get-ItemProperty -Path $regPath -Name 'MEERA' -ErrorAction SilentlyContinue))) { Remove-ItemProperty -Path $regPath -Name 'MEERA' }`,
+      `}`,
+      `exit 0`
     ].join("; ");
     const res = await this.system.runPowerShell(ps);
     if (!res.ok) this.fail(res.stderr || "Failed to remove Windows startup registry entry.");

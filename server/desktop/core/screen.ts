@@ -610,54 +610,68 @@ export class ScreenEngine {
     }
   }
 
-  public async ocrScannedPdf(pdfPath: string, maxPages: number = 5): Promise<{ ok: boolean; text?: string; pagesProcessed?: number; error?: string }> {
-    const p = path.resolve(pdfPath);
-    if (!fs.existsSync(p)) return { ok: false, error: `PDF file not found: '${p}'` };
+  /** Runs a WinRT Windows.Media.Ocr PowerShell script using shared Await / Ocr-Stream helpers. */
+  private runWinRtOcrScript(
+    bodyScript: string,
+    pagesProcessed: number,
+    emptyError: string
+  ): Promise<{ ok: boolean; text?: string; pagesProcessed?: number; error?: string }> {
+    const psScript = `
+      $ProgressPreference = 'SilentlyContinue'
+      $ErrorActionPreference = 'Stop'
+      Add-Type -AssemblyName System.Runtime.WindowsRuntime
+      [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+      [Windows.Media.Ocr.OcrResult, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
+
+      $asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.IsGenericMethod
+      })[0]
+      $asTaskAction = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and -not $_.IsGenericMethod -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncAction'
+      })[0]
+
+      function Await($winRtTask, $resultType) {
+        $asTask = $asTaskGeneric.MakeGenericMethod($resultType)
+        $netTask = $asTask.Invoke($null, @($winRtTask))
+        $netTask.Wait(-1) | Out-Null
+        return $netTask.Result
+      }
+
+      function AwaitAction($winRtAction) {
+        $netTask = $asTaskAction.Invoke($null, @($winRtAction))
+        $netTask.Wait(-1) | Out-Null
+      }
+
+      $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+      if (-not $engine) {
+        $lang = [Windows.Globalization.Language]::new("en-US")
+        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+      }
+
+      function Read-StreamOcr($stream) {
+        $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bmp = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $ocrResult = Await ($engine.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        return $ocrResult.Text
+      }
+
+      $allText = @()
+      ${bodyScript}
+
+      if ($allText.Count -gt 0) {
+        [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+        Write-Output ($allText -join [Environment]::NewLine)
+      }
+    `;
 
     return new Promise((resolve) => {
-      // Use Windows.Data.Pdf + Windows.Media.Ocr natively in PowerShell without external tools
-      const psScript = `
-        $ErrorActionPreference = 'Stop'
-        Add-Type -AssemblyName System.Drawing
-        [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
-        [Windows.Media.Ocr.OcrEngine, Windows.Media.Ocr, ContentType = WindowsRuntime] | Out-Null
-
-        $fileTask = [Windows.Storage.StorageFile]::GetFileFromPathAsync("${p.replace(/\\/g, "\\\\")}")
-        $file = $fileTask.GetAwaiter().GetResult()
-        $pdfTask = [Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)
-        $pdf = $pdfTask.GetAwaiter().GetResult()
-
-        $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-        $total = [Math]::Min($pdf.PageCount, ${maxPages})
-        $allText = @()
-
-        for ($i = 0; $i -lt $total; $i++) {
-            $page = $pdf.GetPage($i)
-            $memStream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-            $renderTask = $page.RenderToStreamAsync($memStream)
-            $renderTask.GetAwaiter().GetResult()
-
-            $decoderTask = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($memStream)
-            $decoder = $decoderTask.GetAwaiter().GetResult()
-            $bmpTask = $decoder.GetSoftwareBitmapAsync()
-            $softwareBmp = $bmpTask.GetAwaiter().GetResult()
-
-            $ocrTask = $engine.RecognizeAsync($softwareBmp)
-            $ocrResult = $ocrTask.GetAwaiter().GetResult()
-
-            if ($ocrResult.Text) {
-                $allText += "--- Page $($i+1) ---"
-                $allText += $ocrResult.Text
-            }
-        }
-
-        if ($allText.Count -gt 0) {
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-            Write-Output ($allText -join [Environment]::NewLine)
-        }
-      `;
-
       const encoded = Buffer.from(psScript, "utf16le").toString("base64");
       const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
         windowsHide: true,
@@ -671,13 +685,71 @@ export class ScreenEngine {
 
       child.on("close", (code) => {
         if (code === 0 && stdout.trim().length > 0) {
-          resolve({ ok: true, text: stdout.trim(), pagesProcessed: maxPages });
+          resolve({ ok: true, text: stdout.trim(), pagesProcessed });
         } else {
-          resolve({ ok: false, error: stderr.trim() || "No text could be extracted via OCR from this PDF." });
+          resolve({ ok: false, error: stderr.trim() || emptyError });
         }
       });
 
       child.on("error", (err) => resolve({ ok: false, error: err.message }));
     });
+  }
+
+  public async ocrScannedPdf(pdfPath: string, maxPages: number = 10): Promise<{ ok: boolean; text?: string; pagesProcessed?: number; error?: string }> {
+    const p = path.resolve(pdfPath);
+    if (!fs.existsSync(p)) return { ok: false, error: `PDF file not found: '${p}'` };
+
+    const safePdfPath = p.replace(/'/g, "''");
+    const body = `
+      [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime] | Out-Null
+      $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync('${safePdfPath}')) ([Windows.Storage.StorageFile])
+      $pdf = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+      $total = [Math]::Min($pdf.PageCount, ${maxPages})
+      for ($i = 0; $i -lt $total; $i++) {
+        $page = $pdf.GetPage($i)
+        $renderOpts = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+        $renderOpts.DestinationWidth = [uint32]([Math]::Max(1600, [int]($page.Size.Width * 2)))
+        $memStream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+        try {
+          AwaitAction ($page.RenderToStreamAsync($memStream, $renderOpts))
+          $memStream.Seek(0)
+          $txt = Read-StreamOcr $memStream
+          if ($txt) {
+            $allText += "--- Page $($i+1) ---"
+            $allText += $txt
+          }
+        } finally {
+          if ($memStream) { $memStream.Dispose() }
+        }
+      }
+    `;
+    return this.runWinRtOcrScript(body, maxPages, "No text could be extracted via OCR from this PDF.");
+  }
+
+  /** Runs batch Windows.Media.Ocr over an ordered list of image files in one PowerShell process. */
+  public async ocrImages(items: Array<{ label: string; imagePath: string }>): Promise<{ ok: boolean; text?: string; pagesProcessed?: number; error?: string }> {
+    if (!items || items.length === 0) return { ok: false, error: "No images provided for OCR." };
+    const entriesLiteral = items
+      .map((it) => `@{ label = '${it.label.replace(/'/g, "''")}'; path = '${path.resolve(it.imagePath).replace(/'/g, "''")}' }`)
+      .join(", ");
+
+    const body = `
+      $items = @(${entriesLiteral})
+      foreach ($it in $items) {
+        if (-not (Test-Path $it.path)) { continue }
+        $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($it.path)) ([Windows.Storage.StorageFile])
+        $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        try {
+          $txt = Read-StreamOcr $stream
+          if ($txt) {
+            $allText += "--- $($it.label) ---"
+            $allText += $txt
+          }
+        } finally {
+          if ($stream) { $stream.Dispose() }
+        }
+      }
+    `;
+    return this.runWinRtOcrScript(body, items.length, "No text could be extracted via OCR from these slide images.");
   }
 }

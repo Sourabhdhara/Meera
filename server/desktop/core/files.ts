@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
+import * as zlib from "zlib";
 import { spawn } from "child_process";
 
 // ---------------------------------------------------------------------------
@@ -179,30 +180,169 @@ export class FileEngine {
     }
   }
 
-  public async search(query: string, searchDir: string = "~"): Promise<{ ok: boolean; count: number; matches: string[]; error?: string }> {
-    const root = this.resolvePath(searchDir);
-    const q = query.toLowerCase().trim();
-    const matches: string[] = [];
+  private static levenshtein(a: string, b: string): number {
+    if (a === b) return 0;
+    if (!a.length) return b.length;
+    if (!b.length) return a.length;
+    const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+    for (let i = 1; i <= a.length; i++) {
+      let corner = prev[0];
+      prev[0] = i;
+      for (let j = 1; j <= b.length; j++) {
+        const up = prev[j];
+        prev[j] = a[i - 1] === b[j - 1] ? corner : 1 + Math.min(corner, prev[j], prev[j - 1]);
+        corner = up;
+      }
+    }
+    return prev[b.length];
+  }
 
-    const scan = async (dir: string, depth: number) => {
-      if (depth > 4 || matches.length >= 50) return;
+  private static matchScore(entryName: string, query: string): number {
+    const rawQ = query.trim();
+    if (!rawQ) return 0;
+
+    // Glob/wildcard matching (e.g. '*.pptx', '*.ppt*', '*PS2*', 'receipt?.pdf')
+    if (rawQ.includes("*") || rawQ.includes("?")) {
+      const bare = rawQ.replace(/[*?.]/g, "").trim();
+      if (!bare) return 0;
+      const escaped = rawQ
+        .toLowerCase()
+        .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+        .replace(/\*+/g, ".*")
+        .replace(/\?/g, ".");
       try {
-        const list = await fs.promises.readdir(dir, { withFileTypes: true });
-        for (const item of list) {
-          if (item.name.startsWith(".") || item.name === "node_modules" || item.name === "AppData") continue;
-          const full = path.join(dir, item.name);
-          if (item.name.toLowerCase().includes(q)) {
-            matches.push(full);
-          }
-          if (item.isDirectory()) {
-            await scan(full, depth + 1);
-          }
+        if (new RegExp(`^${escaped}$`, "i").test(entryName)) return 4;
+      } catch {}
+    }
+
+    const norm = (s: string) => s.toLowerCase().replace(/[*?_\-]+/g, " ").replace(/\s+/g, " ").trim();
+    const nNorm = norm(entryName);
+    const qNorm = norm(rawQ);
+    if (!qNorm) return 0;
+    if (nNorm === qNorm) return 4;
+    if (nNorm.includes(qNorm)) return 3;
+
+    const qTokens = qNorm.split(" ").filter(Boolean);
+    const nTokens = nNorm.split(" ").filter(Boolean);
+    if (qTokens.length === 0 || nTokens.length === 0) return 0;
+
+    // Require every query token to match (directly or within 1 typo for length >= 4/5)
+    // so British/American spellings (e.g. 'practice' vs 'practise') still match cleanly.
+    const allMatched = qTokens.every((qt) =>
+      nTokens.some((nt) => {
+        if (nt.includes(qt)) return true;
+        const minLen = qTokens.length > 1 ? 4 : 5;
+        if (qt.length >= minLen && Math.abs(nt.length - qt.length) <= 1) {
+          return FileEngine.levenshtein(qt, nt) <= 1;
         }
+        return false;
+      })
+    );
+    return allMatched ? 2 : 0;
+  }
+
+  public async search(query: string, searchDir: string = "~"): Promise<{ ok: boolean; count: number; matches: string[]; searched_priority_first?: boolean; note?: string; error?: string }> {
+    const rawDir = (searchDir || "~").trim();
+    const q = query.trim();
+    if (!q) return { ok: true, count: 0, matches: [] };
+
+    const home = os.homedir();
+    const resolvedRoot = this.resolvePath(rawDir);
+    const isDriveRoot = /^[a-zA-Z]:[\\/]?$/.test(resolvedRoot);
+    const isHomeOrBroad = rawDir === "~" || resolvedRoot.toLowerCase() === home.toLowerCase() || isDriveRoot;
+
+    const ignoreDirs = new Set([
+      "node_modules", ".git", "dist", ".next", "build", ".venv", "venv", "__pycache__",
+      "appdata", "local settings", "application data", "my documents", "nethood", "printhood",
+      "recent", "sendto", "templates", "cookies", "start menu",
+      "windows", "program files", "program files (x86)", "programdata",
+      "$recycle.bin", "system volume information", "recovery", "perflogs", "$winreagent"
+    ]);
+
+    const userPriorityFolders = ["Desktop", "Downloads", "Documents", "Videos", "Pictures", "Music", "OneDrive"];
+    const queue: Array<{ dir: string; depth: number; maxDepth: number }> = [];
+    const queued = new Set<string>();
+    const enqueue = (dirPath: string, depth: number, maxDepth: number) => {
+      try {
+        const key = path.resolve(dirPath).toLowerCase();
+        if (queued.has(key)) return;
+        if (!fs.existsSync(dirPath)) return;
+        queued.add(key);
+        queue.push({ dir: dirPath, depth, maxDepth });
       } catch {}
     };
 
-    await scan(root, 0);
-    return { ok: true, count: matches.length, matches };
+    if (isHomeOrBroad) {
+      // Phase 1: Always search standard User folders first (where users save files/projects).
+      for (const folder of userPriorityFolders) {
+        enqueue(path.join(home, folder), 0, 5);
+      }
+      const oneDrive = path.join(home, "OneDrive");
+      for (const sub of ["Desktop", "Documents", "Pictures", "Videos"]) {
+        enqueue(path.join(oneDrive, sub), 0, 5);
+      }
+      // Phase 2: Remainder of current user's home directory, then explicit root if drive-wide.
+      enqueue(home, 0, 4);
+      if (isDriveRoot) {
+        enqueue(resolvedRoot, 0, 4);
+      }
+    } else {
+      enqueue(resolvedRoot, 0, 5);
+    }
+
+    const scored: Array<{ path: string; score: number }> = [];
+    const seenMatches = new Set<string>();
+    const startedAt = Date.now();
+    const TIME_BUDGET_MS = 4500;
+    const MAX_MATCHES = 30;
+    const MAX_DIRS_VISITED = 2500;
+    let dirsVisited = 0;
+    let timedOut = false;
+
+    while (queue.length > 0 && scored.length < MAX_MATCHES && dirsVisited < MAX_DIRS_VISITED) {
+      if (Date.now() - startedAt > TIME_BUDGET_MS) {
+        timedOut = true;
+        break;
+      }
+      const current = queue.shift()!;
+      if (current.depth > current.maxDepth) continue;
+      dirsVisited++;
+
+      try {
+        const list = await fs.promises.readdir(current.dir, { withFileTypes: true });
+        for (const item of list) {
+          if (item.isSymbolicLink()) continue;
+          const lowerName = item.name.toLowerCase();
+          if (item.name.startsWith(".") || ignoreDirs.has(lowerName)) continue;
+
+          const full = path.join(current.dir, item.name);
+          const score = FileEngine.matchScore(item.name, q);
+          if (score > 0 && !seenMatches.has(full.toLowerCase())) {
+            seenMatches.add(full.toLowerCase());
+            scored.push({ path: full, score });
+            if (scored.length >= MAX_MATCHES) break;
+          }
+
+          if (item.isDirectory() && current.depth < current.maxDepth) {
+            const fullKey = path.resolve(full).toLowerCase();
+            if (!queued.has(fullKey)) {
+              queued.add(fullKey);
+              queue.push({ dir: full, depth: current.depth + 1, maxDepth: current.maxDepth });
+            }
+          }
+        }
+      } catch {}
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const matches = scored.map((m) => m.path);
+    return {
+      ok: true,
+      count: matches.length,
+      matches,
+      searched_priority_first: isHomeOrBroad,
+      ...(timedOut ? { note: "Stopped early after 4.5s scan budget to keep voice responsive." } : {})
+    };
   }
 
   public safeDelete(targetPath: string): Promise<{ ok: boolean; result?: string; error?: string }> {
@@ -285,7 +425,14 @@ export class FileEngine {
         };
       }
 
-      if (ext === ".txt" || ext === ".md" || ext === ".json" || ext === ".csv" || ext === ".log" || ext === ".html") {
+      const plainTextExts = new Set([
+        ".txt", ".md", ".json", ".csv", ".log", ".html", ".htm", ".xml",
+        ".yaml", ".yml", ".ini", ".conf", ".cfg", ".env",
+        ".bat", ".cmd", ".ps1", ".psm1", ".sh",
+        ".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx",
+        ".css", ".scss", ".sql", ".c", ".cpp", ".h", ".hpp", ".java", ".reg"
+      ]);
+      if (plainTextExts.has(ext)) {
         const data = await fs.promises.readFile(p, "utf-8");
         const truncated = data.length > maxCharacters;
         return {
@@ -295,13 +442,190 @@ export class FileEngine {
         };
       }
 
+      if (ext === ".pptx") {
+        const dataBuffer = await fs.promises.readFile(p);
+        const { slideCount, text, hasText } = FileEngine.extractPptxText(dataBuffer);
+        if (!hasText || !text) {
+          return {
+            ok: false,
+            format: "pptx",
+            pages: slideCount,
+            error: `No readable text found inside PowerPoint file '${path.basename(p)}'.`
+          };
+        }
+        const truncated = text.length > maxCharacters;
+        return {
+          ok: true,
+          format: "pptx",
+          pages: slideCount,
+          text: truncated ? text.slice(0, maxCharacters) + "\n...[truncated]" : text
+        };
+      }
+
       return {
         ok: false,
-        error: `Unsupported document format '${ext}'. Supported formats: .pdf, .docx, .txt, .md, .csv, .json, .png, .jpg (for images use find_text_in_image or read_document).`
+        error: `Unsupported document format '${ext}'. Supported formats: .pdf, .docx, .pptx, .txt, .md, .csv, .json, .png, .jpg (for images use find_text_in_image or read_document).`
       };
     } catch (err: any) {
       return { ok: false, error: `Failed parsing document '${path.basename(p)}': ${err.message}` };
     }
+  }
+
+  /** Reads matching uncompressed/deflated entries from a ZIP buffer via its Central Directory. */
+  private static readZipEntries(buf: Buffer, matchPath: (name: string) => boolean): Map<string, Buffer> {
+    const out = new Map<string, Buffer>();
+    const minOff = Math.max(0, buf.length - 65557);
+    let eocd = -1;
+    for (let i = buf.length - 22; i >= minOff; i--) {
+      if (buf.readUInt32LE(i) === 0x06054b50) {
+        eocd = i;
+        break;
+      }
+    }
+    if (eocd < 0) return out;
+
+    const cdSize = buf.readUInt32LE(eocd + 12);
+    const cdOffset = buf.readUInt32LE(eocd + 16);
+    const cdEnd = Math.min(buf.length, cdOffset + cdSize);
+
+    let ptr = cdOffset;
+    while (ptr + 46 <= cdEnd && buf.readUInt32LE(ptr) === 0x02014b50) {
+      const method = buf.readUInt16LE(ptr + 10);
+      const compSize = buf.readUInt32LE(ptr + 20);
+      const nameLen = buf.readUInt16LE(ptr + 28);
+      const extraLen = buf.readUInt16LE(ptr + 30);
+      const commentLen = buf.readUInt16LE(ptr + 32);
+      const localOff = buf.readUInt32LE(ptr + 42);
+      const entryName = buf.toString("utf8", ptr + 46, ptr + 46 + nameLen);
+      ptr += 46 + nameLen + extraLen + commentLen;
+
+      if (!matchPath(entryName) || localOff + 30 > buf.length || buf.readUInt32LE(localOff) !== 0x04034b50) continue;
+
+      const lNameLen = buf.readUInt16LE(localOff + 26);
+      const lExtraLen = buf.readUInt16LE(localOff + 28);
+      const dataStart = localOff + 30 + lNameLen + lExtraLen;
+      const dataEnd = Math.min(buf.length, dataStart + compSize);
+      const slice = buf.subarray(dataStart, dataEnd);
+
+      try {
+        const raw = method === 0 ? slice : method === 8 ? zlib.inflateRawSync(slice) : null;
+        if (raw) out.set(entryName, raw);
+      } catch {}
+    }
+    return out;
+  }
+
+  /** Extracts slide text from a .pptx OOXML ZIP archive without external dependencies. */
+  private static extractPptxText(buf: Buffer): { slideCount: number; text: string; hasText: boolean } {
+    const entries = FileEngine.readZipEntries(buf, (n) => /^ppt\/slides\/slide\d+\.xml$/i.test(n));
+    const slides: Array<{ num: number; xml: string }> = [];
+    for (const [name, raw] of entries.entries()) {
+      const m = name.match(/^ppt\/slides\/slide(\d+)\.xml$/i);
+      if (m) slides.push({ num: Number(m[1]), xml: raw.toString("utf8") });
+    }
+    slides.sort((a, b) => a.num - b.num);
+
+    const decodeXml = (s: string) =>
+      s
+        .replace(/&amp;/g, "&")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)))
+        .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
+
+    const sections: string[] = [];
+    let hasText = false;
+    for (const slide of slides) {
+      const paras: string[] = [];
+      const pRe = /<a:p\b[\s\S]*?<\/a:p>/g;
+      let pm: RegExpExecArray | null;
+      while ((pm = pRe.exec(slide.xml)) !== null) {
+        const runs: string[] = [];
+        const tRe = /<a:t\b[^>]*>([\s\S]*?)<\/a:t>/g;
+        let tm: RegExpExecArray | null;
+        while ((tm = tRe.exec(pm[0])) !== null) {
+          runs.push(decodeXml(tm[1]));
+        }
+        const line = runs.join("").trim();
+        if (line) paras.push(line);
+      }
+      if (paras.length > 0) hasText = true;
+      sections.push(`--- Slide ${slide.num} ---\n${paras.length > 0 ? paras.join("\n") : "(no text on slide)"}`);
+    }
+
+    return { slideCount: slides.length, text: hasText ? sections.join("\n\n").trim() : "", hasText };
+  }
+
+  /** Extracts embedded slide images in slide order so image-based PPTX decks can be OCR'd. */
+  public async extractPptxSlideImages(
+    targetPath: string,
+    outDir: string,
+    maxSlides: number = 12
+  ): Promise<Array<{ label: string; imagePath: string }>> {
+    const p = this.resolvePath(targetPath);
+    if (!fs.existsSync(p)) return [];
+    const buf = await fs.promises.readFile(p);
+    const entries = FileEngine.readZipEntries(
+      buf,
+      (n) => /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/i.test(n)
+        || /^ppt\/media\/.+\.(png|jpe?g|bmp|webp|tiff?)$/i.test(n)
+    );
+
+    const mediaByLower = new Map<string, { name: string; data: Buffer }>();
+    const relsBySlide: Array<{ num: number; xml: string }> = [];
+    for (const [name, data] of entries.entries()) {
+      const rm = name.match(/^ppt\/slides\/_rels\/slide(\d+)\.xml\.rels$/i);
+      if (rm) {
+        relsBySlide.push({ num: Number(rm[1]), xml: data.toString("utf8") });
+      } else {
+        mediaByLower.set(name.toLowerCase(), { name, data });
+      }
+    }
+    relsBySlide.sort((a, b) => a.num - b.num);
+
+    await fs.promises.mkdir(outDir, { recursive: true });
+    const ordered: Array<{ label: string; imagePath: string }> = [];
+    const usedMedia = new Set<string>();
+
+    for (const rel of relsBySlide) {
+      if (ordered.length >= maxSlides) break;
+      const targetMatches = rel.xml.matchAll(/Target=["']([^"']+)["']/gi);
+      for (const tm of targetMatches) {
+        const rawTarget = tm[1].replace(/\\/g, "/");
+        const resolvedName = rawTarget.startsWith("../")
+          ? `ppt/${rawTarget.slice(3)}`
+          : rawTarget.startsWith("ppt/")
+            ? rawTarget
+            : `ppt/slides/${rawTarget}`;
+        const hit = mediaByLower.get(resolvedName.toLowerCase());
+        if (hit && !usedMedia.has(hit.name.toLowerCase())) {
+          usedMedia.add(hit.name.toLowerCase());
+          const ext = path.extname(hit.name) || ".jpg";
+          const imgPath = path.join(outDir, `slide_${rel.num}${ext}`);
+          await fs.promises.writeFile(imgPath, hit.data);
+          ordered.push({ label: `Slide ${rel.num}`, imagePath: imgPath });
+          break;
+        }
+      }
+    }
+
+    // Fallback if .rels didn't map slides directly: order ppt/media entries numerically.
+    if (ordered.length === 0) {
+      const remaining = [...mediaByLower.values()].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { numeric: true })
+      );
+      for (let i = 0; i < Math.min(maxSlides, remaining.length); i++) {
+        const item = remaining[i];
+        const ext = path.extname(item.name) || ".jpg";
+        const imgPath = path.join(outDir, `slide_${i + 1}${ext}`);
+        await fs.promises.writeFile(imgPath, item.data);
+        ordered.push({ label: `Slide ${i + 1}`, imagePath: imgPath });
+      }
+    }
+
+    return ordered;
   }
 }
 

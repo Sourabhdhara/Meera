@@ -18,10 +18,12 @@
     "electron": "electron electron/main.cjs",
     "server": "node dist/server.cjs",
     "start": "cmd /c \"set ELECTRON_RUN_AS_NODE=& electron electron/main.cjs\"",
-    "build": "node scripts/build.js"
+    "build": "node scripts/build.js",
+    "postinstall": "node scripts/patch-gmail-mcp.js"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
+    "@mcp-z/mcp-gmail": "2.5.4",
     "@tailwindcss/vite": "^4.1.14",
     "@vitejs/plugin-react": "^5.0.4",
     "bytenode": "^2.1.0",

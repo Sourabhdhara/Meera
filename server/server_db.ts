@@ -435,15 +435,6 @@ export async function dbInsertEpisode(episode: MemoryEpisode): Promise<void> {
   flushToDiskSync();
 }
 
-export async function dbDeleteEpisode(id: string): Promise<boolean> {
-  const db = await getDb();
-  const stmt = db.prepare("DELETE FROM episodes WHERE id = ?;");
-  stmt.run([id]);
-  stmt.free();
-  flushToDiskSync();
-  return true;
-}
-
 export async function dbInsertUserTranscript(sessionId: string, text: string): Promise<void> {
   const trimmed = (text || "").trim();
   if (!trimmed) return;

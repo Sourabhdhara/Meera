@@ -1,6 +1,6 @@
 [{
     "name": "get_current_time",
-    "description": "Returns the authoritative current local date and time from this computer. STRICT: ONLY call this tool when the user explicitly asks for the current time, clock, or date (or a date-bounded search like 'today'). NEVER call it on brief acknowledgments or ambiguous single-word interjections in any language. Default timezone is Asia/Kolkata (IST).",
+    "description": "Returns the authoritative current local date and time from this computer. STRICT: ONLY call this tool when the user EXPLICITLY asks what time, clock, day, or date it is. NEVER call it on 'very good', 'okay', greetings, or any unrelated turn. Default timezone is Asia/Kolkata (IST).",
     "parameters": { "type": "OBJECT", "properties": { "timezone": { "type": "STRING" } } }
   },
   {
@@ -246,7 +246,7 @@
   },
   {
     "name": "search_files",
-    "description": "Searches for files matching a filename or extension pattern recursively.",
+    "description": "Fast search for files AND folders matching a name, pattern, or close spelling. Always checks user folders (Desktop, Downloads, Documents, Videos, Pictures, Music, OneDrive) first in milliseconds before scanning broader paths.",
     "parameters": {
       "type": "OBJECT",
       "properties": {
@@ -297,13 +297,13 @@
   },
   {
     "name": "read_document",
-    "description": "Extracts and reads full text content from documents, PDFs (.pdf via pdf-parse), Word documents (.docx via mammoth), or image files (.png/.jpg via OCR) in the background without needing to open them.",
+    "description": "Extracts and reads full text content from documents, PDFs (.pdf via pdf-parse), Word documents (.docx via mammoth), PowerPoint presentations (.pptx), or image files (.png/.jpg via OCR) in the background without needing to open them.",
     "parameters": {
       "type": "OBJECT",
       "properties": {
         "path": {
           "type": "STRING",
-          "description": "Path to the document or image file (supports .pdf, .docx, .txt, .md, .csv, .json, .png, .jpg)."
+          "description": "Path to the document, script, or image file (supports .pdf, .docx, .pptx, .txt, .md, .csv, .json, .log, .bat, .cmd, .ps1, .py, .js, .ts, .png, .jpg)."
         },
         "max_characters": {
           "type": "INTEGER",
@@ -709,12 +709,16 @@
   },
   {
     "name": "open_path_or_file",
-    "description": "Opens a file, document, or directory in its default Windows associated program (e.g. a PDF in PDF reader, an image in Photos, a project folder in Explorer).",
+    "description": "Opens a file, document, or directory in its default Windows associated program, or safely inside Notepad without executing when open_in_notepad=true (use open_in_notepad=true to view .bat/.cmd/.ps1/code files without running them).",
     "parameters": {
       "type": "OBJECT",
       "properties": {
         "path": {
           "type": "STRING"
+        },
+        "open_in_notepad": {
+          "type": "BOOLEAN",
+          "description": "Set true to open a script or text file safely in Notepad without executing it."
         }
       },
       "required": [

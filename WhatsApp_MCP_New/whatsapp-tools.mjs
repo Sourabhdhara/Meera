@@ -30,7 +30,36 @@ export const TOOL_DEFINITIONS = [
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
 
 const id = (value) => String(value || "").includes("@") ? String(value) : `${String(value || "").replace(/\D/g, "")}@c.us`;
-const chat = async (client, value) => client.getChatById(String(value));
+const withTimeout = (promise, ms, label) =>
+  Promise.race([
+    promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms))
+  ]);
+
+const chat = async (client, value) => {
+  const raw = String(value || "").trim();
+  if (!raw) throw new Error("chat_id is required.");
+  if (raw.includes("@")) {
+    return await withTimeout(client.getChatById(raw), 6000, `getChatById(${raw})`);
+  }
+  const digits = raw.replace(/\D/g, "");
+  const lower = raw.toLowerCase();
+  const chats = await withTimeout(client.getChats(), 6000, "getChats");
+  const matched = chats.find((c) => {
+    const serialized = String(c?.id?._serialized || "");
+    const userDigits = String(c?.id?.user || "").replace(/\D/g, "");
+    const name = String(c?.name || "").toLowerCase();
+    if (digits.length >= 6 && (userDigits === digits || userDigits.endsWith(digits) || digits.endsWith(userDigits))) {
+      return true;
+    }
+    return name === lower || (lower.length >= 3 && name.includes(lower));
+  });
+  if (matched) return matched;
+  if (digits.length >= 11) {
+    return await withTimeout(client.getChatById(`${digits}@c.us`), 6000, `getChatById(${digits}@c.us)`);
+  }
+  throw new Error(`Chat not found for "${raw}". Use whatsapp_list_chats or whatsapp_search_contacts to get the exact chat_id.`);
+};
 
 export async function executeWhatsAppTool(name, args = {}, client, state) {
   try {

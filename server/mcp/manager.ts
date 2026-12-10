@@ -280,6 +280,34 @@ export class McpManager {
       } else if (!res.query) {
         res.query = { rawGmailQuery: "in:inbox" };
       }
+      // @mcp-z/mcp-gmail advertises `isRead` in its schema but its query-builder throws
+      // `Unknown node: {"isRead":false}` at runtime; translate `isRead` to `label: "UNREAD"`.
+      const normalizeGmailQueryNode = (node: any): any => {
+        if (Array.isArray(node)) return node.map(normalizeGmailQueryNode);
+        if (!node || typeof node !== "object") return node;
+        const out: Record<string, any> = {};
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "$and" || k === "$or") {
+            out[k] = Array.isArray(v) ? v.map(normalizeGmailQueryNode) : v;
+          } else if (k === "$not") {
+            out[k] = normalizeGmailQueryNode(v);
+          } else if (k !== "isRead") {
+            out[k] = v;
+          }
+        }
+        if ("isRead" in node) {
+          const readNode = node.isRead ? { $not: { label: "UNREAD" } } : { label: "UNREAD" };
+          const extraEntries = Object.entries(out);
+          if (extraEntries.length === 0) return readNode;
+          return {
+            $and: [readNode, ...extraEntries.map(([ek, ev]) => ({ [ek]: ev }))]
+          };
+        }
+        return out;
+      };
+      if (res.query && typeof res.query === "object") {
+        res.query = normalizeGmailQueryNode(res.query);
+      }
     }
     // Edge case: Google Drive files-search expects structured query or rawDriveQuery object
     if (id === "google-drive" && original === "files-search") {

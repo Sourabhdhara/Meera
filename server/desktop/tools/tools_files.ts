@@ -1,3 +1,6 @@
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import { BaseTool } from "../base";
 
 export class ReadFileTool extends BaseTool {
@@ -68,11 +71,11 @@ export class ListFolderTool extends BaseTool {
 
 export class SearchFilesTool extends BaseTool {
   name = "search_files";
-  description = "Searches for files matching a filename or extension pattern recursively.";
+  description = "Searches for files and folders matching a name, pattern, or close spelling recursively, automatically checking user folders (Desktop, Downloads, Documents, Videos, Pictures, Music, OneDrive) first before broader directories.";
 
   async run(args: { filename_query: string; search_directory?: string }) {
     const res = await this.files.search(args.filename_query, args.search_directory || "~");
-    return { result: res.matches, count: res.count };
+    return { result: res.matches, count: res.count, ...(res.note ? { note: res.note } : {}) };
   }
 }
 
@@ -99,7 +102,7 @@ export class WriteToNotepadTool extends BaseTool {
 
 export class ReadDocumentTool extends BaseTool {
   name = "read_document";
-  description = "Extracts and reads full text content from documents, digital or scanned PDFs (.pdf), Word documents (.docx), or image files (.png/.jpg/.jpeg/.webp/.bmp/.tiff via OCR) in the background.";
+  description = "Extracts and reads full text content from documents, digital or scanned PDFs (.pdf), Word documents (.docx), PowerPoint presentations (.pptx), script/code/text files (.bat, .cmd, .ps1, .py, .js, .ts, .txt, .log, .json), or image files (.png/.jpg/.jpeg/.webp/.bmp/.tiff via OCR) safely without opening or executing them.";
 
   async run(args: { path: string; max_characters?: number }) {
     if (!args?.path) this.fail("File path is required.");
@@ -126,6 +129,31 @@ export class ReadDocumentTool extends BaseTool {
           source: "Windows.Data.Pdf + Windows.Media.Ocr",
           pages_processed: scannedRes.pagesProcessed
         };
+      }
+    }
+
+    // 4. Fallback for image-only PowerPoint (.pptx): OCR embedded slide images in slide order.
+    if (ext === "pptx" && (!docRes.ok || !docRes.text || docRes.text.trim().length < 20)) {
+      const tmpDir = path.join(os.tmpdir(), `meera-pptx-ocr-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+      try {
+        const slideImages = await this.files.extractPptxSlideImages(resolvedPath, tmpDir, 12);
+        if (slideImages.length > 0) {
+          const ocrRes = await this.screen.ocrImages(slideImages);
+          if (ocrRes.ok && ocrRes.text) {
+            const maxChars = args.max_characters || 25000;
+            const outText = ocrRes.text.length > maxChars
+              ? ocrRes.text.slice(0, maxChars) + "\n...[truncated]"
+              : ocrRes.text;
+            return {
+              result: outText,
+              format: "image_pptx",
+              source: "Windows.Media.Ocr",
+              pages_processed: ocrRes.pagesProcessed
+            };
+          }
+        }
+      } finally {
+        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
       }
     }
 

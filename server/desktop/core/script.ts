@@ -63,6 +63,15 @@ export class ScriptEngine {
         return `Execution blocked: forbidden dangerous command detected ('${pattern}').`;
       }
     }
+    // Block un-scoped full-drive recursive scans (e.g. Get-ChildItem -Path C:\ -Recurse) that freeze live voice calls.
+    const isDriveRootRecurse =
+      (/\b(?:get-childitem|gci|dir|ls)\b[^\r\n|]*-recurse\b/i.test(scriptText)
+        && /(?:^|[\s"'=])[a-z]:[\\/*]{0,2}(?:$|[\s"';|])/im.test(scriptText)
+        && !/-depth\s+\d+/i.test(scriptText))
+      || /(?:^|[\s&|])dir\b[^\r\n]*\/s\b[^\r\n]*(?:^|[\s"'])[a-z]:[\\/*]{0,2}(?:$|[\s"'])/im.test(scriptText);
+    if (isDriveRootRecurse) {
+      return "Blocked un-scoped whole-drive recursive scan (freezes live voice). Always call 'search_files' first — it automatically prioritizes Desktop, Downloads, Documents, Videos, Pictures, Music, and OneDrive in milliseconds — or search specific user directories with '-Depth'.";
+    }
     return null;
   }
 

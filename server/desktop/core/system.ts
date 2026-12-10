@@ -156,9 +156,9 @@ export class SystemEngine {
 
   public runPowerShell(script: string, timeoutMs: number = 10000): Promise<{ ok: boolean; stdout: string; stderr: string; returncode: number }> {
     return new Promise((resolve) => {
-      // Lower process priority of background child PowerShell processes to 'BelowNormal' or 'Idle'
-      // so desktop checks NEVER steal CPU threads from audio streaming / WebSocket processing!
-      const priScript = `[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal';\n` + script;
+      // Lower process priority and silence non-error progress streams so PowerShell
+      // desktop checks never steal audio CPU threads or emit CLIXML progress noise on stderr.
+      const priScript = `$ProgressPreference = 'SilentlyContinue'; [System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal';\n` + script;
       const encoded = Buffer.from(priScript, "utf16le").toString("base64");
       const child = spawn("powershell.exe", [
         "-NoProfile",
@@ -712,7 +712,7 @@ ${AUDIO_CSHARP_DEF}
     return { ok: true, result: "Computer workstation locked successfully." };
   }
 
-  public openPathOrFile(filePath: string): { ok: boolean; result?: string; path?: string; error?: string } {
+  public openPathOrFile(filePath: string, openInNotepad: boolean = false): { ok: boolean; result?: string; path?: string; error?: string } {
     if (!filePath || !filePath.trim()) {
       return { ok: false, error: "Path cannot be empty." };
     }
@@ -723,13 +723,32 @@ ${AUDIO_CSHARP_DEF}
       raw = raw.replace(/%([^%]+)%/g, (_, name) => process.env[name] || "");
     }
 
-    // 2. Expand ~/ tilde to user home
-    if (raw.startsWith("~/") || raw === "~") {
+    // 2. Expand ~/ or ~\ tilde to user home
+    if (raw.startsWith("~/") || raw.startsWith("~\\") || raw === "~") {
       raw = path.join(os.homedir(), raw.slice(1));
     }
 
-    // 3. Resolve cleanly to normalized Windows path
-    const resolvedPath = path.resolve(raw);
+    // 3. Resolve cleanly to normalized Windows path (with LLM markdown \_ and user-home fallbacks)
+    const resolveCandidates = (p: string): string => {
+      const normalized = path.resolve(p);
+      if (fs.existsSync(normalized)) return normalized;
+      if (normalized.includes("\\_")) {
+        const unescaped = normalized.replace(/\\_/g, "_");
+        if (fs.existsSync(unescaped)) return unescaped;
+      }
+      return normalized;
+    };
+
+    let resolvedPath = resolveCandidates(raw);
+    if (!fs.existsSync(resolvedPath) && !path.isAbsolute(raw)) {
+      for (const base of [os.homedir(), path.join(os.homedir(), "OneDrive")]) {
+        const candidate = resolveCandidates(path.join(base, raw));
+        if (fs.existsSync(candidate)) {
+          resolvedPath = candidate;
+          break;
+        }
+      }
+    }
 
     // 4. Verify path existence before blindly spawning
     if (!fs.existsSync(resolvedPath)) {
@@ -741,8 +760,15 @@ ${AUDIO_CSHARP_DEF}
     }
 
     try {
+      if (openInNotepad) {
+        if (fs.statSync(resolvedPath).isDirectory()) {
+          return { ok: false, path: resolvedPath, error: `'${resolvedPath}' is a folder, not a file, so it cannot be opened in Notepad.` };
+        }
+        spawn("notepad.exe", [resolvedPath], { detached: true, stdio: "ignore" }).unref();
+        return { ok: true, path: resolvedPath, result: `Opened '${path.basename(resolvedPath)}' in Notepad for safe viewing.` };
+      }
       spawn("cmd.exe", ["/c", "start", "", resolvedPath], { detached: true, stdio: "ignore" }).unref();
-      return { ok: true, path: resolvedPath, result: `Successfully opened '${path.basename(resolvedPath)}' in File Explorer.` };
+      return { ok: true, path: resolvedPath, result: `Successfully opened '${path.basename(resolvedPath)}'.` };
     } catch (e: any) {
       return { ok: false, path: resolvedPath, error: `Failed to open path: ${e?.message || e}` };
     }

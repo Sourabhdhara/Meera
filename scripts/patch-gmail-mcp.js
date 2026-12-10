@@ -1,0 +1,156 @@
+import fs from "fs";
+import path from "path";
+
+const pkgDir = path.resolve("node_modules/@mcp-z/mcp-gmail");
+if (!fs.existsSync(pkgDir)) {
+  console.log("[patch-gmail-mcp] @mcp-z/mcp-gmail not installed; skipping.");
+  process.exit(0);
+}
+
+const rfcPath = path.join(pkgDir, "dist/esm/email/composition/rfc822-builder.js");
+const sendPath = path.join(pkgDir, "dist/esm/mcp/tools/message-send.js");
+
+const RFC_MARKER = "/* MEERA_ATTACHMENTS_PATCH */";
+const SEND_MARKER = "/* MEERA_ATTACHMENTS_SEND_PATCH */";
+
+function patchRfc822Builder() {
+  if (!fs.existsSync(rfcPath)) {
+    console.warn("[patch-gmail-mcp] Missing rfc822-builder.js; skipping.");
+    return;
+  }
+  const src = fs.readFileSync(rfcPath, "utf8");
+  if (src.includes(RFC_MARKER)) {
+    console.log("[patch-gmail-mcp] rfc822-builder.js already patched.");
+    return;
+  }
+  const patched = `${RFC_MARKER}
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { formatAddressHeader, formatHeader } from "./header-encoding.js";
+
+const MIME_MAP = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".zip": "application/zip",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+};
+
+function resolveAttachmentPath(rawPath) {
+  let p = String(rawPath || "").trim();
+  if (!p) return "";
+  if (p.startsWith("~/") || p.startsWith("~\\\\")) {
+    p = path.join(os.homedir(), p.slice(2));
+  }
+  const direct = path.resolve(p);
+  if (fs.existsSync(direct)) return direct;
+  if (!path.isAbsolute(p)) {
+    for (const base of [os.homedir(), path.join(os.homedir(), "OneDrive")]) {
+      const candidate = path.resolve(base, p);
+      if (fs.existsSync(candidate)) return candidate;
+    }
+  }
+  throw new Error(\`Attachment file not found: \${rawPath}\`);
+}
+
+function wrapBase64(b64) {
+  return b64.replace(/.{1,76}/g, "$&\\r\\n").trimEnd();
+}
+
+export function buildRfc822FromArgs(args) {
+  const { to = [], cc = [], bcc = [], subject = "", body = "", from = "", contentType = "text", attachments } = args;
+  const headers = [];
+  if (from) headers.push(formatAddressHeader("From", from));
+  if (to && to.length) headers.push(formatAddressHeader("To", to));
+  if (cc && cc.length) headers.push(formatAddressHeader("Cc", cc));
+  if (bcc && bcc.length) headers.push(formatAddressHeader("Bcc", bcc));
+  if (subject) headers.push(formatHeader("Subject", subject));
+  headers.push("MIME-Version: 1.0");
+  const mimeType = contentType === "html" ? "text/html" : "text/plain";
+
+  const list = (Array.isArray(attachments) ? attachments : (attachments ? [attachments] : []))
+    .map((x) => String(x || "").trim())
+    .filter(Boolean);
+
+  if (list.length === 0) {
+    headers.push(\`Content-Type: \${mimeType}; charset=utf-8\`);
+    return \`\${headers.join("\\r\\n")}\\r\\n\\r\\n\${body}\`;
+  }
+
+  const boundary = \`==MEERA_\${Date.now().toString(36)}_\${Math.random().toString(36).slice(2, 8)}\`;
+  headers.push(\`Content-Type: multipart/mixed; boundary="\${boundary}"\`);
+
+  const parts = [
+    \`--\${boundary}\\r\\nContent-Type: \${mimeType}; charset=utf-8\\r\\nContent-Transfer-Encoding: 8bit\\r\\n\\r\\n\${body}\`
+  ];
+
+  for (const rawItem of list) {
+    const filePath = resolveAttachmentPath(rawItem);
+    const filename = path.basename(filePath).replace(/["\\r\\n]/g, "_");
+    const ext = path.extname(filename).toLowerCase();
+    const fileMime = MIME_MAP[ext] || "application/octet-stream";
+    const fileB64 = wrapBase64(fs.readFileSync(filePath).toString("base64"));
+    parts.push(
+      \`--\${boundary}\\r\\nContent-Type: \${fileMime}; name="\${filename}"\\r\\nContent-Disposition: attachment; filename="\${filename}"\\r\\nContent-Transfer-Encoding: base64\\r\\n\\r\\n\${fileB64}\`
+    );
+  }
+
+  parts.push(\`--\${boundary}--\`);
+  return \`\${headers.join("\\r\\n")}\\r\\n\\r\\n\${parts.join("\\r\\n")}\`;
+}
+`;
+  fs.writeFileSync(rfcPath, patched, "utf8");
+  console.log("[patch-gmail-mcp] Patched rfc822-builder.js with multipart/mixed attachment support.");
+}
+
+function patchMessageSend() {
+  if (!fs.existsSync(sendPath)) {
+    console.warn("[patch-gmail-mcp] Missing message-send.js; skipping.");
+    return;
+  }
+  let src = fs.readFileSync(sendPath, "utf8");
+  if (src.includes(SEND_MARKER)) {
+    console.log("[patch-gmail-mcp] message-send.js already patched.");
+    return;
+  }
+
+  const schemaAnchor = "    contentType: ComposeContentTypeSchema\n});";
+  const destructureAnchor = "    const { to, cc, bcc, subject, body, contentType } = params;";
+  const msgArgsAnchor = "        if (subject !== undefined) msgArgs.subject = subject;";
+
+  if (!src.includes(schemaAnchor) || !src.includes(destructureAnchor) || !src.includes(msgArgsAnchor)) {
+    console.warn("[patch-gmail-mcp] message-send.js anchors not found (version mismatch); skipping.");
+    return;
+  }
+
+  src = src.replace(
+    schemaAnchor,
+    `    contentType: ComposeContentTypeSchema,\n    attachments: z.union([z.array(z.string()), z.string()]).optional().describe('Optional local file path(s) to attach to the email')\n});`
+  );
+  src = src.replace(
+    destructureAnchor,
+    "    const { to, cc, bcc, subject, body, contentType, attachments } = params;"
+  );
+  src = src.replace(
+    msgArgsAnchor,
+    "        if (subject !== undefined) msgArgs.subject = subject;\n        if (attachments !== undefined) msgArgs.attachments = attachments;"
+  );
+  src = `${SEND_MARKER}\n${src}`;
+  fs.writeFileSync(sendPath, src, "utf8");
+  console.log("[patch-gmail-mcp] Patched message-send.js with attachments parameter.");
+}
+
+patchRfc822Builder();
+patchMessageSend();

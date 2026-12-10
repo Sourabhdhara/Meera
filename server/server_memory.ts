@@ -2,13 +2,13 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { Memory, MemoryCategory, MemoryEpisode, MemoryTransaction, SearchOptions } from "./src/lib/memoryTypes";
 import { getGeminiApiKey } from "./server_paths";
 import {
+  getDb,
   dbGetAllMemories,
   dbInsertMemory,
   dbDeleteMemory,
   dbTouchMemory,
   dbInsertEpisode,
   dbGetRecentEpisodes,
-  dbGetLatestEpisode,
   dbSearchEpisodes,
 } from "./server_db";
 
@@ -91,7 +91,7 @@ const STOP_WORDS = new Set([
 export function keywordSimilarity(query: string, text: string): number {
   if (!query || !text) return 0;
   const tokenize = (s: string): string[] => {
-    const matches = s.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+    const matches = s.toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu);
     return matches ? matches.filter((w: string) => w.length > 1) : [];
   };
   const qTokens = tokenize(query);
@@ -203,10 +203,13 @@ export async function generateEmbedding(apiKey: string, text: string): Promise<n
       apiKey: cleanKey,
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
-    const res = await ai.models.embedContent({
-      model: "gemini-embedding-2",
-      contents: text.trim(),
-    });
+    const res = await Promise.race([
+      ai.models.embedContent({
+        model: "gemini-embedding-2",
+        contents: text.trim(),
+      }),
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Embedding timeout")), 4500))
+    ]);
     const values = (res as any)?.embeddings?.[0]?.values || (res as any)?.embedding?.values;
     if (Array.isArray(values) && values.length > 0) {
       return values;
@@ -355,8 +358,109 @@ export async function searchMemories(
   return scored.map(s => s.memory);
 }
 
+const RECALL_FILLER_WORDS = new Set([
+  "the", "is", "are", "was", "were", "did", "we", "our", "you", "your", "about", "what", "when", "that", "this",
+  "last", "time", "earlier", "previous", "before", "session", "conversation", "talk", "talks", "chat", "said",
+  "क्या", "हमने", "हम", "तुमने", "तुम", "था", "थी", "थे", "हुई", "करी", "किया", "की", "के", "का", "को", "में",
+  "पर", "से", "और", "बात", "बातचीत", "पहले", "पिछली", "पिछले", "बार", "लास्ट", "टाइम", "सेशन", "वाला", "वाली",
+  "याद", "आ", "रहा", "रही", "है", "हैं", "वो", "वह", "ये", "इस", "उस", "बारे"
+]);
+
+function isGenericRecentRecallQuery(query: string): boolean {
+  const q = (query || "").toLowerCase();
+  return /(last\s+time|last\s+session|previous\s+session|earlier\s+talk|what\s+did\s+we\s+talk|recent\s+chat|पिछली\s+बार|पिछले\s+सेशन|लास्ट\s+टाइम|लास्ट\s+सेशन|क्या\s+बात\s+हुई|क्या\s+बात\s+करी|कहाँ\s+थे\s+हम)/i.test(q);
+}
+
+/** Searches verbatim user_transcripts and meera_transcripts in SQLite so Hindi/Hinglish talks are never missed. */
+export async function searchDialogueTranscripts(
+  query: string,
+  maxTurns: number = 18
+): Promise<Array<{ role: "user" | "meera"; sessionId: string; text: string; createdAt: string }>> {
+  try {
+    const db = await getDb();
+    const stmt = db.prepare(`
+      SELECT 'user' as role, session_id, text, created_at FROM user_transcripts
+      UNION ALL
+      SELECT 'meera' as role, session_id, text, created_at FROM meera_transcripts
+      ORDER BY created_at DESC LIMIT 1200;
+    `);
+    const rows: Array<{ role: "user" | "meera"; sessionId: string; text: string; createdAt: string }> = [];
+    while (stmt.step()) {
+      const r = stmt.getAsObject() as any;
+      rows.push({
+        role: r.role as "user" | "meera",
+        sessionId: String(r.session_id || ""),
+        text: String(r.text || ""),
+        createdAt: String(r.created_at || "")
+      });
+    }
+    stmt.free();
+    if (rows.length === 0) return [];
+
+    // Chronological order makes surrounding context windows accurate.
+    rows.reverse();
+
+    // Include \p{M} combining marks so Devanagari vowel matras stay attached to whole Hindi words.
+    const rawTokens = Array.from((query || "").toLowerCase().match(/[\p{L}\p{M}\p{N}]+/gu) ?? [])
+      .filter((w) => w.length >= 2 && !RECALL_FILLER_WORDS.has(w));
+    const tokens = [...new Set(rawTokens)];
+
+    if (isGenericRecentRecallQuery(query) || tokens.length === 0) {
+      return rows.slice(-Math.min(maxTurns, 24));
+    }
+
+    // Weight rarer keywords higher (e.g. 'उपाधि' > frequent 'मम्मी') via simple IDF over the window.
+    const docFreq = new Map<string, number>();
+    const lowerRows = rows.map((r) => r.text.toLowerCase());
+    for (const tok of tokens) {
+      let df = 0;
+      for (const lr of lowerRows) {
+        if (lr.includes(tok)) df++;
+      }
+      docFreq.set(tok, df);
+    }
+
+    const scoredIndices: Array<{ idx: number; score: number }> = [];
+    for (let i = 0; i < lowerRows.length; i++) {
+      const lower = lowerRows[i];
+      let scoreSum = 0;
+      for (const tok of tokens) {
+        if (lower.includes(tok)) {
+          const df = docFreq.get(tok) || 1;
+          scoreSum += Math.log(1 + rows.length / df);
+        }
+      }
+      if (scoreSum > 0) {
+        scoredIndices.push({ idx: i, score: scoreSum + i * 0.0005 });
+      }
+    }
+
+    if (scoredIndices.length === 0) {
+      // Fall back to recent turns so Meera still has immediate past-session context.
+      return rows.slice(-Math.min(16, maxTurns));
+    }
+
+    scoredIndices.sort((a, b) => b.score - a.score);
+    const selectedSet = new Set<number>();
+    for (const hit of scoredIndices.slice(0, 4)) {
+      const start = Math.max(0, hit.idx - 2);
+      const end = Math.min(rows.length - 1, hit.idx + 2);
+      for (let j = start; j <= end; j++) {
+        selectedSet.add(j);
+        if (selectedSet.size >= maxTurns) break;
+      }
+      if (selectedSet.size >= maxTurns) break;
+    }
+
+    return [...selectedSet].sort((a, b) => a - b).map((idx) => rows[idx]);
+  } catch (err: any) {
+    console.warn("[Transcript Recall] Search error:", err?.message || err);
+    return [];
+  }
+}
+
 /**
- * Unified recall: Searches both factual memories AND past session episodes.
+ * Unified recall: Searches factual memories, past session episodes, AND verbatim transcripts.
  * Provides complete episodic and factual continuity for recallMemory.
  */
 export async function searchMemoriesAndEpisodes(
@@ -365,8 +469,16 @@ export async function searchMemoriesAndEpisodes(
   options?: SearchOptions
 ): Promise<{ facts: Memory[]; episodes: MemoryEpisode[]; combinedFormatted: string }> {
   const topK = options?.topK ?? 6;
-  const facts = await searchMemories(query, apiKey, { ...options, topK: Math.max(3, Math.floor(topK / 2)) });
-  const episodes = await dbSearchEpisodes(query, Math.max(2, Math.floor(topK / 2)));
+  const [facts, matchedEpisodes, transcripts] = await Promise.all([
+    searchMemories(query, apiKey, { ...options, topK: Math.max(4, Math.floor(topK / 2)) }),
+    dbSearchEpisodes(query, Math.max(3, Math.floor(topK / 2))),
+    searchDialogueTranscripts(query, 18)
+  ]);
+
+  // If English episode summary didn't match Hindi keywords (or query asks about recent sessions), include latest episodes.
+  const episodes = matchedEpisodes.length > 0
+    ? matchedEpisodes
+    : await dbGetRecentEpisodes(4);
 
   const sections: string[] = [];
 
@@ -376,9 +488,20 @@ export async function searchMemoriesAndEpisodes(
 
   if (episodes.length > 0) {
     sections.push("PAST CONVERSATION SESSIONS (EPISODIC DIARY):\n" + episodes.map(ep => {
-      let tStr = ep.createdAt ? new Date(ep.createdAt).toLocaleDateString() : "Past session";
-      return `- "${ep.title}" (${tStr}): ${ep.summary}`;
+      const rel = formatEpisodeRelativeTime(ep.createdAt).timeLabel;
+      return `- "${ep.title}" (${rel}): ${ep.summary}`;
     }).join("\n"));
+  }
+
+  if (transcripts.length > 0) {
+    sections.push(
+      "VERBATIM CONVERSATION TRANSCRIPTS:\n" +
+      transcripts.map(t => {
+        const speaker = t.role === "user" ? "USER" : "MEERA";
+        const rel = formatEpisodeRelativeTime(t.createdAt).timeLabel;
+        return `[${rel}] [${speaker}]: "${t.text}"`;
+      }).join("\n")
+    );
   }
 
   const combinedFormatted = sections.length > 0
@@ -508,9 +631,14 @@ function formatEpisodeRelativeTime(dateStr?: string, nowMs: number = Date.now())
 export function formatSystemInstructionsWithMemories(
   baseInstruction: string,
   memories: Memory[],
-  recentDialogueTurns: Array<{ role: "user" | "meera"; text: string; createdAt: string }> = []
+  recentDialogueTurns: Array<{ role: "user" | "meera"; text: string; createdAt: string }> = [],
+  recentEpisodes: MemoryEpisode[] = []
 ): string {
-  if (memories.length === 0 && (!recentDialogueTurns || recentDialogueTurns.length === 0)) {
+  if (
+    memories.length === 0 &&
+    (!recentDialogueTurns || recentDialogueTurns.length === 0) &&
+    (!recentEpisodes || recentEpisodes.length === 0)
+  ) {
     return (
       baseInstruction +
       "\n\n" +
@@ -592,6 +720,15 @@ export function formatSystemInstructionsWithMemories(
       memoryBlock += `* ${cat.label}:\n` + list.map(t => `  - ${t}`).join("\n") + "\n";
     }
   });
+
+  if (recentEpisodes && recentEpisodes.length > 0) {
+    memoryBlock += "\n=== RECENT SESSION SUMMARIES (EPISODIC DIARY) ===\n";
+    for (const ep of recentEpisodes.slice(0, 5)) {
+      const rel = formatEpisodeRelativeTime(ep.createdAt, nowMs).timeLabel;
+      memoryBlock += `- "${ep.title}" (${rel}): ${ep.summary}\n`;
+    }
+    memoryBlock += "=================================================\n";
+  }
 
   if (recentDialogueTurns && recentDialogueTurns.length > 0) {
     const latestTurnTime = recentDialogueTurns[recentDialogueTurns.length - 1]?.createdAt;
@@ -995,8 +1132,8 @@ ${transcript}
 Output strictly in JSON:
 {
   "title": "Short 3-6 word descriptive title of the session",
-  "summary": "2-3 concise, warm, third-person sentences capturing what the user and Meera talked about or accomplished.",
-  "keyTakeaways": ["Key decision, task done, or open loop 1", "Key takeaway 2"]
+  "summary": "2-4 concise third-person sentences capturing what the user and Meera talked about, preserving exact names, filenames, drafted messages, and key Hindi/Hinglish terms or topics.",
+  "keyTakeaways": ["Key decision, exact topic/phrase discussed, task done, or open loop 1", "Key takeaway 2"]
 }`;
 
     const res = await callGeminiWithFallback(ai, {
