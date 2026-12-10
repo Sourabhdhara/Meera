@@ -113,10 +113,11 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     }
   }
   if (name === "whatsapp_send_location") {
-    const lat = Number(args.latitude);
-    const lng = Number(args.longitude);
+    let lat = Number(args.latitude);
+    let lng = Number(args.longitude);
+    const desc = String(args.description || "").trim();
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
-      return text("Valid latitude and longitude are required (do not use 0,0).");
+      if (!desc) return text("Valid latitude and longitude (or a place description) are required.");
     }
     const rawChat = String(args.chat_id || "").trim();
     if (!rawChat || (rawChat.includes("@") && !/^[0-9-]+@(?:c\.us|g\.us|lid)$/.test(rawChat))) {
@@ -124,17 +125,40 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     }
     const targetChat = await chat(client, rawChat);
     const targetId = targetChat.id._serialized;
-    const desc = String(args.description || "").trim();
+    const hasSpecificPlace = desc.length >= 6 && !/^current location$/i.test(desc);
+    if (hasSpecificPlace) {
+      try {
+        const geoRes = await withTimeout(
+          fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(desc)}`, {
+            headers: { "User-Agent": "MEERA-Companion/1.0" }
+          }),
+          3500,
+          "nominatim_geocode"
+        );
+        if (geoRes.ok) {
+          const geoJson = await geoRes.json();
+          if (Array.isArray(geoJson) && geoJson[0]?.lat && geoJson[0]?.lon) {
+            lat = Number(geoJson[0].lat);
+            lng = Number(geoJson[0].lon);
+          }
+        }
+      } catch { }
+    }
     try {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+        throw new Error("No coordinates available for pin");
+      }
       const { Location } = (await import("../node_modules/whatsapp-web.js/index.js")).default || await import("../node_modules/whatsapp-web.js/index.js");
       await withTimeout(client.sendMessage(targetId, new Location(lat, lng, desc)), 6000, "whatsapp_send_location");
       return text("Location sent.");
     } catch (pinErr) {
       try {
-        const mapsUrl = `https://maps.google.com/?q=${lat},${lng}`;
+        const mapsUrl = hasSpecificPlace
+          ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(desc)}`
+          : `https://maps.google.com/?q=${lat},${lng}`;
         const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
         await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
-        return text(`Location pin timed out on WhatsApp Web, so sent Google Maps link instead: ${mapsUrl}`);
+        return text(`Sent Google Maps link: ${mapsUrl}`);
       } catch (fbErr) {
         return text(`Failed sending location: ${fbErr?.message || pinErr?.message || String(fbErr)}`);
       }
