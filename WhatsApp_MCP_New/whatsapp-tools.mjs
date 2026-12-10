@@ -98,13 +98,33 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   }
   if (name === "whatsapp_send_location") { const { Location } = await import("../node_modules/whatsapp-web.js/index.js"); await client.sendMessage(id(args.chat_id), new Location(args.latitude, args.longitude, args.description || "")); return text("Location sent."); }
   if (name === "whatsapp_mark_chat_read") { await (await chat(client, args.chat_id)).sendSeen(); return text("Chat marked as read."); }
-  if (name === "whatsapp_archive_chat") { await (await chat(client, args.chat_id)).archive(args.archive); return text(args.archive ? "Chat archived." : "Chat unarchived."); }
+  if (name === "whatsapp_archive_chat") {
+    const targetChat = await chat(client, args.chat_id);
+    if (args.archive === false) {
+      await targetChat.unarchive();
+      return text("Chat unarchived.");
+    }
+    await targetChat.archive();
+    return text("Chat archived.");
+  }
   if (name === "whatsapp_mute_chat") {
-    const duration = String(args.duration || "86400").toLowerCase();
-    const seconds = duration === "unmute" || duration === "0" ? 0 : Number(duration) || 86400;
-    const until = seconds === 0 ? new Date(0) : new Date(Date.now() + seconds * 1000);
-    await (await chat(client, args.chat_id)).mute(until);
-    return text(seconds === 0 ? "Chat unmuted." : "Chat muted.");
+    const targetChat = await chat(client, args.chat_id);
+    const rawDur = String(args.duration ?? "86400").trim().toLowerCase();
+    if (rawDur === "unmute" || rawDur === "off" || rawDur === "false" || /^0+[smhdw]?$/.test(rawDur)) {
+      await targetChat.unmute();
+      return text("Chat unmuted.");
+    }
+    if (rawDur === "forever" || rawDur === "always" || rawDur === "indefinite" || rawDur === "permanent") {
+      await targetChat.mute();
+      return text("Chat muted indefinitely.");
+    }
+    const unitMatch = /^(\d+(?:\.\d+)?)\s*([smhdw])$/.exec(rawDur);
+    const unitScale = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+    const seconds = unitMatch
+      ? Math.round(Number(unitMatch[1]) * unitScale[unitMatch[2]])
+      : (Number(rawDur) || 86400);
+    await targetChat.mute(new Date(Date.now() + seconds * 1000));
+    return text("Chat muted.");
   }
   if (name === "whatsapp_get_unread_messages") return text((await client.getChats()).filter(c => c.unreadCount > 0).map(c => ({ id: c.id._serialized, name: c.name, unread: c.unreadCount })));
   if (name === "whatsapp_get_group_info") return text(await client.getChatById(String(args.group_id)));
