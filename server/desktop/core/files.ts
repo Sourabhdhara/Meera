@@ -231,8 +231,8 @@ export class FileEngine {
     const allMatched = qTokens.every((qt) =>
       nTokens.some((nt) => {
         if (nt.includes(qt)) return true;
-        const minLen = qTokens.length > 1 ? 4 : 5;
-        if (qt.length >= minLen && Math.abs(nt.length - qt.length) <= 1) {
+        const minLen = qTokens.length > 1 ? 3 : 5;
+        if (qt.length >= minLen && nt.length >= minLen && Math.abs(nt.length - qt.length) <= 1) {
           return FileEngine.levenshtein(qt, nt) <= 1;
         }
         return false;
