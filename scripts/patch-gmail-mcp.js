@@ -11,7 +11,7 @@ const rfcPath = path.join(pkgDir, "dist/esm/email/composition/rfc822-builder.js"
 const sendPath = path.join(pkgDir, "dist/esm/mcp/tools/message-send.js");
 
 const RFC_MARKER = "/* MEERA_ATTACHMENTS_PATCH */";
-const SEND_MARKER = "/* MEERA_ATTACHMENTS_SEND_PATCH */";
+const SEND_MARKER = "/* MEERA_ATTACHMENTS_SEND_PATCH_V2 */";
 
 function patchRfc822Builder() {
   if (!fs.existsSync(rfcPath)) {
@@ -126,18 +126,40 @@ function patchMessageSend() {
     return;
   }
 
+  if (src.includes("/* MEERA_ATTACHMENTS_SEND_PATCH */")) {
+    src = src
+      .replace("/* MEERA_ATTACHMENTS_SEND_PATCH */\n", "")
+      .replace(
+        "    contentType: ComposeContentTypeSchema,\n    attachments: z.union([z.array(z.string()), z.string()]).optional().describe('Optional local file path(s) to attach to the email')\n});",
+        "    contentType: ComposeContentTypeSchema,\n    attachments: z.array(z.string()).optional().describe('List of local file paths to attach to the email')\n});"
+      )
+      .replace(
+        "    description: 'Send an email message through Gmail',",
+        "    description: 'Send an email message through Gmail, optionally with local file attachments (pass file paths in attachments).',"
+      );
+    src = `${SEND_MARKER}\n${src}`;
+    fs.writeFileSync(sendPath, src, "utf8");
+    console.log("[patch-gmail-mcp] Upgraded message-send.js to V2 attachments schema.");
+    return;
+  }
+
   const schemaAnchor = "    contentType: ComposeContentTypeSchema\n});";
+  const descAnchor = "    description: 'Send an email message through Gmail',";
   const destructureAnchor = "    const { to, cc, bcc, subject, body, contentType } = params;";
   const msgArgsAnchor = "        if (subject !== undefined) msgArgs.subject = subject;";
 
-  if (!src.includes(schemaAnchor) || !src.includes(destructureAnchor) || !src.includes(msgArgsAnchor)) {
+  if (!src.includes(schemaAnchor) || !src.includes(descAnchor) || !src.includes(destructureAnchor) || !src.includes(msgArgsAnchor)) {
     console.warn("[patch-gmail-mcp] message-send.js anchors not found (version mismatch); skipping.");
     return;
   }
 
   src = src.replace(
     schemaAnchor,
-    `    contentType: ComposeContentTypeSchema,\n    attachments: z.union([z.array(z.string()), z.string()]).optional().describe('Optional local file path(s) to attach to the email')\n});`
+    `    contentType: ComposeContentTypeSchema,\n    attachments: z.array(z.string()).optional().describe('List of local file paths to attach to the email')\n});`
+  );
+  src = src.replace(
+    descAnchor,
+    "    description: 'Send an email message through Gmail, optionally with local file attachments (pass file paths in attachments).',"
   );
   src = src.replace(
     destructureAnchor,
