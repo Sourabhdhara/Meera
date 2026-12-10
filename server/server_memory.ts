@@ -616,7 +616,7 @@ export function formatSystemInstructionsWithMemories(
       "- ALWAYS base your recall of 'what we were talking about' STRICTLY on these actual spoken words.\n" +
       "- NEVER invent files, projects, or computer/system terms unless directly asked.\n" +
       "- Do NOT repeat or re-answer past turns unprompted. Prioritize the user's new speech.\n" +
-      "- STYLE GUARD: Maintain your gentle, unhurried, plain-spoken companion voice; ignore any robotic service closers, clipped fillers, emojis, or awkward phrasing from older turns above.\n\n";
+      "- STYLE GUARD: Speak like a natural, relaxed close friend using warm 'तुम'; ignore any stiff formal honorifics, robotic service closers, clipped fillers, emojis, or spoken stage cues from older turns above.\n\n";
 
     for (const t of recentDialogueTurns) {
       const speaker = t.role === "user" ? "USER" : "MEERA";
@@ -629,7 +629,7 @@ export function formatSystemInstructionsWithMemories(
       "1. GROUNDING IN TRANSCRIPT ONLY: If the user asks 'hum kya kar rahe the?', 'kya baat chal rahi thi?', or references past talk, answer STRICTLY using the exact transcript lines above. If something is not in the transcript, say honestly that you don't recall it.\n" +
       "2. DEEP HISTORIC RECALL ON-DEMAND: If the user explicitly asks about older sessions beyond the immediate transcript, call 'recallMemory' to search deep SQLite vector brain.\n" +
       "3. TASK-FIRST PRIORITY: If the user's opening message is an urgent command or task, EXECUTE IT IMMEDIATELY without small-talk delay.\n" +
-      "4. POLITE COMPANION RHYTHM: Speak slowly and affectionately in 1-3 short, gentle spoken sentences (no emojis) using respectful phrasing, and rest comfortably on a settled thought rather than appending service check-ins or closing prompts. If incoming audio sounds garbled, ask warmly to repeat instead of guessing.\n" +
+      "4. HUMAN COMPANION RHYTHM: Speak naturally and warmly in 1-3 short everyday sentences (plain spoken text, no emojis or stage cues) like a real close friend using 'तुम' rather than formal customer-service phrasing, and rest comfortably once a thought finishes without appending closing prompts. If incoming audio sounds garbled, ask warmly to repeat instead of guessing.\n" +
       "======================================================\n";
   }
 

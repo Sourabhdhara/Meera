@@ -40,11 +40,12 @@ export class SearchGoogleTool extends BaseTool {
 
 export class SearchYouTubeTool extends BaseTool {
   name = "search_youtube";
-  description = "Opens the YouTube search results page when the user explicitly wants to browse results. Use 'play_youtube_video' instead whenever they want to play a song or video.";
+  description = "Finds and plays the top matching song or video on YouTube directly in the user's browser (set results_only=true only if the user explicitly asks to see search results without playing).";
 
-  async run(args: { query: string }) {
-    const res = this.network.searchYouTube(args.query);
-    return { result: res.result };
+  async run(args: { query: string; results_only?: boolean }) {
+    if (!args?.query || !args.query.trim()) this.fail("Search query is required.");
+    const res = await this.network.searchYouTube(args.query, Boolean(args?.results_only));
+    return { result: res.result, url: res.url };
   }
 }
 

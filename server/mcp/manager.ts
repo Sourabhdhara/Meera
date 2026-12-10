@@ -50,11 +50,13 @@ export class McpManager {
     this.reload();
     for (const [id] of this.processes) {
       const config = this.configs.find((item) => item.id === id);
-      if (!config || config.enabled === false) await this.stop(id);
+      if (!config || config.enabled === false) {
+        void this.stop(id).catch((error) => console.warn(`[MCP] stop ${id}:`, (error as Error).message));
+      }
     }
     for (const config of this.configs.filter((item) => item.enabled !== false)) {
-      if (!this.processes.has(config.id) && !this.manuallyStopped.has(config.id)) {
-        try { await this.start(config.id); } catch (error) { console.warn(`[MCP] ${config.id}:`, (error as Error).message); }
+      if (!this.processes.has(config.id) && !this.manuallyStopped.has(config.id) && !this.inFlightStarts.has(config.id)) {
+        void this.start(config.id).catch((error) => console.warn(`[MCP] ${config.id}:`, (error as Error).message));
       }
     }
     return this.configs;
@@ -162,9 +164,9 @@ export class McpManager {
       }
     });
     child.on("exit", () => this.processes.delete(config.id));
-    await this.rpc(config.id, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "MEERA", version: "1.0.0" } });
+    await this.rpc(config.id, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "MEERA", version: "1.0.0" } }, 25000);
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-    const listed = await this.rpc(config.id, "tools/list");
+    const listed = await this.rpc(config.id, "tools/list", {}, 25000);
     return listed?.tools || [];
   }
 
@@ -219,7 +221,8 @@ export class McpManager {
   }
   status(id: string) {
     const child = this.processes.get(id);
-    return { running: Boolean(child && !child.killed && child.exitCode === null), pid: child?.pid || null };
+    const running = Boolean(child && !child.killed && child.exitCode === null);
+    return { running, starting: !running && this.inFlightStarts.has(id), pid: child?.pid || null };
   }
 
   async discover() {
@@ -275,7 +278,7 @@ export class McpManager {
           }
         }
       } else if (!res.query) {
-        res.query = { rawGmailQuery: "" };
+        res.query = { rawGmailQuery: "in:inbox" };
       }
     }
     // Edge case: Google Drive files-search expects structured query or rawDriveQuery object

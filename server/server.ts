@@ -244,8 +244,10 @@ async function startServer() {
     res.json({ tools: dynamicMcpTools.filter((tool: any) => tool.name.startsWith("mcp_whatsapp_")).map((tool: any) => tool.name) });
   });
   app.get("/api/mcp/list", async (_req, res) => {
-    const configs = await mcpManager.reconcile();
-    res.json(configs.map((server: any) => ({ ...server, status: mcpManager.status(server.id) })));
+    try {
+      const configs = await mcpManager.reconcile();
+      res.json(configs.map((server: any) => ({ ...server, status: mcpManager.status(server.id) })));
+    } catch (error: any) { res.status(500).json({ error: error.message }); }
   });
   app.post("/api/mcp/:id/start", async (req, res) => {
     try { res.json(await mcpManager.start(req.params.id)); } catch (error: any) { res.status(500).json({ error: error.message }); }
@@ -712,7 +714,7 @@ async function startServer() {
       const pendingAudioQueue: { data: string; rate: number }[] = [];
       let resumptionHandle: string | undefined = undefined;
       const SUPPORTED_MEERA_VOICES = new Set(["Leda", "Achernar", "Sulafat", "Despina", "Vindemiatrix", "Zephyr", "Kore", "Aoede"]);
-      const DEFAULT_MEERA_VOICE = "Aoede";
+      const DEFAULT_MEERA_VOICE = "Despina";
       let useTranscriptionLanguageHints = true;
       const disableLanguageHintsIfRejected = (errText: string, code?: number) => {
         if (useTranscriptionLanguageHints && (code === 1007 || /language|transcription|invalid/i.test(errText))) {

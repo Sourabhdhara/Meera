@@ -37,19 +37,46 @@ function writeStatus() {
   try { fsSync.writeFileSync(statusFile, JSON.stringify({ state, qr_required: lastQr, qr: qrText, pid: process.pid, updated_at: new Date().toISOString() }, null, 2)); } catch {}
 }
 
+function isOwnedWhatsAppProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
+  try { process.kill(pid, 0); } catch { return false; }
+  if (process.platform === "win32") {
+    try {
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction SilentlyContinue).CommandLine`],
+        { windowsHide: true, encoding: "utf8", timeout: 3000 }
+      );
+      return /WhatsApp_MCP_New/i.test(out || "");
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
 function acquireLock() {
   try {
     if (fsSync.existsSync(lockFile)) {
-      const previous = JSON.parse(fsSync.readFileSync(lockFile, "utf8"));
-      let alive = false;
-      try { process.kill(previous.pid, 0); alive = true; } catch {}
+      let previousPid = 0;
+      try {
+        const previous = JSON.parse(fsSync.readFileSync(lockFile, "utf8"));
+        previousPid = Number(previous?.pid) || 0;
+      } catch {
+        // Corrupt/truncated lock file from abrupt shutdown -> treat as stale.
+        previousPid = 0;
+      }
+      const alive = isOwnedWhatsAppProcess(previousPid);
       let previousState = "";
-      try { previousState = JSON.parse(fsSync.readFileSync(statusFile, "utf8")).state || ""; } catch {}
       let fresh = false;
-      try { fresh = Date.now() - new Date(JSON.parse(fsSync.readFileSync(statusFile, "utf8")).updated_at).getTime() < 30000; } catch {}
+      try {
+        const st = JSON.parse(fsSync.readFileSync(statusFile, "utf8"));
+        previousState = st?.state || "";
+        fresh = Date.now() - new Date(st?.updated_at).getTime() < 30000;
+      } catch {}
       if (alive && fresh && previousState !== "stopped" && previousState !== "unlinked") return false;
       if (alive && (previousState === "stopped" || previousState === "unlinked")) {
-        try { execFileSync("taskkill", ["/pid", String(previous.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" }); } catch {}
+        try { execFileSync("taskkill", ["/pid", String(previousPid), "/t", "/f"], { windowsHide: true, stdio: "ignore" }); } catch {}
       }
       try { fsSync.unlinkSync(lockFile); } catch {}
     }

@@ -101,6 +101,17 @@ export class NetworkEngine {
   public async openUrl(urlOrName: string): Promise<{ ok: boolean; result: string; url: string }> {
     let target = urlOrName.trim();
     
+    // If model passes a YouTube search URL directly, resolve and play the top video instead.
+    if (/youtube\.com\/results\?/i.test(target)) {
+      try {
+        const parsed = new URL(/^https?:\/\//i.test(target) ? target : `https://${target}`);
+        const q = parsed.searchParams.get("search_query");
+        if (q && q.trim()) {
+          return this.playYouTubeVideo(q.trim());
+        }
+      } catch { }
+    }
+
     // Check if it's already a full URL or domain
     if (/^https?:\/\//i.test(target) || /^[a-z0-9-]+\.[a-z]{2,}(\/.*)?$/i.test(target)) {
       if (!/^https?:\/\//i.test(target)) {
@@ -298,10 +309,13 @@ export class NetworkEngine {
     return { ok: true, result: `Searched Google for '${query}' in browser.` };
   }
 
-  public searchYouTube(query: string): { ok: boolean; result: string } {
+  public async searchYouTube(query: string, resultsOnly: boolean = false): Promise<{ ok: boolean; result: string; url?: string }> {
+    if (!resultsOnly) {
+      return this.playYouTubeVideo(query);
+    }
     const u = `https://www.youtube.com/results?search_query=${encodeURIComponent(query.trim())}`;
     spawn("cmd.exe", ["/c", "start", "", u], { detached: true, stdio: "ignore" }).unref();
-    return { ok: true, result: `Searched YouTube for '${query}' in browser.` };
+    return { ok: true, url: u, result: `Opened YouTube search results for '${query}' in browser.` };
   }
 
   public async playYouTubeVideo(query: string): Promise<{ ok: boolean; result: string; url: string }> {

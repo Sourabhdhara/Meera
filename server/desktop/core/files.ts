@@ -11,7 +11,7 @@ import { spawn } from "child_process";
 export class FileEngine {
   public resolvePath(inputPath: string): string {
     let p = inputPath.trim();
-    if (p.startsWith("~/") || p === "~") {
+    if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) {
       p = path.join(os.homedir(), p.slice(1));
     } else if (p.startsWith("%") && p.includes("%", 1)) {
       const match = p.match(/^%([^%]+)%(.*)$/);
@@ -20,7 +20,13 @@ export class FileEngine {
         p = path.join(envVal, match[2]);
       }
     }
-    return path.resolve(p);
+    const resolved = path.resolve(p);
+    // Recover from LLM markdown-escaped underscores (e.g. 'rtu\_result.pdf') if literal path does not exist.
+    if (!fs.existsSync(resolved) && resolved.includes("\\_")) {
+      const unescaped = resolved.replace(/\\_/g, "_");
+      if (fs.existsSync(unescaped)) return unescaped;
+    }
+    return resolved;
   }
 
   public async readText(targetPath: string, maxChars: number = 15000, startLine?: number, endLine?: number): Promise<{ ok: boolean; content?: string; path: string; totalLines?: number; truncated?: boolean; error?: string }> {

@@ -103,21 +103,22 @@ export class ReadDocumentTool extends BaseTool {
 
   async run(args: { path: string; max_characters?: number }) {
     if (!args?.path) this.fail("File path is required.");
-    const ext = (args.path.split(".").pop() || "").toLowerCase();
+    const resolvedPath = this.files.resolvePath(args.path);
+    const ext = (resolvedPath.split(".").pop() || "").toLowerCase();
 
     // 1. Any image format -> Windows Native OCR
     if (["png", "jpg", "jpeg", "bmp", "tiff", "tif", "webp"].includes(ext)) {
-      const ocrRes = await this.screen.extractAllTextFromImage(args.path);
+      const ocrRes = await this.screen.extractAllTextFromImage(resolvedPath);
       if (!ocrRes.ok) this.fail(ocrRes.error || "OCR failed on image.");
       return { result: ocrRes.text, format: ext, total_lines: ocrRes.count, source: "Windows.Media.Ocr" };
     }
 
     // 2. Pure Node.js parser (pdf-parse / mammoth)
-    const docRes = await this.files.readDocumentText(args.path, args.max_characters || 25000);
+    const docRes = await this.files.readDocumentText(resolvedPath, args.max_characters || 25000);
 
     // 3. Fallback for Scanned PDF: If PDF has no digital text stream, automatically run native PDF OCR!
     if (ext === "pdf" && (!docRes.ok || !docRes.text || docRes.text.trim().length < 15)) {
-      const scannedRes = await this.screen.ocrScannedPdf(args.path, 5);
+      const scannedRes = await this.screen.ocrScannedPdf(resolvedPath, 5);
       if (scannedRes.ok && scannedRes.text) {
         return {
           result: scannedRes.text,

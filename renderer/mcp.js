@@ -20,7 +20,7 @@ async function load() {
 
     // Create state fingerprint to avoid re-rendering DOM when data is unchanged
     const renderKey = JSON.stringify({
-      servers: servers.map((s) => ({ id: s.id, running: Boolean(s.status?.running), transport: s.transport, url: s.url })),
+      servers: servers.map((s) => ({ id: s.id, running: Boolean(s.status?.running), starting: Boolean(s.status?.starting), transport: s.transport, url: s.url })),
       whatsappState: whatsapp?.state,
       whatsappQr: whatsapp?.qr
     });
@@ -32,7 +32,7 @@ async function load() {
 
     content.innerHTML = `<div class="mcp-intro"><span class="eyebrow">INTEGRATIONS</span><h2>MCP Server Hub</h2><p>Connect tools to MEERA through local or remote MCP servers.</p></div>` + servers.map((s) => {
       const isWhatsApp = s.id === 'whatsapp';
-      const state = isWhatsApp ? (whatsapp?.state || 'stopped') : (s.status?.running ? 'running' : 'stopped');
+      const state = isWhatsApp ? (whatsapp?.state || 'stopped') : (s.status?.running ? 'running' : (s.status?.starting ? 'starting' : 'stopped'));
       const linked = isWhatsApp && state === 'ready';
       return `<section class="mcp-card" data-id="${esc(s.id)}"><div class="mcp-card-head"><div><h2>${esc(s.name)}</h2><p class="mcp-subtitle">${esc(s.transport.toUpperCase())} <span>•</span> ${esc(isWhatsApp ? 'WhatsApp Web' : (s.url || `${s.command || ''} ${(s.args || []).join(' ')}`))}</p></div><span class="mcp-pill ${linked || (!isWhatsApp && s.status?.running) ? 'online' : 'offline'}"><i></i>${esc(state.toUpperCase())}</span></div><div class="mcp-actions"><button class="action primary" data-action="start">Start</button><button class="action" data-action="stop">Stop</button><button class="action" data-action="restart">Restart</button>${isWhatsApp ? '<button class="action danger" data-action="delink">Delink</button>' : ''}</div>${isWhatsApp && state === 'qr_required' ? `<p class="mcp-hint">Scan this QR code with WhatsApp:</p><pre class="mcp-qr">${esc(whatsapp.qr || 'Waiting for QR…')}</pre>` : ''}</section>`;
     }).join('');
