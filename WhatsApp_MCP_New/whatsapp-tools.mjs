@@ -112,7 +112,25 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       return text(`File send failed: ${error?.message || String(error)}`);
     }
   }
-  if (name === "whatsapp_send_location") { const { Location } = await import("../node_modules/whatsapp-web.js/index.js"); await client.sendMessage(id(args.chat_id), new Location(args.latitude, args.longitude, args.description || "")); return text("Location sent."); }
+  if (name === "whatsapp_send_location") {
+    const lat = Number(args.latitude);
+    const lng = Number(args.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
+      return text("Valid latitude and longitude are required (do not use 0,0).");
+    }
+    const targetId = id(args.chat_id);
+    const desc = String(args.description || "").trim();
+    try {
+      const { Location } = (await import("../node_modules/whatsapp-web.js/index.js")).default || await import("../node_modules/whatsapp-web.js/index.js");
+      await withTimeout(client.sendMessage(targetId, new Location(lat, lng, desc)), 6000, "whatsapp_send_location");
+      return text("Location sent.");
+    } catch {
+      const mapsUrl = `https://maps.google.com/?q=${lat},${lng}`;
+      const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
+      await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
+      return text(`Location pin timed out on WhatsApp Web, so sent Google Maps link instead: ${mapsUrl}`);
+    }
+  }
   if (name === "whatsapp_mark_chat_read") { await (await chat(client, args.chat_id)).sendSeen(); return text("Chat marked as read."); }
   if (name === "whatsapp_archive_chat") {
     const targetChat = await chat(client, args.chat_id);
