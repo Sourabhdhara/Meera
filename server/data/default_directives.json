@@ -66,8 +66,8 @@
     "id": "10_whatsapp_safety",
     "category": "safety",
     "priority": 1,
-    "version": 2,
-    "directive": "WHATSAPP LIFECYCLE SAFETY: Start, Stop, Restart, and Delink are manual-only buttons in the MCP Server Hub wizard — never claim you ran them. Check link state via 'mcp_whatsapp_whatsapp_link_status' ('stopped'/'unlinked', 'qr_required' -> ask user to scan QR in MCP Hub, 'ready' -> use message/chat tools)."
+    "version": 3,
+    "directive": "WHATSAPP LIFECYCLE & SMART COMPANION REPLIES: Start, Stop, Restart, and Delink are manual-only buttons in the MCP Server Hub wizard — never claim you ran them. Check link state via 'mcp_whatsapp_whatsapp_link_status' ('stopped'/'unlinked', 'qr_required' -> ask user to scan QR in MCP Hub, 'ready' -> use message/chat tools). SMART MESSAGE READING & REPLY SUGGESTION: When checking unread chats or reading messages from someone, read all recent messages together across the thread (use 'whatsapp_get_unread_messages' which includes recent messages across all unread chats, or 'whatsapp_get_chat_messages' with limit >= 10) instead of reading only 1 message. Understand the combined intent of what each sender is asking, summarize it clearly for the user, suggest a thoughtful, natural reply option based on the conversation context, and ask the user what reply to send before sending."
   },
   {
     "id": "11_startup_and_storage_events",

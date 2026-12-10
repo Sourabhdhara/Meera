@@ -75,7 +75,16 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   }
   if (state !== "ready") return text(`WhatsApp is not ready. Current state: ${state}`);
   if (name === "whatsapp_list_chats") return text((await client.getChats()).slice(0, 100).map(c => ({ id: c.id._serialized, name: c.name, is_group: c.isGroup, unread: c.unreadCount })));
-  if (name === "whatsapp_get_chat_messages") return text(await (await chat(client, args.chat_id)).fetchMessages({ limit: args.limit || 30 }));
+  if (name === "whatsapp_get_chat_messages") {
+    const msgs = await withTimeout((await chat(client, args.chat_id)).fetchMessages({ limit: Math.min(Math.max(Number(args.limit) || 15, 1), 50) }), 6000, "fetchMessages");
+    return text(msgs.map((m) => ({
+      fromMe: !!m.fromMe,
+      author: m.author || undefined,
+      body: m.body || "",
+      type: m.type || "chat",
+      timestamp: m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined
+    })));
+  }
   if (name === "whatsapp_search_contacts") {
     const rawQuery = String(args.query || "").trim().toLowerCase();
     const tokens = rawQuery.split(/\s+/).filter(Boolean);
@@ -257,7 +266,32 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       return text(`Mute/unmute failed on WhatsApp Web: ${muteErr?.message || String(muteErr)}`);
     }
   }
-  if (name === "whatsapp_get_unread_messages") return text((await client.getChats()).filter(c => c.unreadCount > 0).map(c => ({ id: c.id._serialized, name: c.name, unread: c.unreadCount })));
+  if (name === "whatsapp_get_unread_messages") {
+    const chats = await withTimeout(client.getChats(), 6000, "getChats");
+    const unreadChats = chats.filter((c) => c.unreadCount > 0).slice(0, 10);
+    const enriched = await Promise.all(unreadChats.map(async (c) => {
+      const fetchLimit = Math.min(Math.max((c.unreadCount || 1) + 3, 6), 12);
+      let recentMessages = [];
+      try {
+        const msgs = await withTimeout(c.fetchMessages({ limit: fetchLimit }), 4000, `fetchMessages(${c.id._serialized})`);
+        recentMessages = msgs.map((m) => ({
+          fromMe: !!m.fromMe,
+          author: m.author || undefined,
+          body: m.body || "",
+          type: m.type || "chat",
+          timestamp: m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined
+        }));
+      } catch { }
+      return {
+        id: c.id._serialized,
+        name: c.name,
+        is_group: !!c.isGroup,
+        unread: c.unreadCount,
+        recent_messages: recentMessages
+      };
+    }));
+    return text(enriched);
+  }
   if (name === "whatsapp_get_group_info") return text(await client.getChatById(String(args.group_id)));
   if (name === "whatsapp_add_group_member") { await (await chat(client, args.group_id)).addParticipants([id(args.contact_id)]); return text("Participant added."); }
   if (name === "whatsapp_remove_group_member") { await (await chat(client, args.group_id)).removeParticipants([id(args.contact_id)]); return text("Participant removed."); }
