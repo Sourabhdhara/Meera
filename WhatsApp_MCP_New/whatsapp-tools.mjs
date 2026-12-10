@@ -140,7 +140,19 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     return text(results);
   }
   if (name === "whatsapp_get_contact") return text(await client.getContactById(String(args.contact_id)));
-  if (name === "whatsapp_send_message") { await client.sendMessage(id(args.chat_id), args.message); return text("Message sent."); }
+  const resolveTargetChatId = async (rawValue) => {
+    const rawChat = String(rawValue || "").trim();
+    if (!rawChat || (rawChat.includes("@") && !/^[0-9-]+@(?:c\.us|g\.us|lid)$/.test(rawChat))) {
+      throw new Error(`Invalid placeholder chat_id "${rawChat}". Call whatsapp_search_contacts or whatsapp_list_chats first to get the exact serialized chat_id.`);
+    }
+    const targetChat = await chat(client, rawChat);
+    return targetChat.id._serialized;
+  };
+  if (name === "whatsapp_send_message") {
+    const targetId = await resolveTargetChatId(args.chat_id);
+    await withTimeout(client.sendMessage(targetId, args.message), 6000, "whatsapp_send_message");
+    return text("Message sent.");
+  }
   if (name === "whatsapp_send_file") {
     let rawFilePath = String(args.file_path || "").trim();
     if (!rawFilePath) return text("File path is required.");
@@ -168,7 +180,8 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       const MessageMedia = whatsappWeb?.MessageMedia;
       if (!MessageMedia?.fromFilePath) return text("File send failed: WhatsApp media support is unavailable.");
       const media = MessageMedia.fromFilePath(resolvedPath);
-      await client.sendMessage(id(args.chat_id), media, { caption: String(args.caption || "") });
+      const targetId = await resolveTargetChatId(args.chat_id);
+      await withTimeout(client.sendMessage(targetId, media, { caption: String(args.caption || "") }), 12000, "whatsapp_send_file");
       return text(`File sent: ${path.basename(resolvedPath)}`);
     } catch (error) {
       return text(`File send failed: ${error?.message || String(error)}`);
@@ -181,12 +194,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     if (!Number.isFinite(lat) || !Number.isFinite(lng) || (lat === 0 && lng === 0)) {
       if (!desc) return text("Valid latitude and longitude (or a place description) are required.");
     }
-    const rawChat = String(args.chat_id || "").trim();
-    if (!rawChat || (rawChat.includes("@") && !/^[0-9-]+@(?:c\.us|g\.us|lid)$/.test(rawChat))) {
-      return text(`Invalid placeholder chat_id "${rawChat}". Call whatsapp_search_contacts or whatsapp_list_chats first to get the exact serialized chat_id.`);
-    }
-    const targetChat = await chat(client, rawChat);
-    const targetId = targetChat.id._serialized;
+    const targetId = await resolveTargetChatId(args.chat_id);
     const hasSpecificPlace = desc.length >= 6 && !/^current location$/i.test(desc);
     const cleanPlaceQuery = desc.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
     const primaryWord = cleanPlaceQuery.toLowerCase().split(/[\s,]+/).find((w) => w.length >= 2) || "";
