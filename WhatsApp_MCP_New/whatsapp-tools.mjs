@@ -189,6 +189,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     const targetId = targetChat.id._serialized;
     const hasSpecificPlace = desc.length >= 6 && !/^current location$/i.test(desc);
     const cleanPlaceQuery = desc.replace(/\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    const primaryWord = cleanPlaceQuery.toLowerCase().split(/[\s,]+/).find((w) => w.length >= 2) || "";
     let geocodedOk = false;
     if (hasSpecificPlace && cleanPlaceQuery) {
       try {
@@ -201,31 +202,15 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
         );
         if (geoRes.ok) {
           const geoJson = await geoRes.json();
-          if (Array.isArray(geoJson) && geoJson[0]?.lat && geoJson[0]?.lon) {
-            lat = Number(geoJson[0].lat);
-            lng = Number(geoJson[0].lon);
+          const hit = Array.isArray(geoJson) ? geoJson[0] : null;
+          const hitName = String(hit?.display_name || "").toLowerCase();
+          if (hit?.lat && hit?.lon && (!primaryWord || hitName.includes(primaryWord))) {
+            lat = Number(hit.lat);
+            lng = Number(hit.lon);
             geocodedOk = true;
           }
         }
       } catch { }
-      if (!geocodedOk) {
-        try {
-          const phRes = await withTimeout(
-            fetch(`https://photon.komoot.io/api/?limit=1&q=${encodeURIComponent(cleanPlaceQuery)}`),
-            2500,
-            "photon_geocode"
-          );
-          if (phRes.ok) {
-            const phJson = await phRes.json();
-            const coords = phJson?.features?.[0]?.geometry?.coordinates;
-            if (Array.isArray(coords) && coords.length >= 2) {
-              lng = Number(coords[0]);
-              lat = Number(coords[1]);
-              geocodedOk = Number.isFinite(lat) && Number.isFinite(lng);
-            }
-          }
-        } catch { }
-      }
     }
     try {
       // Never send a raw Location pin with LLM-guessed coordinates for a named place when geocoding failed.
