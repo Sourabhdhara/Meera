@@ -181,19 +181,27 @@ async function callTool(name, args = {}) {
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 rl.on("line", async (line) => {
+  let requestId = null;
+  let isToolsCall = false;
   try {
     const request = JSON.parse(line);
+    requestId = request?.id ?? null;
+    isToolsCall = request?.method === "tools/call";
     if (request.method === "initialize") {
-      send({ jsonrpc: "2.0", id: request.id, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "meera-whatsapp", version: "1.0.0" } } });
+      send({ jsonrpc: "2.0", id: requestId, result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "meera-whatsapp", version: "1.0.0" } } });
     } else if (request.method === "tools/list") {
-      send({ jsonrpc: "2.0", id: request.id, result: { tools: TOOL_DEFINITIONS } });
-    } else if (request.method === "tools/call") {
-      send({ jsonrpc: "2.0", id: request.id, result: await callTool(request.params?.name, request.params?.arguments) });
+      send({ jsonrpc: "2.0", id: requestId, result: { tools: TOOL_DEFINITIONS } });
+    } else if (isToolsCall) {
+      send({ jsonrpc: "2.0", id: requestId, result: await callTool(request.params?.name, request.params?.arguments) });
     } else if (request.id !== undefined && request.method !== "notifications/initialized") {
-      send({ jsonrpc: "2.0", id: request.id, result: {} });
+      send({ jsonrpc: "2.0", id: requestId, result: {} });
     }
   } catch (error) {
-    send({ jsonrpc: "2.0", id: null, error: { code: -32603, message: error?.message || String(error) } });
+    if (isToolsCall && requestId !== null) {
+      send({ jsonrpc: "2.0", id: requestId, result: { content: [{ type: "text", text: error?.message || String(error) }], isError: true } });
+    } else {
+      send({ jsonrpc: "2.0", id: requestId, error: { code: -32603, message: error?.message || String(error) } });
+    }
   }
 });
 
