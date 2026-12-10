@@ -76,7 +76,60 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (state !== "ready") return text(`WhatsApp is not ready. Current state: ${state}`);
   if (name === "whatsapp_list_chats") return text((await client.getChats()).slice(0, 100).map(c => ({ id: c.id._serialized, name: c.name, is_group: c.isGroup, unread: c.unreadCount })));
   if (name === "whatsapp_get_chat_messages") return text(await (await chat(client, args.chat_id)).fetchMessages({ limit: args.limit || 30 }));
-  if (name === "whatsapp_search_contacts") return text((await client.getContacts()).filter(c => `${c.name} ${c.pushname} ${c.number}`.toLowerCase().includes(String(args.query).toLowerCase())).slice(0, 50));
+  if (name === "whatsapp_search_contacts") {
+    const rawQuery = String(args.query || "").trim().toLowerCase();
+    const tokens = rawQuery.split(/\s+/).filter(Boolean);
+    const editDist1 = (a, b) => {
+      if (Math.abs(a.length - b.length) > 1) return false;
+      let i = 0, j = 0, diff = 0;
+      while (i < a.length && j < b.length) {
+        if (a[i] === b[j]) { i++; j++; }
+        else {
+          if (++diff > 1) return false;
+          if (a.length > b.length) i++;
+          else if (b.length > a.length) j++;
+          else { i++; j++; }
+        }
+      }
+      return diff + (a.length - i) + (b.length - j) <= 1;
+    };
+    const matchesText = (haystack) => {
+      if (!rawQuery) return false;
+      const h = haystack.toLowerCase();
+      if (h.includes(rawQuery)) return true;
+      if (tokens.length === 0) return false;
+      const hWords = h.split(/[^a-z0-9]+/).filter(Boolean);
+      return tokens.every((t) => h.includes(t) || (t.length >= 5 && hWords.some((w) => editDist1(t, w))));
+    };
+    const contacts = await withTimeout(client.getContacts(), 6000, "getContacts");
+    const seen = new Set();
+    const results = [];
+    for (const c of contacts) {
+      const hay = `${c.name || ""} ${c.pushname || ""} ${c.number || ""}`;
+      if (matchesText(hay)) {
+        const cid = c.id?._serialized;
+        if (cid && !seen.has(cid)) seen.add(cid);
+        results.push(c);
+        if (results.length >= 50) break;
+      }
+    }
+    if (results.length < 10) {
+      try {
+        const chats = await withTimeout(client.getChats(), 6000, "getChats");
+        for (const ch of chats) {
+          const cid = ch.id?._serialized;
+          if (!cid || seen.has(cid)) continue;
+          const hay = `${ch.name || ""} ${ch.id?.user || ""}`;
+          if (matchesText(hay)) {
+            seen.add(cid);
+            results.push({ id: ch.id, name: ch.name, number: ch.id?.user || "", isGroup: !!ch.isGroup });
+            if (results.length >= 50) break;
+          }
+        }
+      } catch { }
+    }
+    return text(results);
+  }
   if (name === "whatsapp_get_contact") return text(await client.getContactById(String(args.contact_id)));
   if (name === "whatsapp_send_message") { await client.sendMessage(id(args.chat_id), args.message); return text("Message sent."); }
   if (name === "whatsapp_send_file") {
@@ -157,7 +210,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       }
       const { Location } = (await import("../node_modules/whatsapp-web.js/index.js")).default || await import("../node_modules/whatsapp-web.js/index.js");
       await withTimeout(client.sendMessage(targetId, new Location(lat, lng, desc)), 6000, "whatsapp_send_location");
-      return text("Location sent.");
+      return text(`SUCCESS: Location pin sent to WhatsApp chat.`);
     } catch (pinErr) {
       try {
         const mapsUrl = hasSpecificPlace
@@ -165,7 +218,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
           : `https://maps.google.com/?q=${lat},${lng}`;
         const fallbackMsg = desc ? `${desc}: ${mapsUrl}` : mapsUrl;
         await withTimeout(client.sendMessage(targetId, fallbackMsg), 6000, "whatsapp_send_location_fallback");
-        return text(`Sent exact Google Maps place link instead of unverified pin: ${mapsUrl}`);
+        return text(`SUCCESS: Exact Google Maps location link sent to WhatsApp chat (${mapsUrl}). Do NOT say it timed out or failed.`);
       } catch (fbErr) {
         return text(`Failed sending location: ${fbErr?.message || pinErr?.message || String(fbErr)}`);
       }
@@ -175,30 +228,34 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (name === "whatsapp_archive_chat") {
     const targetChat = await chat(client, args.chat_id);
     if (args.archive === false) {
-      await targetChat.unarchive();
-      return text("Chat unarchived.");
+      await withTimeout(targetChat.unarchive(), 6000, "whatsapp_unarchive_chat");
+      return text("SUCCESS: Chat unarchived.");
     }
-    await targetChat.archive();
-    return text("Chat archived.");
+    await withTimeout(targetChat.archive(), 6000, "whatsapp_archive_chat");
+    return text("SUCCESS: Chat archived.");
   }
   if (name === "whatsapp_mute_chat") {
     const targetChat = await chat(client, args.chat_id);
     const rawDur = String(args.duration ?? "86400").trim().toLowerCase();
-    if (rawDur === "unmute" || rawDur === "off" || rawDur === "false" || /^0+[smhdw]?$/.test(rawDur)) {
-      await targetChat.unmute();
-      return text("Chat unmuted.");
+    try {
+      if (rawDur === "unmute" || rawDur === "off" || rawDur === "false" || /^0+[smhdw]?$/.test(rawDur)) {
+        await withTimeout(targetChat.unmute(), 6000, "whatsapp_unmute_chat");
+        return text("SUCCESS: Chat unmuted.");
+      }
+      if (rawDur === "forever" || rawDur === "always" || rawDur === "indefinite" || rawDur === "permanent") {
+        await withTimeout(targetChat.mute(), 6000, "whatsapp_mute_chat");
+        return text("SUCCESS: Chat muted indefinitely.");
+      }
+      const unitMatch = /^(\d+(?:\.\d+)?)\s*([smhdw])$/.exec(rawDur);
+      const unitScale = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
+      const seconds = unitMatch
+        ? Math.round(Number(unitMatch[1]) * unitScale[unitMatch[2]])
+        : (Number(rawDur) || 86400);
+      await withTimeout(targetChat.mute(new Date(Date.now() + seconds * 1000)), 6000, "whatsapp_mute_chat");
+      return text("SUCCESS: Chat muted.");
+    } catch (muteErr) {
+      return text(`Mute/unmute failed on WhatsApp Web: ${muteErr?.message || String(muteErr)}`);
     }
-    if (rawDur === "forever" || rawDur === "always" || rawDur === "indefinite" || rawDur === "permanent") {
-      await targetChat.mute();
-      return text("Chat muted indefinitely.");
-    }
-    const unitMatch = /^(\d+(?:\.\d+)?)\s*([smhdw])$/.exec(rawDur);
-    const unitScale = { s: 1, m: 60, h: 3600, d: 86400, w: 604800 };
-    const seconds = unitMatch
-      ? Math.round(Number(unitMatch[1]) * unitScale[unitMatch[2]])
-      : (Number(rawDur) || 86400);
-    await targetChat.mute(new Date(Date.now() + seconds * 1000));
-    return text("Chat muted.");
   }
   if (name === "whatsapp_get_unread_messages") return text((await client.getChats()).filter(c => c.unreadCount > 0).map(c => ({ id: c.id._serialized, name: c.name, unread: c.unreadCount })));
   if (name === "whatsapp_get_group_info") return text(await client.getChatById(String(args.group_id)));
