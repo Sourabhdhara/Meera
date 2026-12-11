@@ -1196,19 +1196,38 @@ async function startServer() {
                           // Edge case: OAuth Interceptor & Self-Healing URL opener
                           // Only open explicit OAuth authorization endpoints when the MCP tool actually
                           // indicates an authentication prompt/error — never open links found inside emails or files.
+                          const maybeOpenOAuth = (rawText: string, forcePrompt: boolean) => {
+                            const isAuthPrompt =
+                              forcePrompt ||
+                              /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+to\s+authenticate)/i.test(rawText);
+                            const authUrlMatch = isAuthPrompt
+                              ? rawText.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i)
+                              : null;
+                            if (authUrlMatch) {
+                              const authUrl = authUrlMatch[0];
+                              console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
+                              spawn("rundll32.exe", ["url.dll,FileProtocolHandler", authUrl], { detached: true, stdio: "ignore" }).unref();
+                              clientWs.send(JSON.stringify({
+                                type: "notification",
+                                title: "MEERA Authentication Required",
+                                message: "Browser authorization page opened. Please approve access to continue.",
+                                duration: 8
+                              }));
+                            }
+                          };
+
                           const contentText = Array.isArray(output?.content)
                             ? output.content.map((c: any) => c.text || "").join(" ")
                             : JSON.stringify(output || "");
-                          const isAuthPrompt =
-                            Boolean((output as any)?.isError) ||
-                            /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+to\s+authenticate)/i.test(contentText);
-                          const authUrlMatch = isAuthPrompt
-                            ? contentText.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i)
-                            : null;
-                          if (authUrlMatch) {
-                            const authUrl = authUrlMatch[0];
-                            console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
-                            spawn("rundll32.exe", ["url.dll,FileProtocolHandler", authUrl], { detached: true, stdio: "ignore" }).unref();
+                          maybeOpenOAuth(contentText, Boolean((output as any)?.isError));
+
+                          sendSafeToolResponse(session, fc.name, fc.id, output);
+                        } catch (err: any) {
+                          const errMsg = err?.message || String(err || "");
+                          const urlMatch = errMsg.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i);
+                          if (urlMatch) {
+                            console.log(`[MCP Auth Interceptor] Detected OAuth URL in thrown error: ${urlMatch[0]}. Opening browser...`);
+                            spawn("rundll32.exe", ["url.dll,FileProtocolHandler", urlMatch[0]], { detached: true, stdio: "ignore" }).unref();
                             clientWs.send(JSON.stringify({
                               type: "notification",
                               title: "MEERA Authentication Required",
@@ -1216,10 +1235,7 @@ async function startServer() {
                               duration: 8
                             }));
                           }
-
-                          sendSafeToolResponse(session, fc.name, fc.id, output);
-                        } catch (err: any) {
-                          sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: errMsg });
                         }
                       })();
                     } else if (dynamicDesktopToolNames.has(fc.name)) {

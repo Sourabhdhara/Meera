@@ -200,9 +200,25 @@ function patchMcpZOauthLoopback() {
       const f = path.join(dir, rel);
       if (!fs.existsSync(f)) continue;
       const src = fs.readFileSync(f, "utf8");
-      const next = src
+      let next = src
         .replace(/`new:\$\{randomUUID\(\)\}`/g, "`new-${randomUUID()}`")
         .replace(/"new:"\.concat\(/g, "\"new-\".concat(");
+
+      // Preserve error.descriptor.url when auth.getAccessToken throws AuthRequiredError
+      if (!next.includes("MEERA_AUTH_URL_PRESERVE")) {
+        if (rel.includes("dist/esm/")) {
+          next = next.replace(
+            "const message = error instanceof Error ? error.message : String(error);",
+            "/* MEERA_AUTH_URL_PRESERVE */ if (error && error.descriptor && error.descriptor.url) { throw new ProtocolError(ProtocolErrorCode.InternalError, `Authentication required. Open this URL in browser to authorize ${service}: ${error.descriptor.url}`); }\n                    const message = error instanceof Error ? error.message : String(error);"
+          );
+        } else {
+          next = next.replace(
+            "message = _instanceof(error, Error) ? error.message : String(error);",
+            "/* MEERA_AUTH_URL_PRESERVE */ if (error && error.descriptor && error.descriptor.url) { throw new _server.ProtocolError(_server.ProtocolErrorCode.InternalError, \"Authentication required. Open this URL in browser to authorize \".concat(service, \": \").concat(error.descriptor.url)); }\n                                message = _instanceof(error, Error) ? error.message : String(error);"
+          );
+        }
+      }
+
       if (next !== src) {
         fs.writeFileSync(f, next, "utf8");
         patchedFiles++;
