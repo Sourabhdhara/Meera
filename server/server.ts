@@ -1241,7 +1241,12 @@ async function startServer() {
                                 if (opened) return;
                                 const txt = String(chunk || "");
                                 const urlsFound = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
-                                const candidate = urlsFound.find((u) => !/npmjs\.com|github\.com\/.*\/issues|localhost|127\.0\.0\.1/i.test(u));
+                                const candidate = urlsFound.find((u) => {
+                                  try {
+                                    const h = new URL(u).hostname.toLowerCase();
+                                    return h && h !== "localhost" && h !== "127.0.0.1" && h !== "npmjs.com" && !/github\.com\/.*\/issues/i.test(u);
+                                  } catch { return false; }
+                                });
                                 if (candidate) {
                                   opened = true;
                                   const authUrl = candidate.replace(/[.,;:!?]+$/, "");
