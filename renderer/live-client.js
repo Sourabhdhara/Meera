@@ -61,6 +61,7 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._speechHoldFrames = 0;
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
     this.reconnectTimer = null;
@@ -247,11 +248,21 @@ class MeeraLiveClient {
               this._bargeInHoldFrames = 0;
             }
 
-            // While listening, keep sending quiet frames too. Gemini's server-side
-            // VAD needs the silence after the last word to commit end-of-turn;
-            // dropping all low-energy frames makes that detection feel delayed.
+            // While listening, gate out continuous low-level background noise (fan/TV/distant murmur)
+            // while keeping a ~640ms holdover after real speech so trailing syllables and
+            // end-of-turn silence still reach Gemini cleanly.
+            let frameToSend = inputData;
+            if (!isEchoProtected) {
+              if (rms >= 0.014) {
+                this._speechHoldFrames = 10;
+              } else if (this._speechHoldFrames > 0) {
+                this._speechHoldFrames--;
+              } else {
+                frameToSend = new Float32Array(inputData.length);
+              }
+            }
 
-            const pcmBuffer = floatTo16BitPCM(inputData);
+            const pcmBuffer = floatTo16BitPCM(frameToSend);
             const base64Audio = arrayBufferToBase64(pcmBuffer);
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
               this.ws.send(JSON.stringify({
@@ -431,6 +442,7 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._speechHoldFrames = 0;
     this.setState('listening');
   }
 
@@ -559,6 +571,7 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._speechHoldFrames = 0;
   }
 
   toggleAwaken() {
