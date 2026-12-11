@@ -29,9 +29,9 @@ export const TOOL_DEFINITIONS = [
   ["whatsapp_remove_group_member", "Remove a participant from a group.", required({ group_id: { type: "string" }, contact_id: { type: "string" } }, ["group_id", "contact_id"])],
   ["whatsapp_leave_group", "Leave a WhatsApp group.", required({ group_id: { type: "string" } }, ["group_id"])],
   ["whatsapp_create_group", "Create a new WhatsApp group with a title and participant numbers or contact IDs.", required({ title: { type: "string" }, participants: { type: "array", items: { type: "string" } } }, ["title", "participants"])],
-  ["whatsapp_delete_message", "Delete a WhatsApp message (for me or for everyone).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, for_everyone: { type: "boolean" } }, ["chat_id", "message_id"])],
-  ["whatsapp_edit_message", "Edit a previously sent WhatsApp message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, new_text: { type: "string" } }, ["chat_id", "message_id", "new_text"])],
-  ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, emoji: { type: "string" } }, ["chat_id", "message_id", "emoji"])],
+  ["whatsapp_delete_message", "Delete a WhatsApp message (for me or for everyone). Omit message_id to delete the latest sent message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, for_everyone: { type: "boolean" } }, ["chat_id"])],
+  ["whatsapp_edit_message", "Edit a previously sent WhatsApp message. Omit message_id to edit the latest sent message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, new_text: { type: "string" } }, ["chat_id", "new_text"])],
+  ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction). Omit message_id to react to the latest message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, emoji: { type: "string" } }, ["chat_id", "emoji"])],
   ["whatsapp_pin_chat", "Pin or unpin a WhatsApp chat.", required({ chat_id: { type: "string" }, pin: { type: "boolean" } }, ["chat_id"])],
   ["whatsapp_set_group_subject", "Change the title/subject of a WhatsApp group.", required({ group_id: { type: "string" }, subject: { type: "string" } }, ["group_id", "subject"])],
   ["whatsapp_set_group_description", "Change the description of a WhatsApp group.", required({ group_id: { type: "string" }, description: { type: "string" } }, ["group_id", "description"])]
@@ -330,8 +330,17 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message") {
     const targetChat = await chat(client, args.chat_id);
     const msgs = await targetChat.fetchMessages({ limit: 50 });
-    const targetMsg = msgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id);
-    if (!targetMsg) throw new Error(`Message '${args.message_id}' not found in recent 50 messages of '${args.chat_id}'.`);
+    let targetMsg = args.message_id
+      ? msgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id || (m.id?.id && String(args.message_id).endsWith(m.id.id)))
+      : null;
+    if (!targetMsg && !args.message_id && msgs.length > 0) {
+      if (name === "whatsapp_react_message") {
+        targetMsg = msgs[msgs.length - 1];
+      } else {
+        targetMsg = [...msgs].reverse().find((m) => m.fromMe) || msgs[msgs.length - 1];
+      }
+    }
+    if (!targetMsg) throw new Error(`Message '${args.message_id || "latest"}' not found in recent 50 messages of '${args.chat_id}'.`);
     if (name === "whatsapp_delete_message") {
       await targetMsg.delete(Boolean(args.for_everyone));
       return text(`Message deleted (${args.for_everyone ? "for everyone" : "for me"}).`);
