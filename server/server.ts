@@ -1409,6 +1409,26 @@ async function startServer() {
           isReconnecting = false;
           reconnectionAttempts = 0;
           logLiveTrace("LIVE_CONNECTED", { session: sessionEpisodeId, isReconnect, voice: activeVoiceName });
+
+          let waReadyBriefed = false;
+          mcpManager.onWhatsAppEvent = (ev) => {
+            if (!activeSession || isClientClosed || isSessionClosed) return;
+            try {
+              if (ev.type === "ready" && !waReadyBriefed) {
+                waReadyBriefed = true;
+                activeSession.sendClientContent({
+                  turns: [{ role: "user", parts: [{ text: "[WHATSAPP_READY_BRIEFING] WhatsApp is now ready. Immediately check unread messages via mcp_whatsapp_whatsapp_get_unread_messages and concisely brief the user on any unread chats." }] }],
+                  turnComplete: true
+                });
+              } else if (ev.type === "message" && ev.data) {
+                const { chat_id, chat_name, is_group, sender, body } = ev.data;
+                activeSession.sendClientContent({
+                  turns: [{ role: "user", parts: [{ text: `[LIVE WHATSAPP MESSAGE] From: ${sender} | Chat: ${chat_name} (${chat_id}, group=${is_group}) | Message: ${body}` }] }],
+                  turnComplete: true
+                });
+              }
+            } catch {}
+          };
           clientWs.send(JSON.stringify({ type: "status", status: "connected" }));
 
           // Warm Open-Loop Continuity Greeting (Proactive Initiative)

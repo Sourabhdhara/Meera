@@ -18,6 +18,7 @@ export class McpManager {
   private sequence = 0;
   private toolMapping = new Map<string, { server: string; original: string }>();
   private pendingAuthUrls = new Map<string, string>();
+  public onWhatsAppEvent?: (event: { type: "ready" | "message"; data?: any }) => void;
 
   constructor(private root: string) {
     this.reload();
@@ -153,6 +154,17 @@ export class McpManager {
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() || "";
       for (const txt of lines) {
+        if (txt.trim() === "__MEERA_WA_READY__") {
+          try { this.onWhatsAppEvent?.({ type: "ready" }); } catch {}
+          continue;
+        }
+        if (txt.startsWith("__MEERA_WA_MSG__:")) {
+          try {
+            const data = JSON.parse(txt.slice("__MEERA_WA_MSG__:".length));
+            this.onWhatsAppEvent?.({ type: "message", data });
+          } catch {}
+          continue;
+        }
         if (/authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(txt)) {
           this.pendingAuthUrls.delete(config.id);
           continue;

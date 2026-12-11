@@ -140,7 +140,28 @@ async function startWhatsApp() {
     qrcode.generate(qr, { small: true }, (code) => { qrText = code; writeStatus(); });
   });
   client.on("authenticated", () => { state = "authenticated"; writeStatus(); beginReadyPoll(); });
-  client.on("ready", () => { state = "ready"; lastQr = false; qrText = ""; writeStatus(); });
+  client.on("ready", () => {
+    state = "ready";
+    lastQr = false;
+    qrText = "";
+    writeStatus();
+    process.stderr.write("__MEERA_WA_READY__\n");
+  });
+  client.on("message", async (msg) => {
+    try {
+      if (!msg || msg.fromMe || msg.from === "status@broadcast") return;
+      const c = await msg.getChat().catch(() => null);
+      const sender = await msg.getContact().catch(() => null);
+      const payload = {
+        chat_id: c?.id?._serialized || msg.from,
+        chat_name: c?.name || sender?.pushname || sender?.name || msg.from,
+        is_group: Boolean(c?.isGroup),
+        sender: sender?.pushname || sender?.name || msg.author || msg.from,
+        body: String(msg.body || (msg.hasMedia ? `[${msg.type || "media"}]` : "")).slice(0, 500)
+      };
+      process.stderr.write(`__MEERA_WA_MSG__:${JSON.stringify(payload)}\n`);
+    } catch {}
+  });
   client.on("auth_failure", (message) => { state = `auth_failure: ${message}`; writeStatus(); });
   client.on("disconnected", (reason) => { state = `disconnected: ${reason}`; writeStatus(); });
   await client.initialize();
