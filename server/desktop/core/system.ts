@@ -292,7 +292,8 @@ export class SystemEngine {
     // 5. URL Self-Healing (e.g. user said "launch youtube.com", "open github.com")
     if (lower.includes(".com") || lower.includes(".org") || lower.includes(".net") || lower.includes(".io") || lower.startsWith("http://") || lower.startsWith("https://")) {
       const url = lower.startsWith("http") ? clean : `https://${clean}`;
-      spawn("rundll32.exe", ["url.dll,FileProtocolHandler", url], { detached: true, stdio: "ignore" }).unref();
+      const psUrl = url.replace(/'/g, "''");
+      spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
       return { ok: true, result: `Self-healed: Opened '${url}' in default browser.` };
     }
 

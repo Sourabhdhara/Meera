@@ -128,7 +128,8 @@ export class NetworkEngine {
       }
     }
 
-    spawn("rundll32.exe", ["url.dll,FileProtocolHandler", target], { detached: true, stdio: "ignore" }).unref();
+    const psTarget = target.replace(/'/g, "''");
+    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psTarget}'`], { detached: true, stdio: "ignore" }).unref();
     return { ok: true, result: `Opened '${target}' in default web browser.`, url: target };
   }
 
@@ -305,7 +306,8 @@ export class NetworkEngine {
 
   public searchGoogle(query: string): { ok: boolean; result: string } {
     const u = `https://www.google.com/search?q=${encodeURIComponent(query.trim())}`;
-    spawn("rundll32.exe", ["url.dll,FileProtocolHandler", u], { detached: true, stdio: "ignore" }).unref();
+    const psU = u.replace(/'/g, "''");
+    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psU}'`], { detached: true, stdio: "ignore" }).unref();
     return { ok: true, result: `Searched Google for '${query}' in browser.` };
   }
 
@@ -314,7 +316,8 @@ export class NetworkEngine {
       return this.playYouTubeVideo(query);
     }
     const u = `https://www.youtube.com/results?search_query=${encodeURIComponent(query.trim())}`;
-    spawn("rundll32.exe", ["url.dll,FileProtocolHandler", u], { detached: true, stdio: "ignore" }).unref();
+    const psU = u.replace(/'/g, "''");
+    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psU}'`], { detached: true, stdio: "ignore" }).unref();
     return { ok: true, url: u, result: `Opened YouTube search results for '${query}' in browser.` };
   }
 
@@ -352,7 +355,8 @@ export class NetworkEngine {
       }
     } catch { }
 
-    spawn("rundll32.exe", ["url.dll,FileProtocolHandler", targetUrl], { detached: true, stdio: "ignore" }).unref();
+    const psTargetUrl = targetUrl.replace(/'/g, "''");
+    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psTargetUrl}'`], { detached: true, stdio: "ignore" }).unref();
     const label = videoTitle ? `'${videoTitle}' (${targetUrl})` : targetUrl;
     return {
       ok: true,
