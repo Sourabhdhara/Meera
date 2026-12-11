@@ -155,16 +155,18 @@ export class McpManager {
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() || "";
       for (const txt of lines) {
-        if (/authorization complete|authenticated successfully|using saved credentials/i.test(txt)) {
+        if (/authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(txt)) {
           this.pendingAuthUrls.delete(config.id);
+          continue;
         }
+        if (/scopes?\s*[:=]/i.test(txt)) continue;
         const hasAuthContext = /(?:authoriz|authenticat|visiting\s+this\s+url|open\s+.*url|sign\s*in|log\s*in|oauth)/i.test(txt);
         const urls = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
         for (const raw of urls) {
           const cleanUrl = raw.replace(/[.,;:!?]+$/, "");
           let host = "";
           try { host = new URL(cleanUrl).hostname.toLowerCase(); } catch { continue; }
-          if (!host || host === "localhost" || host === "127.0.0.1" || host === "npmjs.com" || host === "support.google.com" || host === "developers.google.com") continue;
+          if (!host || host === "localhost" || host === "127.0.0.1" || host === "npmjs.com" || host === "support.google.com" || host === "developers.google.com" || host === "www.googleapis.com") continue;
           if (/github\.com\/.*\/issues/i.test(cleanUrl)) continue;
           if (!hasAuthContext && !/(?:oauth|authorize|signin|login|consent|device)/i.test(cleanUrl)) continue;
           this.pendingAuthUrls.set(config.id, cleanUrl);
@@ -172,6 +174,7 @@ export class McpManager {
           openedAuthUrls.add(cleanUrl);
           console.log(`[MCP Stderr Auth] ${config.id} emitted OAuth URL: ${cleanUrl}. Opening browser...`);
           openExternalUrl(cleanUrl);
+          break;
         }
       }
     });

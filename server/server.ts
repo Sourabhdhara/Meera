@@ -1196,7 +1196,10 @@ async function startServer() {
 
                           const urls = (hasAuthIntent || isErrorFlag) ? (rawText.match(/https?:\/\/[^\s"'<>()]+/gi) || []) : [];
                           const authUrlRaw = urls.find((u) => {
-                            if (/support\.google\.com|developers\.google\.com|docs\.github\.com/i.test(u)) return false;
+                            try {
+                              const h = new URL(u).hostname.toLowerCase();
+                              if (!h || h === "localhost" || h === "127.0.0.1" || h === "www.googleapis.com" || h === "support.google.com" || h === "developers.google.com" || h === "docs.github.com") return false;
+                            } catch { return false; }
                             return hasAuthIntent || /(?:oauth|authorize|signin|login|consent|device)/i.test(u);
                           });
                           if (authUrlRaw) {
