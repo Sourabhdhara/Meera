@@ -146,6 +146,28 @@ export class McpManager {
       shell: false
     }) as ChildProcessWithoutNullStreams;
     this.processes.set(config.id, child);
+    const openedAuthUrls = new Set<string>();
+    child.stderr.on("data", (chunk: Buffer) => {
+      const txt = chunk.toString();
+      const hasAuthContext = /(?:authoriz|authenticat|visiting\s+this\s+url|open\s+.*url|sign\s*in|log\s*in|oauth)/i.test(txt);
+      const urls = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+      for (const raw of urls) {
+        const cleanUrl = raw.replace(/[.,;:!?]+$/, "");
+        if (/npmjs\.com|github\.com\/.*\/issues|support\.google\.com|localhost|127\.0\.0\.1/i.test(cleanUrl)) continue;
+        if (!hasAuthContext && !/(?:oauth|authorize|signin|login|consent|device)/i.test(cleanUrl)) continue;
+        if (openedAuthUrls.has(cleanUrl)) continue;
+        openedAuthUrls.add(cleanUrl);
+        console.log(`[MCP Stderr Auth] ${config.id} emitted OAuth URL: ${cleanUrl}. Opening browser...`);
+        if (process.platform === "win32") {
+          const psUrl = cleanUrl.replace(/'/g, "''");
+          spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
+        } else if (process.platform === "darwin") {
+          spawn("open", [cleanUrl], { detached: true, stdio: "ignore" }).unref();
+        } else {
+          spawn("xdg-open", [cleanUrl], { detached: true, stdio: "ignore" }).unref();
+        }
+      }
+    });
     let stdoutBuffer = "";
     child.stdout.on("data", (chunk: Buffer) => {
       stdoutBuffer += chunk.toString();
