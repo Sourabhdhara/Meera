@@ -333,7 +333,14 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     let targetMsg = args.message_id
       ? msgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id || (m.id?.id && String(args.message_id).endsWith(m.id.id)))
       : null;
-    if (!targetMsg && !args.message_id && msgs.length > 0) {
+    if (!targetMsg && args.message_id) {
+      const parsedTs = Date.parse(args.message_id);
+      if (Number.isFinite(parsedTs)) {
+        const targetSec = Math.floor(parsedTs / 1000);
+        targetMsg = msgs.find((m) => Math.abs((m.timestamp || 0) - targetSec) <= 2);
+      }
+    }
+    if (!targetMsg && (!args.message_id || Date.parse(args.message_id))) {
       if (name === "whatsapp_react_message") {
         targetMsg = msgs[msgs.length - 1];
       } else {
