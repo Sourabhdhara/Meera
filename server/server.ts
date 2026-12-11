@@ -232,20 +232,29 @@ async function startServer() {
   try {
     migrateLegacyMcpData();
     const cachedToolsPath = getMcpCachePath();
+    let cachedToolsList: any[] = [];
     if (fs.existsSync(cachedToolsPath)) {
       try {
         const cached = JSON.parse(fs.readFileSync(cachedToolsPath, "utf8"));
-        registerMcpTools(cached);
+        if (Array.isArray(cached)) cachedToolsList = cached;
+        registerMcpTools(cachedToolsList);
         console.log(`[MCP] Instantly hydrated ${dynamicMcpTools.length} active MCP tools from centralized cache.`);
       } catch { }
     }
 
-    // Refresh live tools asynchronously without blocking server listen
+    // Refresh live tools asynchronously without blocking server listen;
+    // preserve cached tools for any enabled server that timed out or hadn't finished booting yet.
     mcpManager.discover().then((liveTools) => {
       if (liveTools && liveTools.length > 0) {
-        registerMcpTools(liveTools);
-        try { fs.writeFileSync(cachedToolsPath, JSON.stringify(liveTools, null, 2), "utf8"); } catch { }
-        console.log(`[MCP] Refreshed ${dynamicMcpTools.length} live MCP tools in background.`);
+        const liveServers = new Set(liveTools.map((t: any) => t._mcpServer).filter(Boolean));
+        const enabledIds = new Set(mcpManager.getConfigs().filter((s) => s.enabled !== false).map((s) => s.id));
+        const preserved = cachedToolsList.filter(
+          (t: any) => t?._mcpServer && enabledIds.has(t._mcpServer) && !liveServers.has(t._mcpServer)
+        );
+        const mergedTools = [...liveTools, ...preserved];
+        registerMcpTools(mergedTools);
+        try { fs.writeFileSync(cachedToolsPath, JSON.stringify(mergedTools, null, 2), "utf8"); } catch { }
+        console.log(`[MCP] Refreshed ${dynamicMcpTools.length} live MCP tools in background (preserved ${preserved.length} cached).`);
       }
     }).catch((err) => {
       console.warn("[MCP] Background discovery note:", err?.message || err);
