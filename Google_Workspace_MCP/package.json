@@ -1,0 +1,59 @@
+{
+  "name": "@a-bonus/google-docs-mcp",
+  "version": "2.1.2",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "google-docs-mcp": "dist/index.js"
+  },
+  "files": [
+    "dist/",
+    "package.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./dist/index.js",
+    "build": "tsc",
+    "test": "vitest run",
+    "test:live:docs": "vitest run src/tools/docs/cloneTable.live.test.ts",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "prepublishOnly": "npm run build"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "keywords": [
+    "mcp",
+    "google-docs",
+    "google-sheets",
+    "google-drive"
+  ],
+  "author": "a-bonus",
+  "license": "ISC",
+  "description": "MCP server for Google Docs, Sheets, Drive, Gmail, and Calendar",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/a-bonus/google-docs-mcp"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "^8.3.0",
+    "fastmcp": "^4.0.1",
+    "google-auth-library": "^11.1.0",
+    "googleapis": "^184.0.0",
+    "markdown-it": "^14.1.0",
+    "xsschema": "^0.4.4",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^22.14.1",
+    "prettier": "^3.4.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.3",
+    "vitest": "^4.0.18"
+  }
+}
