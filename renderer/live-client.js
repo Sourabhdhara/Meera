@@ -136,7 +136,7 @@ class MeeraLiveClient {
                   this.sendDiag('worklet_underrun', { count: d.count });
                 } else if (d.type === 'drained') {
                   if (!this.serverTurnActive && this.currentState === 'speaking') {
-                    this.echoGraceUntil = Date.now() + 220;
+                    this.echoGraceUntil = Date.now() + 350;
                     this._pendingPcmByte = null;
                     this.setState('listening');
                   }
@@ -230,9 +230,9 @@ class MeeraLiveClient {
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
                 this._bargeInHoldFrames--;
-              } else if (rms >= 0.028) {
+              } else if (rms >= 0.045) {
                 this._bargeInStreak++;
-                if (this._bargeInStreak >= 2) {
+                if (this._bargeInStreak >= 3) {
                   // Sustained close-mic user speech detected -> allow barge-in for next ~400ms
                   this._bargeInHoldFrames = 6;
                 } else {
