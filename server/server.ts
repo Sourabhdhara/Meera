@@ -1214,7 +1214,7 @@ async function startServer() {
 
                           // Dynamic fallback for CLI-auth MCP servers (e.g. "Run `npx <pkg> auth` to complete the OAuth flow")
                           if (isErrorFlag) {
-                            const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?((?:npx|node|uvx|python3?)\s+[^`"'\n]+?\s+auth(?:\s+[^`"'\n]*)?)[`"']?/i);
+                            const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?([a-z0-9._-]+(?:\s+[^\s`"'\n]+)*?\s+(?:auth|login)(?:\s+[^`"'\n]*)?)[`"']?/i);
                             if (cliAuthMatch) {
                               const serverId = dynamicMcpTools.find((t: any) => t.name === fc.name)?._mcpServer || fc.name;
                               const globalAuthSet: Set<string> = ((globalThis as any).__meeraActiveCliAuth ||= new Set<string>());
@@ -1240,10 +1240,11 @@ async function startServer() {
                               const onData = (chunk: any) => {
                                 if (opened) return;
                                 const txt = String(chunk || "");
-                                const m = txt.match(/https?:\/\/[^\s"'<>()]+/i);
-                                if (m && /(?:oauth|authorize|signin|login|consent|device|accounts\.google\.com)/i.test(m[0])) {
+                                const urlsFound = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+                                const candidate = urlsFound.find((u) => !/npmjs\.com|github\.com\/.*\/issues|localhost|127\.0\.0\.1/i.test(u));
+                                if (candidate) {
                                   opened = true;
-                                  const authUrl = m[0].replace(/[.,;:!?]+$/, "");
+                                  const authUrl = candidate.replace(/[.,;:!?]+$/, "");
                                   const psUrl = authUrl.replace(/'/g, "''");
                                   console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${authUrl}`);
                                   spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
