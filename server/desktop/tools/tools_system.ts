@@ -1,4 +1,5 @@
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { BaseTool } from "../base";
 
@@ -226,6 +227,28 @@ export class DisableAutoStartTool extends BaseTool {
     const res = await this.system.runPowerShell(ps);
     if (!res.ok) this.fail(res.stderr || "Failed to remove Windows startup registry entry.");
     return { ok: true, result: "Auto-start disabled in Windows registry." };
+  }
+}
+
+export class InspectRuntimeLogsTool extends BaseTool {
+  name = "inspect_runtime_logs";
+  description = "Reads recent runtime error logs (errors.log) and recent tool execution history (commands.log) from MEERA's logs directory to diagnose failures.";
+
+  async run(args: { lines?: number }) {
+    const count = Math.max(5, Math.min(80, Number(args?.lines) || 25));
+    const dataDir = process.env.MEERA_DATA_DIR || path.join(process.env.APPDATA || path.join(os.homedir(), "AppData", "Roaming"), "MEERA");
+    const logsDir = path.join(dataDir, "logs");
+    const tail = (fileName: string): string[] => {
+      const p = path.join(logsDir, fileName);
+      if (!fs.existsSync(p)) return [];
+      const lines = fs.readFileSync(p, "utf8").split(/\r?\n/).filter(Boolean);
+      return lines.slice(-count);
+    };
+    return {
+      logs_dir: logsDir,
+      recent_errors: tail("errors.log"),
+      recent_commands: tail("commands.log")
+    };
   }
 }
 

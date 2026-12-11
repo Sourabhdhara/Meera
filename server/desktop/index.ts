@@ -30,7 +30,8 @@ import {
   ToggleMuteTool,
   SystemStatusTool,
   EnableAutoStartTool,
-  DisableAutoStartTool
+  DisableAutoStartTool,
+  InspectRuntimeLogsTool
 } from "./tools/tools_system";
 
 import {
@@ -186,7 +187,8 @@ const toolsList: BaseTool[] = [
   new SearchGoogleTool(),
   new SearchYouTubeTool(),
   new PlayYouTubeTool(),
-  new GetCurrentTimeTool()
+  new GetCurrentTimeTool(),
+  new InspectRuntimeLogsTool()
 ];
 
 const toolRegistry = new Map<string, BaseTool>();

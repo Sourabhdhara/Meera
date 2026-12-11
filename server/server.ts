@@ -7,6 +7,7 @@ import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
+import { enrichMcpErrorOutput } from "./error_healing";
 import {
   loadMemories,
   addMemory,
@@ -1253,23 +1254,27 @@ async function startServer() {
                             }
                           }
                         };
+                        const toolMeta = dynamicMcpTools.find((t: any) => t.name === fc.name);
+                        const srvId = toolMeta?._mcpServer || fc.name.split("_")[1];
                         try {
                           logCommand(`MCP_CALL ${fc.name} ${JSON.stringify(fc.args || {})}`);
-                          const output = await mcpManager.call(fc.name, fc.args || {});
+                          const rawOutput = await mcpManager.call(fc.name, fc.args || {});
 
                           // Edge case: OAuth Interceptor & Self-Healing URL opener
                           // Only open explicit OAuth authorization endpoints when the MCP tool actually
                           // indicates an authentication prompt/error — never open links found inside emails or files.
-                          const contentText = Array.isArray(output?.content)
-                            ? output.content.map((c: any) => c.text || "").join(" ")
-                            : JSON.stringify(output || "");
-                          maybeOpenOAuth(contentText, Boolean((output as any)?.isError));
+                          const contentText = Array.isArray(rawOutput?.content)
+                            ? rawOutput.content.map((c: any) => c.text || "").join(" ")
+                            : JSON.stringify(rawOutput || "");
+                          maybeOpenOAuth(contentText, Boolean((rawOutput as any)?.isError));
 
-                          sendSafeToolResponse(session, fc.name, fc.id, output);
+                          const enriched = enrichMcpErrorOutput(fc.name, rawOutput, toolMeta?.inputSchema, mcpManager.status(srvId));
+                          sendSafeToolResponse(session, fc.name, fc.id, enriched);
                         } catch (err: any) {
                           const errMsg = err?.message || String(err || "");
                           maybeOpenOAuth(errMsg, true);
-                          sendSafeToolResponse(session, fc.name, fc.id, { error: errMsg });
+                          const enrichedErr = enrichMcpErrorOutput(fc.name, { error: errMsg }, toolMeta?.inputSchema, mcpManager.status(srvId));
+                          sendSafeToolResponse(session, fc.name, fc.id, enrichedErr);
                         }
                       })();
                     } else if (dynamicDesktopToolNames.has(fc.name)) {

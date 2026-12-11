@@ -392,17 +392,21 @@ export class McpManager {
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
     const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload"))) ? 120000 : 22000;
-    try {
-      const res = this.remoteUrls.has(id)
+    const executeRpc = async () => (
+      this.remoteUrls.has(id)
         ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })
-        : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs }, callTimeoutMs);
+        : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs }, callTimeoutMs)
+    );
+    try {
+      const res = await executeRpc();
       if (res && !(res as any).isError) {
         this.pendingAuthUrls.delete(id);
       }
       return res;
     } catch (err: any) {
+      const errMsg = err?.message || "";
       const pendingUrl = this.pendingAuthUrls.get(id);
-      if (pendingUrl && /timed out/i.test(err?.message || "")) {
+      if (pendingUrl && /timed out/i.test(errMsg)) {
         openExternalUrl(pendingUrl);
         return {
           isError: true,
@@ -411,6 +415,14 @@ export class McpManager {
             text: `Authentication required for '${id}'. The browser authorization page has been opened (${pendingUrl}). Ask the user to sign in and approve permissions in their browser, then retry.`
           }]
         };
+      }
+      // Self-healing: if a stdio MCP server died mid-session (EPIPE / closed / not connected),
+      // restart it once cleanly and retry the tool call automatically.
+      if (!this.remoteUrls.has(id) && !this.manuallyStopped.has(id) && /(?:not connected|epipe|broken pipe|exited|destroyed|closed)/i.test(errMsg)) {
+        console.warn(`[MCP Self-Heal] Restarting '${id}' after transport error (${errMsg}) and retrying '${original}'...`);
+        await this.stop(id).catch(() => {});
+        await this.start(id);
+        return await executeRpc();
       }
       throw err;
     }

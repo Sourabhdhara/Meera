@@ -1029,5 +1029,18 @@
         }
       }
     }
+  },
+  {
+    "name": "inspect_runtime_logs",
+    "description": "Reads MEERA's recent runtime errors (errors.log) and recent tool call history (commands.log) so Meera can diagnose why a command or MCP tool failed and resolve or explain it accurately.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "lines": {
+          "type": "NUMBER",
+          "description": "Optional number of recent lines to read from each log (default 25, max 80)."
+        }
+      }
+    }
   }
 ]
