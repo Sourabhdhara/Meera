@@ -14,7 +14,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
     this.flushing = false;
     this.underrunCount = 0;
     this.turnHadUnderrun = false;
-    this.prebufferSec = 0.52; // 520ms initial cushion absorbs bursty Gemini Live chunk gaps
+    this.prebufferSec = 0.90; // 900ms initial cushion absorbs Gemini Live ~15s generation gaps
     this.fadeInLeft = 0;
 
     this.port.onmessage = (event) => {
@@ -53,8 +53,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
             this.fadeInLeft = 96;
           }
         } else {
-          if (!this.turnHadUnderrun && this.prebufferSec > 0.48) {
-            this.prebufferSec = Math.max(0.48, this.prebufferSec - 0.06);
+          if (!this.turnHadUnderrun && this.prebufferSec > 0.75) {
+            this.prebufferSec = Math.max(0.75, this.prebufferSec - 0.08);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -93,8 +93,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.flushing = false;
-          if (!this.turnHadUnderrun && this.prebufferSec > 0.48) {
-            this.prebufferSec = Math.max(0.48, this.prebufferSec - 0.06);
+          if (!this.turnHadUnderrun && this.prebufferSec > 0.75) {
+            this.prebufferSec = Math.max(0.75, this.prebufferSec - 0.08);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -105,7 +105,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.turnHadUnderrun = true;
-          this.prebufferSec = Math.min(0.85, this.prebufferSec + 0.16);
+          this.prebufferSec = Math.min(1.50, this.prebufferSec + 0.25);
           this.underrunCount++;
           this.port.postMessage({ type: 'underrun', count: this.underrunCount, prebufferMs: Math.round(this.prebufferSec * 1000) });
         }
