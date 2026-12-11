@@ -33,6 +33,7 @@ export const TOOL_DEFINITIONS = [
   ["whatsapp_edit_message", "Edit a previously sent WhatsApp message. Omit message_id to edit the latest sent message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, new_text: { type: "string" } }, ["chat_id", "new_text"])],
   ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction). Omit message_id to react to the latest message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, emoji: { type: "string" } }, ["chat_id", "emoji"])],
   ["whatsapp_pin_chat", "Pin or unpin a WhatsApp chat.", required({ chat_id: { type: "string" }, pin: { type: "boolean" } }, ["chat_id"])],
+  ["whatsapp_pin_message", "Pin or unpin a specific message inside a WhatsApp chat (omit message_id to target the latest message).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, pin: { type: "boolean" }, duration_seconds: { type: "integer" } }, ["chat_id"])],
   ["whatsapp_set_group_subject", "Change the title/subject of a WhatsApp group.", required({ group_id: { type: "string" }, subject: { type: "string" } }, ["group_id", "subject"])],
   ["whatsapp_set_group_description", "Change the description of a WhatsApp group.", required({ group_id: { type: "string" }, description: { type: "string" } }, ["group_id", "description"])]
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
@@ -341,7 +342,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     const created = await client.createGroup(args.title, participantIds);
     return text(created);
   }
-  if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message") {
+  if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message" || name === "whatsapp_pin_message") {
     const targetChat = await chat(client, args.chat_id);
     const msgs = await targetChat.fetchMessages({ limit: 50 });
     let targetMsg = args.message_id
@@ -369,6 +370,15 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     if (name === "whatsapp_edit_message") {
       await targetMsg.edit(args.new_text);
       return text("Message edited.");
+    }
+    if (name === "whatsapp_pin_message") {
+      const shouldPin = args.pin !== false;
+      if (shouldPin) {
+        await targetMsg.pin(Number(args.duration_seconds) || 604800);
+        return text("Message pinned in chat.");
+      }
+      await targetMsg.unpin();
+      return text("Message unpinned in chat.");
     }
     await targetMsg.react(String(args.emoji ?? ""));
     return text(args.emoji ? `Reacted with ${args.emoji}.` : "Reaction removed.");
