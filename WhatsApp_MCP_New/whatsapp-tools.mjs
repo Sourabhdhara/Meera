@@ -27,7 +27,14 @@ export const TOOL_DEFINITIONS = [
   ["whatsapp_get_group_info", "Get group metadata and participants.", required({ group_id: { type: "string" } }, ["group_id"])],
   ["whatsapp_add_group_member", "Add a participant to a group.", required({ group_id: { type: "string" }, contact_id: { type: "string" } }, ["group_id", "contact_id"])],
   ["whatsapp_remove_group_member", "Remove a participant from a group.", required({ group_id: { type: "string" }, contact_id: { type: "string" } }, ["group_id", "contact_id"])],
-  ["whatsapp_leave_group", "Leave a WhatsApp group.", required({ group_id: { type: "string" } }, ["group_id"])]
+  ["whatsapp_leave_group", "Leave a WhatsApp group.", required({ group_id: { type: "string" } }, ["group_id"])],
+  ["whatsapp_create_group", "Create a new WhatsApp group with a title and participant numbers or contact IDs.", required({ title: { type: "string" }, participants: { type: "array", items: { type: "string" } } }, ["title", "participants"])],
+  ["whatsapp_delete_message", "Delete a WhatsApp message (for me or for everyone).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, for_everyone: { type: "boolean" } }, ["chat_id", "message_id"])],
+  ["whatsapp_edit_message", "Edit a previously sent WhatsApp message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, new_text: { type: "string" } }, ["chat_id", "message_id", "new_text"])],
+  ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, emoji: { type: "string" } }, ["chat_id", "message_id", "emoji"])],
+  ["whatsapp_pin_chat", "Pin or unpin a WhatsApp chat.", required({ chat_id: { type: "string" }, pin: { type: "boolean" } }, ["chat_id"])],
+  ["whatsapp_set_group_subject", "Change the title/subject of a WhatsApp group.", required({ group_id: { type: "string" }, subject: { type: "string" } }, ["group_id", "subject"])],
+  ["whatsapp_set_group_description", "Change the description of a WhatsApp group.", required({ group_id: { type: "string" }, description: { type: "string" } }, ["group_id", "description"])]
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
 
 const id = (value) => String(value || "").includes("@") ? String(value) : `${String(value || "").replace(/\D/g, "")}@c.us`;
@@ -307,5 +314,50 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (name === "whatsapp_add_group_member") { await (await chat(client, args.group_id)).addParticipants([id(args.contact_id)]); return text("Participant added."); }
   if (name === "whatsapp_remove_group_member") { await (await chat(client, args.group_id)).removeParticipants([id(args.contact_id)]); return text("Participant removed."); }
   if (name === "whatsapp_leave_group") { await (await chat(client, args.group_id)).leave(); return text("Left the group."); }
+  if (name === "whatsapp_create_group") {
+    const participantIds = [];
+    for (const p of (args.participants || [])) {
+      try {
+        const resolved = await resolveTargetChatId(client, p);
+        participantIds.push(resolved);
+      } catch {
+        participantIds.push(id(p));
+      }
+    }
+    const created = await client.createGroup(args.title, participantIds);
+    return text(created);
+  }
+  if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message") {
+    const targetChat = await chat(client, args.chat_id);
+    const msgs = await targetChat.fetchMessages({ limit: 50 });
+    const targetMsg = msgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id);
+    if (!targetMsg) throw new Error(`Message '${args.message_id}' not found in recent 50 messages of '${args.chat_id}'.`);
+    if (name === "whatsapp_delete_message") {
+      await targetMsg.delete(Boolean(args.for_everyone));
+      return text(`Message deleted (${args.for_everyone ? "for everyone" : "for me"}).`);
+    }
+    if (name === "whatsapp_edit_message") {
+      await targetMsg.edit(args.new_text);
+      return text("Message edited.");
+    }
+    await targetMsg.react(String(args.emoji ?? ""));
+    return text(args.emoji ? `Reacted with ${args.emoji}.` : "Reaction removed.");
+  }
+  if (name === "whatsapp_pin_chat") {
+    const c = await chat(client, args.chat_id);
+    const pin = args.pin !== false;
+    if (pin) await c.pin(); else await c.unpin();
+    return text(pin ? "Chat pinned." : "Chat unpinned.");
+  }
+  if (name === "whatsapp_set_group_subject") {
+    const c = await chat(client, args.group_id);
+    await c.setSubject(args.subject);
+    return text("Group subject updated.");
+  }
+  if (name === "whatsapp_set_group_description") {
+    const c = await chat(client, args.group_id);
+    await c.setDescription(args.description);
+    return text("Group description updated.");
+  }
   return text(`Unknown WhatsApp tool: ${name}`);
 }
