@@ -14,7 +14,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
     this.flushing = false;
     this.underrunCount = 0;
     this.turnHadUnderrun = false;
-    this.prebufferSec = 1.25; // 1.25s initial cushion absorbs ~16s Gemini Live generation pauses; short turns flush immediately on turnComplete
+    this.prebufferSec = 1.65; // 1.65s cushion absorbs ~15s Gemini generation pauses; short turns flush immediately on turnComplete
     this.fadeInLeft = 0;
 
     this.port.onmessage = (event) => {
@@ -53,8 +53,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
             this.fadeInLeft = 96;
           }
         } else {
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.00) {
-            this.prebufferSec = Math.max(1.00, this.prebufferSec - 0.08);
+          if (!this.turnHadUnderrun && this.prebufferSec > 1.35) {
+            this.prebufferSec = Math.max(1.35, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -93,8 +93,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.flushing = false;
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.00) {
-            this.prebufferSec = Math.max(1.00, this.prebufferSec - 0.08);
+          if (!this.turnHadUnderrun && this.prebufferSec > 1.35) {
+            this.prebufferSec = Math.max(1.35, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -105,7 +105,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.turnHadUnderrun = true;
-          this.prebufferSec = Math.min(1.80, this.prebufferSec + 0.25);
+          this.prebufferSec = Math.min(2.40, this.prebufferSec + 0.30);
           this.underrunCount++;
           this.port.postMessage({ type: 'underrun', count: this.underrunCount, prebufferMs: Math.round(this.prebufferSec * 1000) });
         }
