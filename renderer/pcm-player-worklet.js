@@ -4,7 +4,7 @@
 class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this.capacity = 24000 * 10; // 10 seconds at 24kHz
+    this.capacity = 24000 * 30; // 30 seconds at 24kHz so fast bursts never overflow
     this.ring = new Float32Array(this.capacity);
     this.readPos = 0; // fractional index into ring
     this.writePos = 0;
@@ -14,7 +14,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
     this.flushing = false;
     this.underrunCount = 0;
     this.turnHadUnderrun = false;
-    this.prebufferSec = 1.65; // 1.65s cushion absorbs ~15s Gemini generation pauses; short turns flush immediately on turnComplete
+    this.prebufferSec = 1.80; // Initial cushion absorbs ~14s Gemini generation pauses; short turns flush immediately on turnComplete
+    this.resumePrebufferSec = 0.35; // Fast recovery after mid-turn underrun so playback doesn't stall for 2s+
     this.fadeInLeft = 0;
 
     this.port.onmessage = (event) => {
@@ -40,7 +41,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
         }
         this.buffered += n;
 
-        const prebufferThreshold = Math.round(this.inputRate * this.prebufferSec);
+        const targetPrebuffer = this.turnHadUnderrun ? this.resumePrebufferSec : this.prebufferSec;
+        const prebufferThreshold = Math.round(this.inputRate * targetPrebuffer);
         if (!this.started && this.buffered >= prebufferThreshold) {
           this.started = true;
           this.fadeInLeft = 96; // ~2ms smooth fade-in at 48kHz
@@ -53,8 +55,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
             this.fadeInLeft = 96;
           }
         } else {
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.35) {
-            this.prebufferSec = Math.max(1.35, this.prebufferSec - 0.10);
+          if (!this.turnHadUnderrun && this.prebufferSec > 1.40) {
+            this.prebufferSec = Math.max(1.40, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -93,19 +95,20 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.flushing = false;
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.35) {
-            this.prebufferSec = Math.max(1.35, this.prebufferSec - 0.10);
+          if (!this.turnHadUnderrun && this.prebufferSec > 1.40) {
+            this.prebufferSec = Math.max(1.40, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
         } else {
-          // Real mid-turn network gap underrun: widen prebuffer adaptively so next burst plays whole phrases
+          // Real mid-turn network gap underrun: widen next-turn prebuffer adaptively,
+          // while resuming the current turn quickly via resumePrebufferSec (0.35s).
           this.buffered = 0;
           this.readPos = 0;
           this.writePos = 0;
           this.started = false;
           this.turnHadUnderrun = true;
-          this.prebufferSec = Math.min(2.40, this.prebufferSec + 0.30);
+          this.prebufferSec = Math.min(2.50, this.prebufferSec + 0.30);
           this.underrunCount++;
           this.port.postMessage({ type: 'underrun', count: this.underrunCount, prebufferMs: Math.round(this.prebufferSec * 1000) });
         }
@@ -139,6 +142,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
       if (this.flushing) {
         this.started = false;
         this.flushing = false;
+        this.turnHadUnderrun = false;
         this.port.postMessage({ type: 'drained' });
       }
     }

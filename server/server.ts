@@ -854,6 +854,8 @@ async function startServer() {
           let turnAudioChunks = 0;
           let turnAudioBytes = 0;
           let turnStartMs = 0;
+          let lastAudioChunkMs = 0;
+          let maxChunkGapMs = 0;
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
             realtimeInputConfig: {
@@ -950,9 +952,19 @@ async function startServer() {
                 const parts = message.serverContent?.modelTurn?.parts || [];
                 for (const part of parts) {
                   if (part.inlineData?.data) {
+                    const nowMs = Date.now();
                     if (turnAudioChunks === 0) {
-                      turnStartMs = Date.now();
+                      turnStartMs = nowMs;
+                      lastAudioChunkMs = nowMs;
+                      maxChunkGapMs = 0;
                       logLiveTrace("AUDIO_TURN_START", { session: sessionEpisodeId });
+                    } else {
+                      const gapMs = nowMs - lastAudioChunkMs;
+                      if (gapMs > maxChunkGapMs) maxChunkGapMs = gapMs;
+                      if (gapMs >= 600) {
+                        logLiveTrace("AUDIO_CHUNK_GAP", { session: sessionEpisodeId, gapMs, chunk: turnAudioChunks });
+                      }
+                      lastAudioChunkMs = nowMs;
                     }
                     turnAudioChunks++;
                     turnAudioBytes += Buffer.byteLength(part.inlineData.data, "base64");
@@ -975,10 +987,14 @@ async function startServer() {
                     session: sessionEpisodeId,
                     chunks: turnAudioChunks,
                     bytes: turnAudioBytes,
+                    maxChunkGapMs,
                     spokenSoFar: currentModelResponseText.trim().slice(0, 120)
                   });
                   turnAudioChunks = 0;
                   turnAudioBytes = 0;
+                  turnStartMs = 0;
+                  lastAudioChunkMs = 0;
+                  maxChunkGapMs = 0;
                   isModelSpeaking = false;
                   currentModelResponseText = "";
                   console.log("[Meera Interrupted!]");
@@ -995,12 +1011,15 @@ async function startServer() {
                       chunks: turnAudioChunks,
                       bytes: turnAudioBytes,
                       elapsedMs: turnStartMs ? Date.now() - turnStartMs : 0,
+                      maxChunkGapMs,
                       text: currentModelResponseText.trim().slice(0, 120)
                     });
                   }
                   turnAudioChunks = 0;
                   turnAudioBytes = 0;
                   turnStartMs = 0;
+                  lastAudioChunkMs = 0;
+                  maxChunkGapMs = 0;
                   isModelSpeaking = false;
                   if (clientWs.readyState === WebSocket.OPEN) {
                     clientWs.send(JSON.stringify({ type: "turnComplete" }));
