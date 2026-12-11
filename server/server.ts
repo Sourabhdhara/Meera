@@ -1182,7 +1182,7 @@ async function startServer() {
                             : JSON.stringify(output || "");
                           const isAuthPrompt =
                             Boolean((output as any)?.isError) ||
-                            /(?:auth(?:entication|orize|orization)?\s+required|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+authorize|token\s+expired|authUrl|open\s+(?:this\s+)?url\s+to\s+authenticate)/i.test(contentText);
+                            /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+to\s+authenticate)/i.test(contentText);
                           const authUrlMatch = isAuthPrompt
                             ? contentText.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i)
                             : null;
