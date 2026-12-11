@@ -1,4 +1,5 @@
 import fs from "fs";
+import os from "os";
 import path from "path";
 
 const pkgDir = path.resolve("node_modules/@mcp-z/mcp-gmail");
@@ -174,5 +175,43 @@ function patchMessageSend() {
   console.log("[patch-gmail-mcp] Patched message-send.js with attachments parameter.");
 }
 
+function patchMcpZOauthLoopback() {
+  const oauthDirs = new Set();
+  const localOauth = path.resolve("node_modules/@mcp-z/oauth");
+  if (fs.existsSync(localOauth)) oauthDirs.add(localOauth);
+
+  const npxRoots = [
+    path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "npm-cache", "_npx"),
+    path.join(os.homedir(), ".npm", "_npx")
+  ];
+  for (const root of npxRoots) {
+    if (!fs.existsSync(root)) continue;
+    try {
+      for (const entry of fs.readdirSync(root)) {
+        const candidate = path.join(root, entry, "node_modules", "@mcp-z", "oauth");
+        if (fs.existsSync(candidate)) oauthDirs.add(candidate);
+      }
+    } catch { }
+  }
+
+  let patchedFiles = 0;
+  for (const dir of oauthDirs) {
+    for (const rel of ["dist/esm/lib/account-server/loopback.js", "dist/cjs/lib/account-server/loopback.js"]) {
+      const f = path.join(dir, rel);
+      if (!fs.existsSync(f)) continue;
+      const src = fs.readFileSync(f, "utf8");
+      const next = src
+        .replace(/`new:\$\{randomUUID\(\)\}`/g, "`new-${randomUUID()}`")
+        .replace(/"new:"\.concat\(/g, "\"new-\".concat(");
+      if (next !== src) {
+        fs.writeFileSync(f, next, "utf8");
+        patchedFiles++;
+      }
+    }
+  }
+  console.log(`[patch-gmail-mcp] Checked ${oauthDirs.size} @mcp-z/oauth install(s), patched ${patchedFiles} loopback file(s).`);
+}
+
 patchRfc822Builder();
 patchMessageSend();
+patchMcpZOauthLoopback();
