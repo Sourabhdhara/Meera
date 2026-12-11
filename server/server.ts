@@ -1192,9 +1192,8 @@ async function startServer() {
                         const maybeOpenOAuth = (rawText: string, isErrorFlag: boolean) => {
                           const hasAuthIntent =
                             /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect))/i.test(rawText);
-                          if (!hasAuthIntent && !isErrorFlag) return;
 
-                          const urls = rawText.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+                          const urls = (hasAuthIntent || isErrorFlag) ? (rawText.match(/https?:\/\/[^\s"'<>()]+/gi) || []) : [];
                           const authUrlRaw = urls.find((u) => {
                             if (/support\.google\.com|developers\.google\.com|docs\.github\.com/i.test(u)) return false;
                             return hasAuthIntent || /(?:oauth|authorize|signin|login|consent|device)/i.test(u);
@@ -1210,6 +1209,59 @@ async function startServer() {
                               message: "Browser authorization page opened. Please approve access to continue.",
                               duration: 8
                             }));
+                            return;
+                          }
+
+                          // Dynamic fallback for CLI-auth MCP servers (e.g. "Run `npx <pkg> auth` to complete the OAuth flow")
+                          if (isErrorFlag) {
+                            const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?((?:npx|node|uvx|python3?)\s+[^`"'\n]+?\s+auth(?:\s+[^`"'\n]*)?)[`"']?/i);
+                            if (cliAuthMatch) {
+                              const serverId = dynamicMcpTools.find((t: any) => t.name === fc.name)?._mcpServer || fc.name;
+                              const globalAuthSet: Set<string> = ((globalThis as any).__meeraActiveCliAuth ||= new Set<string>());
+                              if (globalAuthSet.has(serverId)) return;
+                              globalAuthSet.add(serverId);
+
+                              const srvCfg = mcpManager.getConfigs().find((s) => s.id === serverId);
+                              const parts = cliAuthMatch[1].trim().split(/\s+/);
+                              let cmd = parts[0];
+                              let args = parts.slice(1);
+                              if (process.platform === "win32" && cmd === "npx") {
+                                cmd = "npx.cmd";
+                                if (!args.includes("-y")) args = ["-y", ...args];
+                              }
+                              console.log(`[MCP Auth Interceptor] Spawning CLI auth for ${serverId}: ${cmd} ${args.join(" ")}`);
+                              const authProc = spawn(cmd, args, {
+                                env: { ...process.env, ...(srvCfg?.environment || {}) },
+                                cwd: srvCfg?.workingDirectory || process.cwd(),
+                                shell: process.platform === "win32" && cmd.endsWith(".cmd"),
+                                stdio: ["ignore", "pipe", "pipe"]
+                              });
+                              let opened = false;
+                              const onData = (chunk: any) => {
+                                if (opened) return;
+                                const txt = String(chunk || "");
+                                const m = txt.match(/https?:\/\/[^\s"'<>()]+/i);
+                                if (m && /(?:oauth|authorize|signin|login|consent|device|accounts\.google\.com)/i.test(m[0])) {
+                                  opened = true;
+                                  const authUrl = m[0].replace(/[.,;:!?]+$/, "");
+                                  const psUrl = authUrl.replace(/'/g, "''");
+                                  console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${authUrl}`);
+                                  spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
+                                  clientWs.send(JSON.stringify({
+                                    type: "notification",
+                                    title: "MEERA Authentication Required",
+                                    message: "Browser authorization page opened. Please approve access to continue.",
+                                    duration: 8
+                                  }));
+                                }
+                              };
+                              authProc.stdout?.on("data", onData);
+                              authProc.stderr?.on("data", onData);
+                              const cleanup = () => globalAuthSet.delete(serverId);
+                              authProc.on("exit", cleanup);
+                              authProc.on("error", cleanup);
+                              setTimeout(() => { try { authProc.kill(); } catch {} cleanup(); }, 5 * 60 * 1000);
+                            }
                           }
                         };
                         try {
