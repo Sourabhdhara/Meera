@@ -125,17 +125,21 @@ All Google MCP servers share **one** Google Cloud project and **one** OAuth Clie
      - **Google Drive API** (for Drive MCP)
      - **Google Sheets API** (for Sheets MCP)
      - **Google Calendar API** (for Calendar MCP)
-3. **Configure OAuth Consent Screen & Audience:**
+3. **Configure OAuth Consent Screen & Audience (`Google Auth platform`):**
    - Go to **Google Auth platform** (or **APIs & Services** -> **OAuth consent screen**).
    - Fill **App Information** (app name e.g. `MEERA MCP`, your support email).
    - Under **Audience**, select **External** (for personal `@gmail.com` accounts; *Internal* only works for paid Google Workspace organizations) -> **Next** -> **Create**.
+   - *(Note: Once created, you will see **Overview**, **Branding**, **Audience**, **Clients**, **Data Access** in the left menu.)*
 4. **Add Test Users (Crucial to avoid `Error 403: access_denied`):**
-   - Under **Audience** -> **Test users** -> **+ Add users**, add **every `@gmail.com` address** you will sign in with (e.g., primary and secondary accounts) and click **Save**.
+   - Go to **Google Auth platform** -> **Audience** -> **Test users** -> **+ Add users**, add **every `@gmail.com` address** you will sign in with (e.g., primary and secondary accounts) and click **Save**.
    - While the app is in **Testing** mode, any unlisted Google account will be blocked with `Error 403: access_denied`.
-5. **Create Credentials:**
-   - Go to **APIs & Services** -> **Credentials** -> **+ Create Credentials**:
-     - For **Gmail, Drive, Sheets, Calendar**: choose **OAuth client ID** -> **Application type: Desktop app** -> **Create**. Copy the **Client ID** (`GOOGLE_CLIENT_ID`) and **Client secret** (`GOOGLE_CLIENT_SECRET`).
-     - For **YouTube**: choose **API key** (`AIza...`) and restrict it to **YouTube Data API v3**.
+5. **Create Credentials (`Clients` & `API key`):**
+   - **For Gmail, Drive, Sheets, Calendar (OAuth Client):**
+     - Go to **Google Auth platform** -> **Clients** -> **+ Create client** (or **APIs & Services** -> **Credentials** -> **+ Create Credentials** -> **OAuth client ID**).
+     - Choose **Application type: Desktop app**, give it a name (e.g. `MEERA Desktop`), and click **Create**.
+     - Copy the **Client ID** (`GOOGLE_CLIENT_ID`) and **Client secret** (`GOOGLE_CLIENT_SECRET`).
+   - **For YouTube (API Key):**
+     - Go to **APIs & Services** -> **Credentials** -> **+ Create Credentials** -> **API key** (`AIza...`) and restrict it to **YouTube Data API v3**.
 
 > **Centralized Token Vault:** MEERA automatically isolates OAuth tokens per credential inside `%APPDATA%\MEERA\mcp\tokens`, so switching or updating keys never corrupts other accounts.
 
