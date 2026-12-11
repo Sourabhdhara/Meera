@@ -1189,6 +1189,28 @@ async function startServer() {
                       }
                     } else if (dynamicMcpToolNames.has(fc.name)) {
                       (async () => {
+                        const maybeOpenOAuth = (rawText: string, isErrorFlag: boolean) => {
+                          const hasAuthIntent =
+                            /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect))/i.test(rawText);
+                          if (!hasAuthIntent && !isErrorFlag) return;
+
+                          const urls = rawText.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+                          const authUrlRaw = urls.find((u) => {
+                            if (/support\.google\.com|developers\.google\.com|docs\.github\.com/i.test(u)) return false;
+                            return hasAuthIntent || /(?:oauth|authorize|signin|login|consent|device)/i.test(u);
+                          });
+                          if (authUrlRaw) {
+                            const authUrl = authUrlRaw.replace(/[.,;:!?]+$/, "");
+                            console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
+                            spawn("rundll32.exe", ["url.dll,FileProtocolHandler", authUrl], { detached: true, stdio: "ignore" }).unref();
+                            clientWs.send(JSON.stringify({
+                              type: "notification",
+                              title: "MEERA Authentication Required",
+                              message: "Browser authorization page opened. Please approve access to continue.",
+                              duration: 8
+                            }));
+                          }
+                        };
                         try {
                           logCommand(`MCP_CALL ${fc.name} ${JSON.stringify(fc.args || {})}`);
                           const output = await mcpManager.call(fc.name, fc.args || {});
@@ -1196,26 +1218,6 @@ async function startServer() {
                           // Edge case: OAuth Interceptor & Self-Healing URL opener
                           // Only open explicit OAuth authorization endpoints when the MCP tool actually
                           // indicates an authentication prompt/error — never open links found inside emails or files.
-                          const maybeOpenOAuth = (rawText: string, forcePrompt: boolean) => {
-                            const isAuthPrompt =
-                              forcePrompt ||
-                              /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+to\s+authenticate)/i.test(rawText);
-                            const authUrlMatch = isAuthPrompt
-                              ? rawText.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i)
-                              : null;
-                            if (authUrlMatch) {
-                              const authUrl = authUrlMatch[0];
-                              console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
-                              spawn("rundll32.exe", ["url.dll,FileProtocolHandler", authUrl], { detached: true, stdio: "ignore" }).unref();
-                              clientWs.send(JSON.stringify({
-                                type: "notification",
-                                title: "MEERA Authentication Required",
-                                message: "Browser authorization page opened. Please approve access to continue.",
-                                duration: 8
-                              }));
-                            }
-                          };
-
                           const contentText = Array.isArray(output?.content)
                             ? output.content.map((c: any) => c.text || "").join(" ")
                             : JSON.stringify(output || "");
@@ -1224,17 +1226,7 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, output);
                         } catch (err: any) {
                           const errMsg = err?.message || String(err || "");
-                          const urlMatch = errMsg.match(/https:\/\/(?:accounts\.google\.com\/o\/oauth2|github\.com\/login\/oauth|api\.notion\.com\/v1\/oauth|open\.spotify\.com\/authorize)[^\s"'<>]+/i);
-                          if (urlMatch) {
-                            console.log(`[MCP Auth Interceptor] Detected OAuth URL in thrown error: ${urlMatch[0]}. Opening browser...`);
-                            spawn("rundll32.exe", ["url.dll,FileProtocolHandler", urlMatch[0]], { detached: true, stdio: "ignore" }).unref();
-                            clientWs.send(JSON.stringify({
-                              type: "notification",
-                              title: "MEERA Authentication Required",
-                              message: "Browser authorization page opened. Please approve access to continue.",
-                              duration: 8
-                            }));
-                          }
+                          maybeOpenOAuth(errMsg, true);
                           sendSafeToolResponse(session, fc.name, fc.id, { error: errMsg });
                         }
                       })();
