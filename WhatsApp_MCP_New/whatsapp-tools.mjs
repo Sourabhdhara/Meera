@@ -317,12 +317,26 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   if (name === "whatsapp_create_group") {
     const participantIds = [];
     for (const p of (args.participants || [])) {
+      let target = p;
       try {
-        const resolved = await resolveTargetChatId(client, p);
-        participantIds.push(resolved);
+        target = await resolveTargetChatId(client, p);
       } catch {
-        participantIds.push(id(p));
+        target = id(p);
       }
+      if (target.endsWith("@lid") && typeof client.getContactLidAndPhone === "function") {
+        try {
+          const info = await client.getContactLidAndPhone([target]);
+          const pn = info?.[0]?.pn;
+          if (pn) target = pn.includes("@") ? pn : `${pn.replace(/\D/g, "")}@c.us`;
+        } catch {}
+      }
+      if (target.endsWith("@c.us") && typeof client.getNumberId === "function") {
+        try {
+          const numId = await client.getNumberId(target.replace(/@c\.us$/, ""));
+          if (numId?._serialized) target = numId._serialized;
+        } catch {}
+      }
+      participantIds.push(target);
     }
     const created = await client.createGroup(args.title, participantIds);
     return text(created);
