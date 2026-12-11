@@ -1,11 +1,9 @@
 import path from "path";
 import fs from "fs";
-import crypto from "crypto";
 import { spawn, ChildProcessWithoutNullStreams } from "child_process";
 import crossSpawn from "cross-spawn";
-import readline from "readline";
 import { getMcpConfigPath, getMcpCachePath, getWhatsAppDir, getMcpTokensDir } from "../server_paths";
-import { openExternalUrl } from "../url_opener";
+import { extractOAuthUrl, openExternalUrl } from "../url_opener";
 
 type ServerConfig = { id: string; name?: string; enabled?: boolean; transport: "stdio" | "http" | "sse"; command?: string; args?: string[]; workingDirectory?: string; environment?: Record<string, string>; url?: string };
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
@@ -159,23 +157,13 @@ export class McpManager {
           this.pendingAuthUrls.delete(config.id);
           continue;
         }
-        if (/scopes?\s*[:=]/i.test(txt)) continue;
-        const hasAuthContext = /(?:authoriz|authenticat|visiting\s+this\s+url|open\s+.*url|sign\s*in|log\s*in|oauth)/i.test(txt);
-        const urls = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
-        for (const raw of urls) {
-          const cleanUrl = raw.replace(/[.,;:!?]+$/, "");
-          let host = "";
-          try { host = new URL(cleanUrl).hostname.toLowerCase(); } catch { continue; }
-          if (!host || host === "localhost" || host === "127.0.0.1" || host === "npmjs.com" || host === "support.google.com" || host === "developers.google.com" || host === "www.googleapis.com") continue;
-          if (/github\.com\/.*\/issues/i.test(cleanUrl)) continue;
-          if (!hasAuthContext && !/(?:oauth|authorize|signin|login|consent|device)/i.test(cleanUrl)) continue;
-          this.pendingAuthUrls.set(config.id, cleanUrl);
-          if (openedAuthUrls.has(cleanUrl)) continue;
-          openedAuthUrls.add(cleanUrl);
-          console.log(`[MCP Stderr Auth] ${config.id} emitted OAuth URL: ${cleanUrl}. Opening browser...`);
-          openExternalUrl(cleanUrl);
-          break;
-        }
+        const cleanUrl = extractOAuthUrl(txt);
+        if (!cleanUrl) continue;
+        this.pendingAuthUrls.set(config.id, cleanUrl);
+        if (openedAuthUrls.has(cleanUrl)) continue;
+        openedAuthUrls.add(cleanUrl);
+        console.log(`[MCP Stderr Auth] ${config.id} emitted OAuth URL: ${cleanUrl}. Opening browser...`);
+        openExternalUrl(cleanUrl);
       }
     });
     let stdoutBuffer = "";

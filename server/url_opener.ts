@@ -1,5 +1,49 @@
 import { spawn } from "child_process";
 
+const IGNORED_AUTH_HOSTS = new Set([
+  "localhost",
+  "127.0.0.1",
+  "www.googleapis.com",
+  "support.google.com",
+  "developers.google.com",
+  "docs.github.com",
+  "npmjs.com"
+]);
+
+/**
+ * Extracts a single actionable OAuth/login URL from MCP output, error text, or stderr.
+ * Ignores OAuth scope identifier URIs, post-auth success summaries, and docs/help links.
+ */
+export function extractOAuthUrl(rawText: string, options?: { isError?: boolean; requireAuthContext?: boolean }): string | null {
+  const text = String(rawText || "");
+  if (!text || /scopes?\s*[:=]/i.test(text) || /authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(text)) {
+    return null;
+  }
+
+  const hasAuthIntent = /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|visiting\s+this\s+url|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect)|sign\s*in|log\s*in|oauth)/i.test(text);
+  if (options?.requireAuthContext !== false && !hasAuthIntent && !options?.isError) {
+    return null;
+  }
+
+  const urls = text.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+  for (const raw of urls) {
+    const cleanUrl = raw.replace(/[.,;:!?]+$/, "");
+    let host = "";
+    try {
+      host = new URL(cleanUrl).hostname.toLowerCase();
+    } catch {
+      continue;
+    }
+    if (!host || IGNORED_AUTH_HOSTS.has(host) || /github\.com\/.*\/issues/i.test(cleanUrl)) {
+      continue;
+    }
+    if (hasAuthIntent || /(?:oauth|authorize|signin|login|consent|device)/i.test(cleanUrl) || options?.requireAuthContext === false) {
+      return cleanUrl;
+    }
+  }
+  return null;
+}
+
 /**
  * Opens an external http(s) URL in the user's default browser cleanly.
  * When running under Electron, delegates to Electron's main process `shell.openExternal`

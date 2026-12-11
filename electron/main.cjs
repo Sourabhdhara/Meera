@@ -565,12 +565,6 @@ ipcMain.on('meera:show-notification', (_event, { title, message, duration }) => 
   showNotificationPopup(title, message, duration);
 });
 
-ipcMain.on('meera:open-external', (_event, targetUrl) => {
-  if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
-    shell.openExternal(targetUrl).catch((err) => console.warn('[Electron] shell.openExternal failed:', err?.message || err));
-  }
-});
-
 ipcMain.on('meera:drag-start', (_event, point) => {
   if (win) {
     const bounds = win.getBounds();

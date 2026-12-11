@@ -6,7 +6,7 @@ import { GoogleGenAI, Modality, Type, LiveServerMessage } from "@google/genai";
 import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
-import { openExternalUrl } from "./url_opener";
+import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import {
   loadMemories,
   addMemory,
@@ -1191,22 +1191,10 @@ async function startServer() {
                     } else if (dynamicMcpToolNames.has(fc.name)) {
                       (async () => {
                         const maybeOpenOAuth = (rawText: string, isErrorFlag: boolean) => {
-                          const hasAuthIntent =
-                            /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect))/i.test(rawText);
-
-                          const urls = (hasAuthIntent || isErrorFlag) ? (rawText.match(/https?:\/\/[^\s"'<>()]+/gi) || []) : [];
-                          const authUrlRaw = urls.find((u) => {
-                            try {
-                              const h = new URL(u).hostname.toLowerCase();
-                              if (!h || h === "localhost" || h === "127.0.0.1" || h === "www.googleapis.com" || h === "support.google.com" || h === "developers.google.com" || h === "docs.github.com") return false;
-                            } catch { return false; }
-                            return hasAuthIntent || /(?:oauth|authorize|signin|login|consent|device)/i.test(u);
-                          });
-                          if (authUrlRaw) {
-                            const authUrl = authUrlRaw.replace(/[.,;:!?]+$/, "");
+                          const authUrl = extractOAuthUrl(rawText, { isError: isErrorFlag });
+                          if (authUrl) {
                             console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
                             openExternalUrl(authUrl);
-                            clientWs.send(JSON.stringify({ type: "open_external", url: authUrl }));
                             clientWs.send(JSON.stringify({
                               type: "notification",
                               title: "MEERA Authentication Required",
@@ -1243,20 +1231,11 @@ async function startServer() {
                               let opened = false;
                               const onData = (chunk: any) => {
                                 if (opened) return;
-                                const txt = String(chunk || "");
-                                const urlsFound = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
-                                const candidate = urlsFound.find((u) => {
-                                  try {
-                                    const h = new URL(u).hostname.toLowerCase();
-                                    return h && h !== "localhost" && h !== "127.0.0.1" && h !== "npmjs.com" && !/github\.com\/.*\/issues/i.test(u);
-                                  } catch { return false; }
-                                });
-                                if (candidate) {
+                                const cliAuthUrl = extractOAuthUrl(String(chunk || ""), { requireAuthContext: false });
+                                if (cliAuthUrl) {
                                   opened = true;
-                                  const authUrl = candidate.replace(/[.,;:!?]+$/, "");
-                                  console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${authUrl}`);
-                                  openExternalUrl(authUrl);
-                                  clientWs.send(JSON.stringify({ type: "open_external", url: authUrl }));
+                                  console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${cliAuthUrl}`);
+                                  openExternalUrl(cliAuthUrl);
                                   clientWs.send(JSON.stringify({
                                     type: "notification",
                                     title: "MEERA Authentication Required",
