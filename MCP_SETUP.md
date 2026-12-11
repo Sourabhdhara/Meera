@@ -258,6 +258,32 @@ Setup:
 3. Enable **Google Calendar API** in Google Cloud Console and restart MEERA.
 4. When prompted, run `manage_accounts` (`action: "add"`). Note: `@cocal/google-calendar-mcp` does not allow removing the **last** authenticated account — to switch accounts, add the new account first, then remove the old one.
 
+## 9. Google Docs
+
+```json
+{
+  "id": "google-docs",
+  "name": "Google Docs",
+  "enabled": true,
+  "transport": "stdio",
+  "command": "npx",
+  "args": ["-y", "@a-bonus/google-docs-mcp"],
+  "environment": {
+    "GOOGLE_CLIENT_ID": "YOUR_GOOGLE_CLIENT_ID",
+    "GOOGLE_CLIENT_SECRET": "YOUR_GOOGLE_CLIENT_SECRET"
+  },
+  "features": ["documents", "read_doc", "edit_doc", "comments"]
+}
+```
+
+Setup:
+
+1. Enable **Google Docs API** in the same Google Cloud project (Drive API should also be enabled).
+2. Reuse the same `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+3. Run one-time authorization (with those env vars set) so it saves `~/.config/google-docs-mcp/token.json`:
+   `npx -y @a-bonus/google-docs-mcp auth`
+4. Restart MEERA.
+
 ## Security
 
 - Never paste real tokens into chat, source control, screenshots, or documentation.
