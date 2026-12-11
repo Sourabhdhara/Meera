@@ -1,5 +1,5 @@
 import * as os from "os";
-import { spawn } from "child_process";
+import { openExternalUrl } from "../../url_opener";
 
 // ---------------------------------------------------------------------------
 // NetworkEngine (Tier 1-3 Network Intelligence & Web Launching Core)
@@ -128,8 +128,7 @@ export class NetworkEngine {
       }
     }
 
-    const psTarget = target.replace(/'/g, "''");
-    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psTarget}'`], { detached: true, stdio: "ignore" }).unref();
+    openExternalUrl(target);
     return { ok: true, result: `Opened '${target}' in default web browser.`, url: target };
   }
 
@@ -306,8 +305,7 @@ export class NetworkEngine {
 
   public searchGoogle(query: string): { ok: boolean; result: string } {
     const u = `https://www.google.com/search?q=${encodeURIComponent(query.trim())}`;
-    const psU = u.replace(/'/g, "''");
-    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psU}'`], { detached: true, stdio: "ignore" }).unref();
+    openExternalUrl(u);
     return { ok: true, result: `Searched Google for '${query}' in browser.` };
   }
 
@@ -316,8 +314,7 @@ export class NetworkEngine {
       return this.playYouTubeVideo(query);
     }
     const u = `https://www.youtube.com/results?search_query=${encodeURIComponent(query.trim())}`;
-    const psU = u.replace(/'/g, "''");
-    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psU}'`], { detached: true, stdio: "ignore" }).unref();
+    openExternalUrl(u);
     return { ok: true, url: u, result: `Opened YouTube search results for '${query}' in browser.` };
   }
 
@@ -355,8 +352,7 @@ export class NetworkEngine {
       }
     } catch { }
 
-    const psTargetUrl = targetUrl.replace(/'/g, "''");
-    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psTargetUrl}'`], { detached: true, stdio: "ignore" }).unref();
+    openExternalUrl(targetUrl);
     const label = videoTitle ? `'${videoTitle}' (${targetUrl})` : targetUrl;
     return {
       ok: true,

@@ -101,7 +101,22 @@ function startBackend() {
     windowsHide: true,
   });
 
-  serverProcess.stdout?.on('data', (d) => process.stdout.write(`[Server] ${d}`));
+  let serverStdoutBuf = '';
+  serverProcess.stdout?.on('data', (d) => {
+    serverStdoutBuf += d.toString();
+    const lines = serverStdoutBuf.split(/\r?\n/);
+    serverStdoutBuf = lines.pop() || '';
+    for (const line of lines) {
+      if (line.startsWith('__MEERA_OPEN_URL__:')) {
+        const targetUrl = line.slice('__MEERA_OPEN_URL__:'.length).trim();
+        if (/^https?:\/\//i.test(targetUrl)) {
+          shell.openExternal(targetUrl).catch((err) => console.warn('[Electron] shell.openExternal failed:', err?.message || err));
+        }
+      } else {
+        process.stdout.write(`[Server] ${line}\n`);
+      }
+    }
+  });
   serverProcess.stderr?.on('data', (d) => process.stderr.write(`[Server Error] ${d}`));
   serverProcess.on('exit', (code, signal) => {
     if (!isQuitting) {
@@ -548,6 +563,12 @@ function showNotificationPopup(title, message, duration = 6) {
 
 ipcMain.on('meera:show-notification', (_event, { title, message, duration }) => {
   showNotificationPopup(title, message, duration);
+});
+
+ipcMain.on('meera:open-external', (_event, targetUrl) => {
+  if (typeof targetUrl === 'string' && /^https?:\/\//i.test(targetUrl)) {
+    shell.openExternal(targetUrl).catch((err) => console.warn('[Electron] shell.openExternal failed:', err?.message || err));
+  }
 });
 
 ipcMain.on('meera:drag-start', (_event, point) => {

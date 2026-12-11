@@ -6,6 +6,7 @@ import { GoogleGenAI, Modality, Type, LiveServerMessage } from "@google/genai";
 import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
+import { openExternalUrl } from "./url_opener";
 import {
   loadMemories,
   addMemory,
@@ -1201,8 +1202,8 @@ async function startServer() {
                           if (authUrlRaw) {
                             const authUrl = authUrlRaw.replace(/[.,;:!?]+$/, "");
                             console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
-                            const psUrl = authUrl.replace(/'/g, "''");
-                            spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
+                            openExternalUrl(authUrl);
+                            clientWs.send(JSON.stringify({ type: "open_external", url: authUrl }));
                             clientWs.send(JSON.stringify({
                               type: "notification",
                               title: "MEERA Authentication Required",
@@ -1250,9 +1251,9 @@ async function startServer() {
                                 if (candidate) {
                                   opened = true;
                                   const authUrl = candidate.replace(/[.,;:!?]+$/, "");
-                                  const psUrl = authUrl.replace(/'/g, "''");
                                   console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${authUrl}`);
-                                  spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
+                                  openExternalUrl(authUrl);
+                                  clientWs.send(JSON.stringify({ type: "open_external", url: authUrl }));
                                   clientWs.send(JSON.stringify({
                                     type: "notification",
                                     title: "MEERA Authentication Required",

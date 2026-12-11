@@ -338,6 +338,11 @@ class MeeraLiveClient {
               window.meera.showNotification(msg.title, msg.message, msg.duration);
             }
           }
+          if (msg.type === 'open_external' && msg.url) {
+            if (window.meera && window.meera.openExternal) {
+              window.meera.openExternal(msg.url);
+            }
+          }
           if (msg.type === 'character_theme_changed' && msg.theme) {
             document.body.dataset.theme = msg.theme;
             localStorage.setItem('meera.characterTheme', msg.theme);

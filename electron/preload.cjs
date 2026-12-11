@@ -10,5 +10,6 @@ contextBridge.exposeInMainWorld('meera', {
   onMenuState: (callback) => ipcRenderer.on('meera:menu-state', (_event, value) => callback(value)),
   onVideoFrame: (callback) => ipcRenderer.on('meera:video-frame', (_event, value) => callback(value)),
   showNotification: (title, message, duration) => ipcRenderer.send('meera:show-notification', { title, message, duration }),
+  openExternal: (url) => ipcRenderer.send('meera:open-external', url),
   readyToShow: () => ipcRenderer.send('meera:ready-to-show'),
 });

@@ -5,6 +5,7 @@ import { spawn, ChildProcessWithoutNullStreams } from "child_process";
 import crossSpawn from "cross-spawn";
 import readline from "readline";
 import { getMcpConfigPath, getMcpCachePath, getWhatsAppDir, getMcpTokensDir } from "../server_paths";
+import { openExternalUrl } from "../url_opener";
 
 type ServerConfig = { id: string; name?: string; enabled?: boolean; transport: "stdio" | "http" | "sse"; command?: string; args?: string[]; workingDirectory?: string; environment?: Record<string, string>; url?: string };
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
@@ -18,6 +19,7 @@ export class McpManager {
   private inFlightStarts = new Map<string, Promise<any>>();
   private sequence = 0;
   private toolMapping = new Map<string, { server: string; original: string }>();
+  private pendingAuthUrls = new Map<string, string>();
 
   constructor(private root: string) {
     this.reload();
@@ -153,6 +155,9 @@ export class McpManager {
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() || "";
       for (const txt of lines) {
+        if (/authorization complete|authenticated successfully|using saved credentials/i.test(txt)) {
+          this.pendingAuthUrls.delete(config.id);
+        }
         const hasAuthContext = /(?:authoriz|authenticat|visiting\s+this\s+url|open\s+.*url|sign\s*in|log\s*in|oauth)/i.test(txt);
         const urls = txt.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
         for (const raw of urls) {
@@ -162,17 +167,11 @@ export class McpManager {
           if (!host || host === "localhost" || host === "127.0.0.1" || host === "npmjs.com" || host === "support.google.com" || host === "developers.google.com") continue;
           if (/github\.com\/.*\/issues/i.test(cleanUrl)) continue;
           if (!hasAuthContext && !/(?:oauth|authorize|signin|login|consent|device)/i.test(cleanUrl)) continue;
+          this.pendingAuthUrls.set(config.id, cleanUrl);
           if (openedAuthUrls.has(cleanUrl)) continue;
           openedAuthUrls.add(cleanUrl);
           console.log(`[MCP Stderr Auth] ${config.id} emitted OAuth URL: ${cleanUrl}. Opening browser...`);
-          if (process.platform === "win32") {
-            const psUrl = cleanUrl.replace(/'/g, "''");
-            spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
-          } else if (process.platform === "darwin") {
-            spawn("open", [cleanUrl], { detached: true, stdio: "ignore" }).unref();
-          } else {
-            spawn("xdg-open", [cleanUrl], { detached: true, stdio: "ignore" }).unref();
-          }
+          openExternalUrl(cleanUrl);
         }
       }
     });
@@ -402,8 +401,27 @@ export class McpManager {
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
     const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload"))) ? 120000 : 22000;
-    return this.remoteUrls.has(id)
-      ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })
-      : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs }, callTimeoutMs);
+    try {
+      const res = this.remoteUrls.has(id)
+        ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })
+        : await this.rpc(id, "tools/call", { name: original, arguments: normalizedArgs }, callTimeoutMs);
+      if (res && !(res as any).isError) {
+        this.pendingAuthUrls.delete(id);
+      }
+      return res;
+    } catch (err: any) {
+      const pendingUrl = this.pendingAuthUrls.get(id);
+      if (pendingUrl && /timed out/i.test(err?.message || "")) {
+        openExternalUrl(pendingUrl);
+        return {
+          isError: true,
+          content: [{
+            type: "text",
+            text: `Authentication required for '${id}'. The browser authorization page has been opened (${pendingUrl}). Ask the user to sign in and approve permissions in their browser, then retry.`
+          }]
+        };
+      }
+      throw err;
+    }
   }
 }
