@@ -7,7 +7,8 @@ const IGNORED_AUTH_HOSTS = new Set([
   "support.google.com",
   "developers.google.com",
   "docs.github.com",
-  "npmjs.com"
+  "npmjs.com",
+  "avatars.githubusercontent.com"
 ]);
 
 /**
@@ -20,7 +21,7 @@ export function extractOAuthUrl(rawText: string, options?: { isError?: boolean; 
     return null;
   }
 
-  const hasAuthIntent = /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|visiting\s+this\s+url|please\s+(?:sign\s*in|log\s*in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect)|sign\s*in|log\s*in|oauth)/i.test(text);
+  const hasAuthIntent = /(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|visiting\s+this\s+url|please\s+(?:sign[\s-]+in|log[\s-]+in|authorize)|visit\s+.*to\s+(?:authorize|connect)|token\s+expired|auth_?url|open\s+(?:this\s+)?url\s+(?:in\s+.*)?to\s+(?:auth|authorize|sign|log|connect)|sign[\s-]+in|log[\s-]+in|oauth)/i.test(text);
   if (options?.requireAuthContext !== false && !hasAuthIntent && !options?.isError) {
     return null;
   }
