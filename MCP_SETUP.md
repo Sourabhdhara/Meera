@@ -136,7 +136,7 @@ All Google MCP servers share **one** Google Cloud project and **one** OAuth Clie
 5. **Create Credentials (`Clients` & `API key`):**
    - **For Gmail, Drive, Sheets, Calendar (OAuth Client):**
      - Go to **Google Auth platform** -> **Clients** -> **+ Create client** (or **APIs & Services** -> **Credentials** -> **+ Create Credentials** -> **OAuth client ID**).
-     - Choose **Application type: Desktop app**, give it a name (e.g. `MEERA Desktop`), and click **Create**.
+     - Choose **Application type: Desktop app**, give it a name (e.g. `MEERA Desktop`), leave **"Use this client for an AI-powered agent"** unchecked, and click **Create**.
      - Copy the **Client ID** (`GOOGLE_CLIENT_ID`) and **Client secret** (`GOOGLE_CLIENT_SECRET`).
    - **For YouTube (API Key):**
      - Go to **APIs & Services** -> **Credentials** -> **+ Create Credentials** -> **API key** (`AIza...`) and restrict it to **YouTube Data API v3**.
