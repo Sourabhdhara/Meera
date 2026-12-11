@@ -1202,7 +1202,8 @@ async function startServer() {
                           if (authUrlRaw) {
                             const authUrl = authUrlRaw.replace(/[.,;:!?]+$/, "");
                             console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
-                            spawn("rundll32.exe", ["url.dll,FileProtocolHandler", authUrl], { detached: true, stdio: "ignore" }).unref();
+                            const psUrl = authUrl.replace(/'/g, "''");
+                            spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], { detached: true, stdio: "ignore" }).unref();
                             clientWs.send(JSON.stringify({
                               type: "notification",
                               title: "MEERA Authentication Required",
