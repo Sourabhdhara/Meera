@@ -2192,7 +2192,7 @@ async function startServer() {
       };
 
       const buildVoiceEscalationText = (chatId: string, sender: string, question: string) =>
-        `[WHATSAPP_ESCALATION_FOR_USER] External WhatsApp contact "${sender || chatId}" (chat_id="${chatId}") needs the user's answer: "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
+        `[WHATSAPP_ESCALATION_FOR_USER] Qwen (WhatsApp handler) escalated for "${sender || chatId}" (chat_id="${chatId}"): "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
 
       const deliverToVoiceWhenIdle = (chatId: string, text: string, isWaEscalation = false) => {
         if (isClientClosed) return;

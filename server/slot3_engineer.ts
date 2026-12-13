@@ -711,6 +711,190 @@ async function manageBackgroundProcess(
   return { ok: false, error: `Unknown action '${action}'. Use start, list, logs, status, or stop.` };
 }
 
+interface RecycledItemEntry {
+  recycle_id: string;
+  name: string;
+  original_path: string;
+  size_bytes: number;
+  deleted_at: string;
+  deleted_ms: number;
+  is_dir: boolean;
+  meta_path: string;
+  payload_path: string;
+}
+
+function windowsFiletimeToDate(filetime: bigint): Date {
+  const EPOCH_DIFF = 116444736000000000n;
+  const ms = Number((filetime - EPOCH_DIFF) / 10000n);
+  return Number.isFinite(ms) ? new Date(ms) : new Date(0);
+}
+
+function scanWindowsRecycleBin(query = ""): RecycledItemEntry[] {
+  if (process.platform !== "win32") return [];
+  const items: RecycledItemEntry[] = [];
+  const q = String(query || "").trim().toLowerCase();
+
+  for (let code = 67; code <= 90; code++) {
+    const drive = String.fromCharCode(code);
+    const binRoot = `${drive}:\\$Recycle.Bin`;
+    if (!fs.existsSync(binRoot)) continue;
+    let sids: string[] = [];
+    try {
+      sids = fs.readdirSync(binRoot);
+    } catch {
+      continue;
+    }
+    for (const sid of sids) {
+      const sidDir = path.join(binRoot, sid);
+      let files: string[] = [];
+      try {
+        files = fs.readdirSync(sidDir);
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.startsWith("$I")) continue;
+        const metaPath = path.join(sidDir, file);
+        const payloadName = "$R" + file.slice(2);
+        const payloadPath = path.join(sidDir, payloadName);
+        if (!fs.existsSync(payloadPath)) continue;
+        try {
+          const buf = fs.readFileSync(metaPath);
+          if (buf.length < 28) continue;
+          const version = Number(buf.readBigInt64LE(0));
+          const sizeBytes = Number(buf.readBigUInt64LE(8));
+          const deletedDate = windowsFiletimeToDate(buf.readBigInt64LE(16));
+          let originalPath = "";
+          if (version === 2 && buf.length >= 28) {
+            const charLen = buf.readUInt32LE(24);
+            const byteEnd = Math.min(buf.length, 28 + charLen * 2);
+            originalPath = buf.subarray(28, byteEnd).toString("utf16le").replace(/\0+$/g, "");
+          } else if (version === 1) {
+            originalPath = buf.subarray(24, Math.min(buf.length, 544)).toString("utf16le").split("\0")[0];
+          }
+          if (!originalPath) continue;
+          if (q && !originalPath.toLowerCase().includes(q) && !file.toLowerCase().includes(q)) continue;
+          let isDir = false;
+          try { isDir = fs.statSync(payloadPath).isDirectory(); } catch {}
+          items.push({
+            recycle_id: file,
+            name: path.basename(originalPath),
+            original_path: originalPath,
+            size_bytes: sizeBytes,
+            deleted_at: deletedDate.toISOString(),
+            deleted_ms: deletedDate.getTime(),
+            is_dir: isDir,
+            meta_path: metaPath,
+            payload_path: payloadPath
+          });
+        } catch {}
+      }
+    }
+  }
+
+  return items.sort((a, b) => b.deleted_ms - a.deleted_ms);
+}
+
+async function recoverRecycleBinAction(
+  params: { action: string; query?: string; recycle_id?: string; restore_to?: string; limit?: number },
+  workingDir: string
+): Promise<any> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "Windows Recycle Bin recovery is supported on Windows hosts only." };
+  }
+  const action = String(params.action || "list").trim().toLowerCase();
+
+  if (action === "list") {
+    const cap = Math.min(Math.max(1, Number(params.limit) || 20), 50);
+    const items = scanWindowsRecycleBin(params.query || "");
+    return {
+      ok: true,
+      total_matches: items.length,
+      items: items.slice(0, cap).map((x) => ({
+        recycle_id: x.recycle_id,
+        name: x.name,
+        original_path: x.original_path,
+        size_bytes: x.size_bytes,
+        is_dir: x.is_dir,
+        deleted_at: x.deleted_at
+      }))
+    };
+  }
+
+  if (action === "restore") {
+    const rid = String(params.recycle_id || "").trim();
+    const query = String(params.query || "").trim();
+    if (!rid && !query) {
+      return { ok: false, error: "Pass recycle_id or query (file name/path) to restore." };
+    }
+    const all = scanWindowsRecycleBin("");
+    let match: RecycledItemEntry | undefined;
+    if (rid) {
+      match = all.find((x) => x.recycle_id.toLowerCase() === rid.toLowerCase());
+      if (!match) return { ok: false, error: `Recycle Bin item '${rid}' not found.` };
+    } else {
+      const ql = query.toLowerCase();
+      const exact = all.filter((x) => x.name.toLowerCase() === ql || x.original_path.toLowerCase() === ql);
+      const candidates = exact.length > 0 ? exact : all.filter((x) => x.original_path.toLowerCase().includes(ql));
+      if (candidates.length === 0) {
+        return { ok: false, error: `No deleted item matching '${query}' found in Recycle Bin.` };
+      }
+      if (candidates.length > 1 && exact.length !== 1) {
+        return {
+          ok: false,
+          ambiguous: true,
+          error: `Multiple deleted items match '${query}'. Pass exact recycle_id to restore cleanly.`,
+          matches: candidates.slice(0, 8).map((x) => ({
+            recycle_id: x.recycle_id,
+            name: x.name,
+            original_path: x.original_path,
+            deleted_at: x.deleted_at
+          }))
+        };
+      }
+      match = candidates[0];
+    }
+
+    const destPath = params.restore_to && params.restore_to.trim()
+      ? resolvePathAgainstRoot(params.restore_to.trim(), workingDir)
+      : match.original_path;
+    if (fs.existsSync(destPath)) {
+      return {
+        ok: false,
+        conflict: true,
+        error: `Destination already exists: '${destPath}'. Pass restore_to with a new path to avoid overwriting.`,
+        recycle_id: match.recycle_id
+      };
+    }
+
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+    try {
+      fs.renameSync(match.payload_path, destPath);
+    } catch {
+      if (match.is_dir) {
+        fs.cpSync(match.payload_path, destPath, { recursive: true });
+        fs.rmSync(match.payload_path, { recursive: true, force: true });
+      } else {
+        fs.copyFileSync(match.payload_path, destPath);
+        fs.unlinkSync(match.payload_path);
+      }
+    }
+    try { fs.unlinkSync(match.meta_path); } catch {}
+
+    return {
+      ok: true,
+      restored: true,
+      recycle_id: match.recycle_id,
+      original_path: match.original_path,
+      restored_to: destPath,
+      size_bytes: match.size_bytes,
+      deleted_at: match.deleted_at
+    };
+  }
+
+  return { ok: false, error: `Unknown action '${action}'. Use list or restore.` };
+}
+
 export async function fetchPublicWebPage(rawUrl: string, maxChars = 10000): Promise<{ ok: boolean; url?: string; contentType?: string; text?: string; error?: string }> {
   let parsed: URL;
   try {
@@ -1025,6 +1209,21 @@ function buildSlot3ToolDeclarations() {
           target: { type: Type.STRING, enum: ["ben", "meera"], description: "Default 'ben' (background autonomous task) or 'meera' (spoken reminder)." },
           prompt: { type: Type.STRING, description: "Task goal or reminder prompt to execute on each trigger." },
           max_runs: { type: Type.INTEGER, description: "Optional max executions (0 = unlimited)." }
+        },
+        required: ["action"]
+      }
+    },
+    {
+      name: "recover_recycle_bin",
+      description: "Inspect and recover deleted files or folders directly from the Windows Recycle Bin ($I/$R metadata). Supports action='list' (by optional query) and action='restore' (by recycle_id or filename, optional restore_to path).",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: { type: Type.STRING, enum: ["list", "restore"], description: "list deleted items or restore one cleanly." },
+          query: { type: Type.STRING, description: "Filename or path substring to filter/match." },
+          recycle_id: { type: Type.STRING, description: "Exact recycle_id (e.g. $Ixxxx.ext) returned by list." },
+          restore_to: { type: Type.STRING, description: "Optional alternate destination path if original path already exists." },
+          limit: { type: Type.INTEGER, description: "Max items to return for list (default 20, max 50)." }
         },
         required: ["action"]
       }
@@ -1510,6 +1709,14 @@ async function runSlot3JobInternal(
             prompt: typeof tArgs.prompt === "string" ? tArgs.prompt : undefined,
             max_runs: tArgs.max_runs !== undefined ? Number(tArgs.max_runs) : undefined
           });
+        } else if (tName === "recover_recycle_bin") {
+          output = await recoverRecycleBinAction({
+            action: String(tArgs.action || "list"),
+            query: typeof tArgs.query === "string" ? tArgs.query : undefined,
+            recycle_id: typeof tArgs.recycle_id === "string" ? tArgs.recycle_id : undefined,
+            restore_to: typeof tArgs.restore_to === "string" ? tArgs.restore_to : undefined,
+            limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
+          }, workingDir);
         } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
           if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
             output = {
