@@ -399,9 +399,9 @@ async function loadSlot3State() {
     for (const l of learnings.slice(0, 6)) {
       lines.push(`[LEARN] ${l.topic}: ${l.solution_pattern}${l.commit_hash ? ` (git:${l.commit_hash})` : ''}`);
     }
-    learningsView.textContent = lines.length > 0 ? lines.join('\n') : 'No Slot 3 tasks or learnings recorded yet.';
+    learningsView.textContent = lines.length > 0 ? lines.join('\n') : 'No Ben tasks or learnings recorded yet.';
   } catch (err) {
-    learningsView.textContent = `Could not load Slot 3 state (${err?.message || 'offline'}).`;
+    learningsView.textContent = `Could not load Ben state (${err?.message || 'offline'}).`;
   }
 }
 

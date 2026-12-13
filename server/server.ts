@@ -2513,11 +2513,11 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Background Autonomous Engineer (Slot 3): AUTOMATICALLY use this whenever the user asks to build apps/games/websites, fix bugs, write multi-step scripts, modify MEERA, inspect images/PDFs/audio visually, test a web UI, or check git/error forensics — even if the user does NOT mention Brain 3/Slot 3. Keep 1-step OS actions (open app, quick read, WhatsApp) direct on Brain 1.",
+                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this whenever the user asks to build apps/games/websites, fix bugs, write multi-step scripts, modify MEERA, inspect images/PDFs/audio visually, test a web UI, or check git/error forensics — even if the user does NOT mention Ben. Keep 1-step OS actions (open app, quick read, WhatsApp) direct on Meera.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
-                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Brain 3." },
+                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Ben." },
                         mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
                         target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
                         continue_job_id: { type: Type.STRING, description: "Optional prior paused_checkpoint job_id to resume the next phase seamlessly." }
@@ -2527,7 +2527,7 @@ async function startServer() {
                   },
                   {
                     name: "check_slot3_status",
-                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Brain 3 (Slot 3 Engineer).",
+                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Ben (On-Demand Engineer).",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -2541,7 +2541,7 @@ async function startServer() {
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
-                        proposal_id: { type: Type.STRING, description: "Staged proposal_id from Slot 3 report." },
+                        proposal_id: { type: Type.STRING, description: "Staged proposal_id from Ben's report." },
                         decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
                       },
                       required: ["proposal_id", "decision"]
@@ -3311,10 +3311,10 @@ async function startServer() {
                             logError: (msg) => logError(msg),
                             onFinished: (doneJob) => {
                               const reportText = doneJob.proposalId
-                                ? `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Brain 3 staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
+                                ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Ben staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
                                 : doneJob.status === "paused_checkpoint"
-                                  ? `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} finished and ask if he wants Brain 3 to continue (pass continue_job_id="${doneJob.jobId}" if he says yes).`
-                                  : `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report the exact observed outcome/files to Sourabh in natural Hinglish.`;
+                                  ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and ask if he wants Ben to continue (pass continue_job_id="${doneJob.jobId}" if he says yes).`
+                                  : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish.`;
                               deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
                             }
                           });
@@ -3327,7 +3327,7 @@ async function startServer() {
                               started: true,
                               job_id: job.jobId,
                               using_key: reserveApiKeys[0] ? "slot_3_dedicated" : (keyPool.keys.length >= 2 ? "slot_2_fallback" : "slot_1_shared"),
-                              note: "Brain 3 started working in the background. Tell Sourabh briefly you've handed it to Brain 3 and wait for the completion report."
+                              note: "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
                             },
                             { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
                           );

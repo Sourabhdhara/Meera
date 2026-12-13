@@ -1106,7 +1106,7 @@ async function runSlot3JobInternal(
     ? resolvePathAgainstRoot(params.targetDir, params.appRoot)
     : (priorJob?.checkpoint?.workingDir || params.appRoot);
   const systemInstruction = [
-    "You are MEERA's Slot 3 Autonomous Engineering, Forensics & Self-Learning Agent (on-demand only).",
+    "You are Ben, MEERA's On-Demand Autonomous Engineering, Forensics & Self-Learning Agent (Slot 3).",
     `MEERA Project Root: ${params.appRoot}`,
     `Default Working Directory: ${workingDir}`,
     `MEERA Data/Logs Dir: ${DATA_DIR}`,
@@ -1162,7 +1162,7 @@ async function runSlot3JobInternal(
       : (candidateContent?.parts || []).filter((p: any) => p?.functionCall).map((p: any) => p.functionCall);
 
     if (!fnCalls || fnCalls.length === 0) {
-      finalReply = String(res?.text || "").trim() || `Slot 3 completed task using ${modelUsed}.`;
+      finalReply = String(res?.text || "").trim() || `Ben completed task using ${modelUsed}.`;
       break;
     }
 
@@ -1203,7 +1203,7 @@ async function runSlot3JobInternal(
               .map((t: any) => ({ name: t.name, description: String(t.description || "").slice(0, 160), schema: compactSchemaNode(t.inputSchema) }));
             output = { ok: true, total_available: allMcp.length, matches };
           } else if (targetTool.startsWith("mcp_whatsapp_") || targetTool.startsWith("telegram_")) {
-            output = { ok: false, error: "WhatsApp/Telegram messaging tools are handled by Brain 1/2, not Brain 3." };
+            output = { ok: false, error: "WhatsApp/Telegram messaging tools are handled by Meera/Qwen, not Ben." };
           } else if (!params.callMcpTool) {
             output = { ok: false, error: "MCP execution bridge is unavailable in this context." };
           } else {
@@ -1310,7 +1310,7 @@ async function runSlot3JobInternal(
             }
           }
         } else {
-          output = { ok: false, error: `Tool '${tName}' is not available in Slot 3 Engineer.` };
+          output = { ok: false, error: `Tool '${tName}' is not available in Ben Engineer.` };
         }
       } catch (toolErr: any) {
         output = { ok: false, error: toolErr?.message || String(toolErr) };
@@ -1329,7 +1329,7 @@ async function runSlot3JobInternal(
 
   if (!finalReply) {
     if (job.proposalId) {
-      finalReply = `Slot 3 staged MEERA update proposal ${job.proposalId} and is awaiting Sourabh's approval.`;
+      finalReply = `Ben staged MEERA update proposal ${job.proposalId} and is awaiting Sourabh's approval.`;
     } else {
       let checkpointSummary = `Completed ${job.steps.length} step(s) in phase ${job.phase || 1}; step limit reached cleanly.`;
       try {

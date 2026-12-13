@@ -39,7 +39,7 @@
             </div>
           </div>
           <label class="vault-label" for="vault-keys-input">API keys (one per line)</label>
-          <textarea id="vault-keys-input" class="field vault-textarea" rows="3" placeholder="AIza... (Slot 1 → Brain 1 Live Voice)&#10;AIza... (Slot 2 → Brain 2 WhatsApp + Memory)&#10;AIza... (Slot 3+ → Reserve / Failover)"></textarea>
+          <textarea id="vault-keys-input" class="field vault-textarea" rows="3" placeholder="AIza... (Slot 1 → Meera Live Voice)&#10;AIza... (Slot 2 → Qwen WhatsApp Handler)&#10;AIza... (Slot 3+ → Ben Engineer / Failover)"></textarea>
           <label class="vault-label" for="vault-passphrase">Optional passphrase</label>
           <input id="vault-passphrase" class="field" type="password" placeholder="Leave blank for 1-paste portable Master Key">
           <div class="vault-actions">
@@ -87,7 +87,7 @@
         <div class="vault-card log-panel">
           <div class="log-controls">
             <select id="log-file-select" class="field" aria-label="Select log file">
-              <option value="live_trace" selected>Live Trace (Brain 1 &amp; 2)</option>
+              <option value="live_trace" selected>Live Trace (Meera &amp; Qwen)</option>
               <option value="commands">Commands &amp; Sent WhatsApp</option>
               <option value="errors">Errors</option>
               <option value="startup">Startup</option>
@@ -100,7 +100,7 @@
           </div>
           <pre id="system-log-view" class="log-viewer">Open System tab to load logs…</pre>
         </div>
-        <h2>Brain 3 Engineer (Slot 3 · On-Demand)</h2>
+        <h2>Ben · On-Demand Engineer (Slot 3)</h2>
         <div class="vault-card" id="slot3-panel">
           <div class="log-controls">
             <strong class="slot3-heading">Approvals, Tasks &amp; Self-Learnings</strong>
@@ -108,7 +108,7 @@
           </div>
           <div id="slot3-proposals-list" class="slot3-list">No pending MEERA update proposals.</div>
           <label class="vault-label">Recent Tasks &amp; Self-Learnings</label>
-          <pre id="slot3-learnings-view" class="log-viewer slot3-compact">No Slot 3 tasks run yet.</pre>
+          <pre id="slot3-learnings-view" class="log-viewer slot3-compact">No Ben tasks run yet.</pre>
         </div>
       </section>
       <section id="about" class="group" aria-label="About Meera" hidden>
