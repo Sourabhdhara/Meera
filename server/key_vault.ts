@@ -64,14 +64,14 @@ export function buildSlotAssignments(keys: string[]): KeySlotAssignment[] {
       {
         index: 1,
         mask: maskApiKey(keys[0]),
-        role: "Shared (Brain 1 Live Voice + Brain 2 WhatsApp + Memory)"
+        role: "Shared (Meera Live Voice + Qwen WhatsApp + Ben)"
       }
     ];
   }
   return keys.map((k, idx) => {
-    let role = "Future / Failover Reserve";
-    if (idx === 0) role = "Brain 1 (Main Live Voice + STT/TTS)";
-    else if (idx === 1) role = "Brain 2 (WhatsApp Worker + Memory)";
+    let role = `Ben (Slot ${idx + 1} · Auto-Switch Engineer Pool)`;
+    if (idx === 0) role = "Meera (Slot 1 · Fixed Live Voice)";
+    else if (idx === 1) role = "Qwen (Slot 2 · Fixed WhatsApp Handler)";
     return { index: idx + 1, mask: maskApiKey(k), role };
   });
 }

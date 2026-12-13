@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as net from "node:net";
+import * as crypto from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -19,6 +20,7 @@ import {
 } from "./server_db";
 import { DATA_DIR } from "./server_paths";
 import { manageSchedulesAction } from "./cron_scheduler";
+import { maskApiKey } from "./key_vault";
 
 const execFileAsync = promisify(execFile);
 
@@ -100,30 +102,147 @@ function resolveMediaMime(absPath: string): string {
   return MEDIA_MIME_MAP[ext] || "";
 }
 
+export interface BenFailoverContext {
+  apiKeys: string[];
+  baseSlotNumber?: number;
+  activeKeyIndex?: number;
+  logTrace?: (event: string, data?: Record<string, any>) => void;
+  generateFn?: (apiKey: string, model: string, contents: any[], systemInstruction?: string, tools?: any[]) => Promise<any>;
+}
+
+const keyModelCooldowns = new Map<string, number>();
+const aiClientsByKey = new Map<string, GoogleGenAI>();
+
+function getKeyCooldownId(apiKey: string): string {
+  return crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+}
+
+function getBenAiClient(apiKey: string): GoogleGenAI {
+  let client = aiClientsByKey.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+    });
+    aiClientsByKey.set(apiKey, client);
+  }
+  return client;
+}
+
+function classifyBenApiError(err: any): "quota" | "auth" | "model_not_found" | "other" {
+  const msg = String(err?.message || err || "");
+  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(msg)) return "quota";
+  if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
+  if (/404|not found|is not supported/i.test(msg)) return "model_not_found";
+  return "other";
+}
+
+async function callBenGeminiWithFailover(params: {
+  ctx: BenFailoverContext;
+  models: string[];
+  contents: any[];
+  systemInstruction?: string;
+  tools?: any[];
+}): Promise<{ res: any; modelUsed: string; keySlotUsed: number }> {
+  const keys = Array.from(new Set((params.ctx.apiKeys || []).map((k) => String(k || "").trim()).filter(Boolean)));
+  if (keys.length === 0) throw new Error("No Gemini API key available for Ben.");
+
+  const baseSlot = Number(params.ctx.baseSlotNumber) || 3;
+  const startIdx = Math.max(0, Number(params.ctx.activeKeyIndex) || 0) % keys.length;
+  const now = Date.now();
+  let lastErr: any = null;
+
+  const tryLoop = async (respectCooldowns: boolean) => {
+    for (const model of params.models) {
+      let modelUnavailableEverywhere = false;
+      for (let offset = 0; offset < keys.length; offset++) {
+        const keyIdx = (startIdx + offset) % keys.length;
+        const key = keys[keyIdx];
+        const mask = maskApiKey(key);
+        const keyId = getKeyCooldownId(key);
+        const cdKey = `${keyId}::${model}`;
+        const authCdKey = `${keyId}::__AUTH__`;
+
+        if (respectCooldowns) {
+          if ((keyModelCooldowns.get(authCdKey) || 0) > now) continue;
+          if ((keyModelCooldowns.get(cdKey) || 0) > now) continue;
+        }
+
+        const slotNum = baseSlot + keyIdx;
+        try {
+          const res = params.ctx.generateFn
+            ? await params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
+            : await getBenAiClient(key).models.generateContent({
+                model,
+                contents: params.contents,
+                ...((params.systemInstruction || params.tools)
+                  ? {
+                      config: {
+                        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+                        ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
+                      }
+                    }
+                  : {})
+              });
+
+          if (params.ctx.activeKeyIndex !== keyIdx) {
+            const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
+            if (params.ctx.activeKeyIndex !== undefined) {
+              params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
+                fromSlot: prevSlot,
+                toSlot: slotNum,
+                model,
+                keyMask: mask
+              });
+            }
+            params.ctx.activeKeyIndex = keyIdx;
+          }
+          return { res, modelUsed: model, keySlotUsed: slotNum };
+        } catch (err: any) {
+          lastErr = err;
+          const kind = classifyBenApiError(err);
+          const msg = String(err?.message || err);
+          if (kind === "auth") {
+            keyModelCooldowns.set(authCdKey, Date.now() + 30 * 60 * 1000);
+          } else if (kind === "quota") {
+            keyModelCooldowns.set(cdKey, Date.now() + 15 * 60 * 1000);
+          } else if (kind === "model_not_found") {
+            modelUnavailableEverywhere = true;
+            break;
+          }
+          console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating...`);
+        }
+      }
+      if (modelUnavailableEverywhere) continue;
+    }
+    return null;
+  };
+
+  const firstAttempt = await tryLoop(true);
+  if (firstAttempt) return firstAttempt;
+
+  // If cached cooldowns skipped entries, clear stale cooldowns and try one fresh pass before giving up.
+  if (keyModelCooldowns.size > 0) {
+    keyModelCooldowns.clear();
+    const retryAttempt = await tryLoop(false);
+    if (retryAttempt) return retryAttempt;
+  }
+
+  throw lastErr || new Error("All Ben reserve keys and Gemini models failed.");
+}
+
 async function generateTextNoToolsWithFallback(
-  ai: GoogleGenAI,
+  ctx: BenFailoverContext,
   models: string[],
   contents: any[],
   systemInstruction?: string
-): Promise<{ text: string; modelUsed: string }> {
-  let lastErr: any = null;
-  for (const model of models) {
-    try {
-      const res = await ai.models.generateContent({
-        model,
-        contents,
-        ...(systemInstruction ? { config: { systemInstruction } } : {})
-      });
-      return { text: String(res?.text || "").trim(), modelUsed: model };
-    } catch (err: any) {
-      lastErr = err;
-    }
-  }
-  throw lastErr || new Error("All Slot 3 Gemini models failed.");
+): Promise<{ text: string; modelUsed: string; keySlotUsed: number }> {
+  const { res, modelUsed, keySlotUsed } = await callBenGeminiWithFailover({ ctx, models, contents, systemInstruction });
+  return { text: String(res?.text || "").trim(), modelUsed, keySlotUsed };
 }
 
 async function inspectMediaWithGemini(
-  ai: GoogleGenAI,
+  ctx: BenFailoverContext,
   models: string[],
   absPath: string,
   question: string
@@ -146,7 +265,7 @@ async function inspectMediaWithGemini(
   const data = fs.readFileSync(absPath).toString("base64");
   const prompt = question.trim() || "Inspect this file thoroughly. Describe exact visual details, layout/UI issues, errors, diagrams, text, or audio content concisely and accurately.";
   const { text, modelUsed } = await generateTextNoToolsWithFallback(
-    ai,
+    ctx,
     models,
     [{ role: "user", parts: [{ inlineData: { mimeType, data } }, { text: prompt }] }],
     "You are a precise multimodal analyst. Report only what is directly visible or audible in the file."
@@ -242,7 +361,7 @@ function resolveBrowserTargetUrl(rawUrl: string, appRoot: string): { ok: true; u
 }
 
 async function inspectBrowserPageState(
-  ai: GoogleGenAI,
+  ctx: BenFailoverContext,
   models: string[],
   page: any,
   logs: { consoleErrors: string[]; pageErrors: string[]; requestFailures: string[] },
@@ -351,7 +470,7 @@ async function inspectBrowserPageState(
   let visualAnalysis: string | undefined;
   if (opts.visualCheck !== false) {
     const visPrompt = opts.question?.trim() || "Inspect this rendered web UI screenshot carefully: report visual appearance, layout alignment, overlaps, cut-off controls, contrast/readability, and current UI state.";
-    const visRes = await inspectMediaWithGemini(ai, models, screenshotPath, visPrompt);
+    const visRes = await inspectMediaWithGemini(ctx, models, screenshotPath, visPrompt);
     visualAnalysis = visRes.ok ? visRes.analysis : `Visual inspection error: ${visRes.error}`;
   }
 
@@ -377,7 +496,7 @@ async function inspectBrowserPageState(
 }
 
 async function inspectWebUiWithPuppeteer(
-  ai: GoogleGenAI,
+  ctx: BenFailoverContext,
   models: string[],
   params: {
     action?: string;
@@ -430,7 +549,7 @@ async function inspectWebUiWithPuppeteer(
       if (!resolved.ok) return resolved;
       navigateUrl = resolved.url;
     }
-    const report = await inspectBrowserPageState(ai, models, entry.page, entry, {
+    const report = await inspectBrowserPageState(ctx, models, entry.page, entry, {
       actionsJson: params.actionsJson,
       question: params.question,
       visualCheck: params.visualCheck,
@@ -482,7 +601,7 @@ async function inspectWebUiWithPuppeteer(
     });
 
     const report = await inspectBrowserPageState(
-      ai,
+      ctx,
       models,
       page,
       { consoleErrors, pageErrors, requestFailures },
@@ -1251,31 +1370,13 @@ function buildSlot3ToolDeclarations() {
 }
 
 async function generateSlot3StepWithFallback(
-  ai: GoogleGenAI,
+  ctx: BenFailoverContext,
   models: string[],
   contents: any[],
   systemInstruction: string,
   tools: any[]
-): Promise<{ res: any; modelUsed: string }> {
-  let lastErr: any = null;
-  for (const model of models) {
-    try {
-      const res = await ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction,
-          tools: [{ functionDeclarations: tools }]
-        }
-      });
-      return { res, modelUsed: model };
-    } catch (err: any) {
-      lastErr = err;
-      const msg = String(err?.message || err);
-      console.warn(`[Slot3 Engineer] Model ${model} failed (${msg.slice(0, 140)}); trying fallback...`);
-    }
-  }
-  throw lastErr || new Error("All Slot 3 Gemini models failed.");
+): Promise<{ res: any; modelUsed: string; keySlotUsed: number }> {
+  return callBenGeminiWithFailover({ ctx, models, contents, systemInstruction, tools });
 }
 
 async function runCommandChecked(cmd: string, args: string[], cwd: string, timeoutMs = 90000): Promise<{ ok: boolean; out: string }> {
@@ -1446,7 +1547,9 @@ export function enqueueSlot3EngineerJob(params: {
   mode?: "deep" | "fast";
   targetDir?: string;
   continueJobId?: string;
-  apiKey: string;
+  apiKey?: string;
+  apiKeys?: string[];
+  baseSlotNumber?: number;
   appRoot: string;
   getMcpTools?: () => any[];
   callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
@@ -1489,7 +1592,9 @@ async function runSlot3JobInternal(
     mode?: "deep" | "fast";
     targetDir?: string;
     continueJobId?: string;
-    apiKey: string;
+    apiKey?: string;
+    apiKeys?: string[];
+    baseSlotNumber?: number;
     appRoot: string;
     getMcpTools?: () => any[];
     callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
@@ -1534,10 +1639,19 @@ async function runSlot3JobInternal(
     learningsBlock
   ].join("\n");
 
-  const ai = new GoogleGenAI({
-    apiKey: params.apiKey,
-    httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-  });
+  const keyPoolList = Array.from(
+    new Set(
+      (Array.isArray(params.apiKeys) && params.apiKeys.length > 0 ? params.apiKeys : [params.apiKey || ""])
+        .map((k) => String(k || "").trim())
+        .filter(Boolean)
+    )
+  );
+  const failoverCtx: BenFailoverContext = {
+    apiKeys: keyPoolList,
+    baseSlotNumber: params.baseSlotNumber || 3,
+    activeKeyIndex: 0,
+    logTrace: params.logTrace
+  };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
   const tools = buildSlot3ToolDeclarations();
   const initialUserPrompt = priorJob?.checkpoint
@@ -1559,7 +1673,7 @@ async function runSlot3JobInternal(
 
   let finalReply = "";
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    const { res, modelUsed } = await generateSlot3StepWithFallback(ai, models, contents, systemInstruction, tools);
+    const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
     const candidateContent = res?.candidates?.[0]?.content;
     if (candidateContent) contents.push(candidateContent);
 
@@ -1673,9 +1787,9 @@ async function runSlot3JobInternal(
           }
         } else if (tName === "inspect_media") {
           const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
-          output = await inspectMediaWithGemini(ai, models, mediaPath, String(tArgs.question || ""));
+          output = await inspectMediaWithGemini(failoverCtx, models, mediaPath, String(tArgs.question || ""));
         } else if (tName === "inspect_web_ui") {
-          output = await inspectWebUiWithPuppeteer(ai, models, {
+          output = await inspectWebUiWithPuppeteer(failoverCtx, models, {
             action: typeof tArgs.action === "string" ? tArgs.action : "one_shot",
             sessionId: typeof tArgs.session_id === "string" ? tArgs.session_id : undefined,
             url: typeof tArgs.url === "string" ? tArgs.url : undefined,
@@ -1764,7 +1878,7 @@ async function runSlot3JobInternal(
       let checkpointSummary = `Completed ${job.steps.length} step(s) in phase ${job.phase || 1}; step limit reached cleanly.`;
       try {
         const synth = await generateTextNoToolsWithFallback(
-          ai,
+          failoverCtx,
           models,
           [...contents, { role: "user", parts: [{ text: "Step limit reached. Provide a crisp 2-part checkpoint summary: COMPLETED (verified work so far) and REMAINING_NEXT_STEPS (exact steps left to finish)." }] }],
           "Summarize progress accurately without making new tool calls."

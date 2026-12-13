@@ -1461,6 +1461,21 @@ async function startServer() {
     }
   };
 
+  const resolveBenKeyPool = () => {
+    const livePool = getGeminiKeyPool();
+    const reserve = (livePool.reserveKeys || []).map((k) => String(k || "").trim()).filter(Boolean);
+    if (reserve.length > 0) {
+      return { apiKeys: reserve, baseSlotNumber: 3, usingLabel: `slot3+_dynamic_pool(${reserve.length})` };
+    }
+    const fallbackKey = livePool.workerKey || livePool.voiceKey || "";
+    const slotNum = livePool.workerKey ? 2 : 1;
+    return {
+      apiKeys: fallbackKey ? [fallbackKey] : [],
+      baseSlotNumber: slotNum,
+      usingLabel: livePool.workerKey ? "slot_2_fallback" : "slot_1_shared"
+    };
+  };
+
   let cronTickBusy = false;
   const triggerAgentSchedule = async (schedule: AgentScheduleRecord, isManual = false) => {
     const now = new Date();
@@ -1493,9 +1508,8 @@ async function startServer() {
       return;
     }
 
-    const pool = getGeminiKeyPool();
-    const benKey = pool.reserveKeys?.[0] || pool.workerKey || pool.voiceKey || "";
-    if (!benKey) {
+    const benPool = resolveBenKeyPool();
+    if (benPool.apiKeys.length === 0) {
       schedule.last_status = "failed";
       schedule.last_error = "No Gemini API key available.";
       schedule.consecutive_errors = (Number(schedule.consecutive_errors) || 0) + 1;
@@ -1508,7 +1522,8 @@ async function startServer() {
     enqueueSlot3EngineerJob({
       goal: `[SCHEDULED CRON TASK: ${schedule.label}]\n${schedule.prompt}`,
       mode: "deep",
-      apiKey: benKey,
+      apiKeys: benPool.apiKeys,
+      baseSlotNumber: benPool.baseSlotNumber,
       appRoot,
       getMcpTools: () => dynamicMcpTools,
       callMcpTool: async (toolName, toolArgs) => mcpManager.callTool(toolName, toolArgs),
@@ -3443,18 +3458,19 @@ async function startServer() {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "goal is required." });
                             return;
                           }
-                          const slot3Key = reserveApiKeys[0] || workerApiKey || apiKey || "";
+                          const benPool = resolveBenKeyPool();
                           const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
                           const mode = args.mode === "fast" ? "fast" : "deep";
                           const targetDir = typeof args.target_dir === "string" && args.target_dir.trim() ? args.target_dir.trim() : undefined;
                           const continueJobId = typeof args.continue_job_id === "string" && args.continue_job_id.trim() ? args.continue_job_id.trim() : undefined;
-                          logCommand(`SLOT3_DELEGATE (${mode}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
+                          logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           const job = enqueueSlot3EngineerJob({
                             goal,
                             mode,
                             targetDir,
                             continueJobId,
-                            apiKey: slot3Key,
+                            apiKeys: benPool.apiKeys,
+                            baseSlotNumber: benPool.baseSlotNumber,
                             appRoot,
                             getMcpTools: () => dynamicMcpTools,
                             callMcpTool: async (toolName, toolArgs) => executeMcpToolCore(toolName, toolArgs),
@@ -3477,7 +3493,7 @@ async function startServer() {
                               ok: true,
                               started: true,
                               job_id: job.jobId,
-                              using_key: reserveApiKeys[0] ? "slot_3_dedicated" : (keyPool.keys.length >= 2 ? "slot_2_fallback" : "slot_1_shared"),
+                              using_key: benPool.usingLabel,
                               note: "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
                             },
                             { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
