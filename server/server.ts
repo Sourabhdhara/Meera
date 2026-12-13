@@ -2505,13 +2505,14 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, multi-step scripts, and self-learning exploration in the background without blocking voice. External projects execute directly; MEERA source edits stage a proposal requiring Sourabh's approval.",
+                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, visual media/PDF/audio inspection, Puppeteer web UI testing, background server control, multi-step scripts, and checkpoint continuation without blocking voice.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
                         goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Brain 3." },
                         mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
-                        target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." }
+                        target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
+                        continue_job_id: { type: Type.STRING, description: "Optional prior paused_checkpoint job_id to resume the next phase seamlessly." }
                       },
                       required: ["goal"]
                     }
@@ -3287,11 +3288,13 @@ async function startServer() {
                           const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
                           const mode = args.mode === "fast" ? "fast" : "deep";
                           const targetDir = typeof args.target_dir === "string" && args.target_dir.trim() ? args.target_dir.trim() : undefined;
-                          logCommand(`SLOT3_DELEGATE (${mode}): ${goal.slice(0, 180)}`);
+                          const continueJobId = typeof args.continue_job_id === "string" && args.continue_job_id.trim() ? args.continue_job_id.trim() : undefined;
+                          logCommand(`SLOT3_DELEGATE (${mode}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           const job = enqueueSlot3EngineerJob({
                             goal,
                             mode,
                             targetDir,
+                            continueJobId,
                             apiKey: slot3Key,
                             appRoot,
                             getMcpTools: () => dynamicMcpTools,
@@ -3301,7 +3304,9 @@ async function startServer() {
                             onFinished: (doneJob) => {
                               const reportText = doneJob.proposalId
                                 ? `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Brain 3 staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
-                                : `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report the exact observed outcome/files to Sourabh in natural Hinglish.`;
+                                : doneJob.status === "paused_checkpoint"
+                                  ? `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} finished and ask if he wants Brain 3 to continue (pass continue_job_id="${doneJob.jobId}" if he says yes).`
+                                  : `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report the exact observed outcome/files to Sourabh in natural Hinglish.`;
                               deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
                             }
                           });

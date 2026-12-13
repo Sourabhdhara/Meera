@@ -2,9 +2,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as net from "node:net";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
+import { pathToFileURL } from "node:url";
 import { GoogleGenAI, Type } from "@google/genai";
+import puppeteer from "puppeteer-core";
 import { executeDesktopTool, getDesktopToolSchemas } from "./desktop/index";
 import {
   AgentProposalRecord,
@@ -75,6 +77,453 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
   }
   return false;
+}
+
+const MEDIA_MIME_MAP: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".pdf": "application/pdf",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".m4a": "audio/mp4",
+  ".aac": "audio/aac",
+  ".flac": "audio/flac"
+};
+
+function resolveMediaMime(absPath: string): string {
+  const ext = path.extname(absPath).toLowerCase();
+  return MEDIA_MIME_MAP[ext] || "";
+}
+
+async function generateTextNoToolsWithFallback(
+  ai: GoogleGenAI,
+  models: string[],
+  contents: any[],
+  systemInstruction?: string
+): Promise<{ text: string; modelUsed: string }> {
+  let lastErr: any = null;
+  for (const model of models) {
+    try {
+      const res = await ai.models.generateContent({
+        model,
+        contents,
+        ...(systemInstruction ? { config: { systemInstruction } } : {})
+      });
+      return { text: String(res?.text || "").trim(), modelUsed: model };
+    } catch (err: any) {
+      lastErr = err;
+    }
+  }
+  throw lastErr || new Error("All Slot 3 Gemini models failed.");
+}
+
+async function inspectMediaWithGemini(
+  ai: GoogleGenAI,
+  models: string[],
+  absPath: string,
+  question: string
+): Promise<{ ok: boolean; path: string; mime_type?: string; size_bytes?: number; model_used?: string; analysis?: string; error?: string }> {
+  if (!absPath || !fs.existsSync(absPath)) {
+    return { ok: false, path: absPath, error: `Media file not found: ${absPath}` };
+  }
+  const stat = fs.statSync(absPath);
+  if (!stat.isFile()) {
+    return { ok: false, path: absPath, error: `Not a file: ${absPath}` };
+  }
+  const MAX_BYTES = 12 * 1024 * 1024;
+  if (stat.size > MAX_BYTES) {
+    return { ok: false, path: absPath, error: `File size ${(stat.size / (1024 * 1024)).toFixed(1)}MB exceeds 12MB inline multimodal limit.` };
+  }
+  const mimeType = resolveMediaMime(absPath);
+  if (!mimeType) {
+    return { ok: false, path: absPath, error: `Unsupported media extension '${path.extname(absPath)}'. Supported: png, jpg, webp, gif, pdf, mp3, wav, ogg, m4a, aac, flac.` };
+  }
+  const data = fs.readFileSync(absPath).toString("base64");
+  const prompt = question.trim() || "Inspect this file thoroughly. Describe exact visual details, layout/UI issues, errors, diagrams, text, or audio content concisely and accurately.";
+  const { text, modelUsed } = await generateTextNoToolsWithFallback(
+    ai,
+    models,
+    [{ role: "user", parts: [{ inlineData: { mimeType, data } }, { text: prompt }] }],
+    "You are a precise multimodal analyst. Report only what is directly visible or audible in the file."
+  );
+  return {
+    ok: true,
+    path: absPath,
+    mime_type: mimeType,
+    size_bytes: stat.size,
+    model_used: modelUsed,
+    analysis: text || "(Empty analysis returned.)"
+  };
+}
+
+function findLocalBrowserExecutable(): string | undefined {
+  const candidates = [
+    process.env.CHROME_PATH || "",
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    path.join(process.env.LOCALAPPDATA || "", "Google", "Chrome", "Application", "chrome.exe"),
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium"
+  ].filter(Boolean);
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+function isBlockedMetadataHost(hostname: string): boolean {
+  const h = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  return h === "169.254.169.254" || h === "metadata.google.internal" || h.startsWith("169.254.");
+}
+
+async function inspectWebUiWithPuppeteer(
+  ai: GoogleGenAI,
+  models: string[],
+  params: {
+    url: string;
+    appRoot: string;
+    actionsJson?: string;
+    question?: string;
+    visualCheck?: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
+  }
+): Promise<any> {
+  const exe = findLocalBrowserExecutable();
+  if (!exe) {
+    return { ok: false, error: "No local Chrome/Edge executable found for Puppeteer." };
+  }
+  let targetUrl = String(params.url || "").trim();
+  if (!targetUrl) {
+    return { ok: false, error: "url (or local .html file path) is required." };
+  }
+  if (!/^(https?|file):\/\//i.test(targetUrl)) {
+    const absLocal = resolvePathAgainstRoot(targetUrl, params.appRoot);
+    if (!fs.existsSync(absLocal)) {
+      return { ok: false, error: `Local HTML file not found: ${absLocal}` };
+    }
+    targetUrl = pathToFileURL(absLocal).href;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(targetUrl);
+  } catch {
+    return { ok: false, error: `Invalid URL: ${targetUrl}` };
+  }
+  if (!["http:", "https:", "file:"].includes(parsed.protocol)) {
+    return { ok: false, error: `Unsupported protocol: ${parsed.protocol}` };
+  }
+  if (parsed.protocol !== "file:" && isBlockedMetadataHost(parsed.hostname)) {
+    return { ok: false, error: "Blocked metadata host." };
+  }
+
+  let parsedActions: Array<{ type: string; selector?: string; text?: string; ms?: number; script?: string }> = [];
+  if (params.actionsJson && params.actionsJson.trim()) {
+    try {
+      const raw = JSON.parse(params.actionsJson);
+      if (Array.isArray(raw)) parsedActions = raw.slice(0, 20);
+    } catch {
+      return { ok: false, error: "Invalid JSON in actions_json." };
+    }
+  }
+
+  const width = Math.min(Math.max(Number(params.viewportWidth) || 1280, 320), 1920);
+  const height = Math.min(Math.max(Number(params.viewportHeight) || 800, 320), 1200);
+  const browser = await puppeteer.launch({
+    executablePath: exe,
+    headless: true,
+    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+  });
+
+  const consoleErrors: string[] = [];
+  const pageErrors: string[] = [];
+  const requestFailures: string[] = [];
+  const actionResults: Array<{ step: number; action: string; ok: boolean; detail?: string }> = [];
+
+  try {
+    const page = await browser.newPage();
+    await page.setViewport({ width, height });
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 300));
+    });
+    page.on("pageerror", (err) => {
+      pageErrors.push(String((err as any)?.message || err).slice(0, 300));
+    });
+    page.on("requestfailed", (req) => {
+      requestFailures.push(`${req.url()} (${req.failure()?.errorText || "failed"})`.slice(0, 250));
+    });
+
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
+    await new Promise((r) => setTimeout(r, 450));
+
+    for (let i = 0; i < parsedActions.length; i++) {
+      const act = parsedActions[i];
+      const actType = String(act?.type || "").toLowerCase();
+      try {
+        if (actType === "click" && act.selector) {
+          await page.waitForSelector(act.selector, { timeout: 4000 });
+          await page.click(act.selector);
+          actionResults.push({ step: i + 1, action: `click(${act.selector})`, ok: true });
+        } else if (actType === "type" && act.selector) {
+          await page.waitForSelector(act.selector, { timeout: 4000 });
+          await page.type(act.selector, String(act.text ?? ""));
+          actionResults.push({ step: i + 1, action: `type(${act.selector})`, ok: true });
+        } else if (actType === "wait") {
+          const waitMs = Math.min(Math.max(Number(act.ms) || 300, 50), 5000);
+          await new Promise((r) => setTimeout(r, waitMs));
+          actionResults.push({ step: i + 1, action: `wait(${waitMs})`, ok: true });
+        } else if (actType === "eval" && act.script) {
+          const evalOut = await page.evaluate((code) => {
+            // eslint-disable-next-line no-eval
+            return (0, eval)(code);
+          }, String(act.script));
+          actionResults.push({ step: i + 1, action: "eval", ok: true, detail: JSON.stringify(evalOut ?? null).slice(0, 300) });
+        } else {
+          actionResults.push({ step: i + 1, action: actType || "unknown", ok: false, detail: "Unsupported action or missing selector." });
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      } catch (actErr: any) {
+        actionResults.push({ step: i + 1, action: actType, ok: false, detail: String(actErr?.message || actErr).slice(0, 200) });
+      }
+    }
+
+    const domSnapshot = await page.evaluate(() => {
+      const docEl = document.documentElement;
+      const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2500);
+      const buttons = Array.from(document.querySelectorAll("button, a, input, select, [role='button']"));
+      let zeroSizeInteractive = 0;
+      const interactiveSample = buttons.slice(0, 15).map((el) => {
+        const rect = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        if (style.display !== "none" && style.visibility !== "hidden" && (rect.width === 0 || rect.height === 0)) {
+          zeroSizeInteractive++;
+        }
+        return {
+          tag: el.tagName.toLowerCase(),
+          id: (el as HTMLElement).id || undefined,
+          text: ((el as HTMLElement).innerText || (el as HTMLInputElement).value || "").trim().slice(0, 40)
+        };
+      });
+      return {
+        title: document.title || "",
+        horizontalOverflow: docEl ? docEl.scrollWidth > window.innerWidth + 2 : false,
+        scrollWidth: docEl?.scrollWidth || 0,
+        innerWidth: window.innerWidth,
+        interactiveCount: buttons.length,
+        zeroSizeInteractive,
+        interactiveSample,
+        bodyText
+      };
+    });
+
+    const shotsDir = path.join(DATA_DIR, "agent_screenshots");
+    fs.mkdirSync(shotsDir, { recursive: true });
+    try {
+      const existing = fs.readdirSync(shotsDir)
+        .filter((f) => f.endsWith(".png"))
+        .map((f) => ({ f, m: fs.statSync(path.join(shotsDir, f)).mtimeMs }))
+        .sort((a, b) => b.m - a.m);
+      for (const old of existing.slice(24)) {
+        fs.unlinkSync(path.join(shotsDir, old.f));
+      }
+    } catch {}
+    const screenshotPath = path.join(shotsDir, `ui_${Date.now()}.png`);
+    await page.screenshot({ path: screenshotPath, fullPage: false });
+
+    let visualAnalysis: string | undefined;
+    if (params.visualCheck !== false) {
+      const visPrompt = params.question?.trim() || "Inspect this rendered web UI screenshot carefully: report visual appearance, layout alignment, overlaps, cut-off controls, contrast/readability, and current UI state.";
+      const visRes = await inspectMediaWithGemini(ai, models, screenshotPath, visPrompt);
+      visualAnalysis = visRes.ok ? visRes.analysis : `Visual inspection error: ${visRes.error}`;
+    }
+
+    return {
+      ok: true,
+      url: targetUrl,
+      title: domSnapshot.title,
+      console_errors: consoleErrors.slice(0, 15),
+      page_errors: pageErrors.slice(0, 15),
+      request_failures: requestFailures.slice(0, 15),
+      layout_check: {
+        viewport: `${width}x${height}`,
+        horizontal_overflow: domSnapshot.horizontalOverflow,
+        interactive_count: domSnapshot.interactiveCount,
+        zero_size_interactive: domSnapshot.zeroSizeInteractive
+      },
+      interactive_sample: domSnapshot.interactiveSample,
+      action_results: actionResults,
+      visible_text: domSnapshot.bodyText,
+      screenshot_path: screenshotPath,
+      ...(visualAnalysis ? { visual_analysis: visualAnalysis } : {})
+    };
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+interface BgProcessEntry {
+  procId: string;
+  label: string;
+  command: string;
+  cwd: string;
+  pid: number;
+  alive: boolean;
+  exitCode: number | null;
+  startedAt: string;
+  output: string;
+  child: ReturnType<typeof spawn>;
+}
+
+const bgProcesses = new Map<string, BgProcessEntry>();
+let bgExitHookRegistered = false;
+
+function killProcessTreeSync(pid: number) {
+  if (!pid || pid <= 0) return;
+  try {
+    if (process.platform === "win32") {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 4000 });
+    } else {
+      process.kill(pid, "SIGTERM");
+    }
+  } catch {}
+}
+
+async function manageBackgroundProcess(
+  params: { action: string; command?: string; cwd?: string; label?: string; proc_id?: string; wait_ms?: number },
+  appRoot: string
+): Promise<any> {
+  if (!bgExitHookRegistered) {
+    bgExitHookRegistered = true;
+    process.once("exit", () => {
+      for (const entry of bgProcesses.values()) {
+        if (entry.alive && entry.pid) killProcessTreeSync(entry.pid);
+      }
+    });
+  }
+
+  const action = String(params.action || "list").trim().toLowerCase();
+  if (action === "list") {
+    return {
+      ok: true,
+      processes: Array.from(bgProcesses.values()).map((p) => ({
+        proc_id: p.procId,
+        label: p.label,
+        pid: p.pid,
+        alive: p.alive,
+        exit_code: p.exitCode,
+        started_at: p.startedAt,
+        cwd: p.cwd
+      }))
+    };
+  }
+
+  if (action === "logs" || action === "status") {
+    const entry = bgProcesses.get(String(params.proc_id || "").trim());
+    if (!entry) return { ok: false, error: `Background process '${params.proc_id}' not found.` };
+    return {
+      ok: true,
+      proc_id: entry.procId,
+      label: entry.label,
+      pid: entry.pid,
+      alive: entry.alive,
+      exit_code: entry.exitCode,
+      cwd: entry.cwd,
+      output_tail: entry.output.slice(-4000)
+    };
+  }
+
+  if (action === "stop") {
+    const entry = bgProcesses.get(String(params.proc_id || "").trim());
+    if (!entry) return { ok: false, error: `Background process '${params.proc_id}' not found.` };
+    if (entry.alive && entry.pid) {
+      if (process.platform === "win32") {
+        await runCommandChecked("taskkill", ["/PID", String(entry.pid), "/T", "/F"], appRoot, 5000);
+      } else {
+        try { entry.child.kill("SIGTERM"); } catch {}
+      }
+      entry.alive = false;
+    }
+    return {
+      ok: true,
+      stopped: true,
+      proc_id: entry.procId,
+      pid: entry.pid,
+      output_tail: entry.output.slice(-2000)
+    };
+  }
+
+  if (action === "start") {
+    const cmdText = String(params.command || "").trim();
+    if (!cmdText) return { ok: false, error: "command is required for action='start'." };
+    if (/(?:>|Set-Content|Add-Content|Out-File)\s+['"]?[^'"]*\\(server|renderer|electron|WhatsApp_MCP_New)\\/i.test(cmdText)) {
+      return { ok: false, blocked: true, error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead." };
+    }
+    const activeCount = Array.from(bgProcesses.values()).filter((p) => p.alive).length;
+    if (activeCount >= 6) {
+      return { ok: false, error: "Max 6 concurrent background processes reached. Stop an unused process first." };
+    }
+    if (bgProcesses.size >= 12) {
+      for (const [k, v] of bgProcesses.entries()) {
+        if (!v.alive) {
+          bgProcesses.delete(k);
+          break;
+        }
+      }
+    }
+
+    const workDir = params.cwd ? resolvePathAgainstRoot(params.cwd, appRoot) : appRoot;
+    if (!fs.existsSync(workDir)) {
+      return { ok: false, error: `Working directory does not exist: ${workDir}` };
+    }
+    const procId = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+    const child = spawn(cmdText, [], { cwd: workDir, shell: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+
+    const entry: BgProcessEntry = {
+      procId,
+      label: String(params.label || cmdText.slice(0, 48)).trim(),
+      command: cmdText,
+      cwd: workDir,
+      pid: child.pid || 0,
+      alive: Boolean(child.pid),
+      exitCode: null,
+      startedAt: new Date().toISOString(),
+      output: "",
+      child
+    };
+    const appendChunk = (chunk: any) => {
+      entry.output += String(chunk || "");
+      if (entry.output.length > 12000) entry.output = entry.output.slice(-10000);
+    };
+    child.stdout?.on("data", appendChunk);
+    child.stderr?.on("data", appendChunk);
+    child.on("exit", (code) => {
+      entry.alive = false;
+      entry.exitCode = code;
+    });
+    child.on("error", (err) => {
+      entry.alive = false;
+      appendChunk(`\n[spawn error] ${err?.message || err}`);
+    });
+    bgProcesses.set(procId, entry);
+
+    const waitMs = Math.min(Math.max(Number(params.wait_ms) || 1500, 300), 5000);
+    await new Promise((r) => setTimeout(r, waitMs));
+    return {
+      ok: true,
+      proc_id: entry.procId,
+      label: entry.label,
+      pid: entry.pid,
+      alive: entry.alive,
+      exit_code: entry.exitCode,
+      cwd: entry.cwd,
+      output_tail: entry.output.slice(-3000)
+    };
+  }
+
+  return { ok: false, error: `Unknown action '${action}'. Use start, list, logs, status, or stop.` };
 }
 
 export async function fetchPublicWebPage(rawUrl: string, maxChars = 10000): Promise<{ ok: boolean; url?: string; contentType?: string; text?: string; error?: string }> {
@@ -162,16 +611,27 @@ export interface Slot3StagedEdit {
   content?: string;
 }
 
+export interface Slot3Checkpoint {
+  workingDir: string;
+  phase: number;
+  completedSteps: string[];
+  filesTouched: string[];
+  remainingWork: string;
+}
+
 export interface Slot3JobRecord {
   jobId: string;
   goal: string;
   mode: "deep" | "fast";
-  status: "running" | "completed" | "awaiting_approval" | "failed";
+  status: "running" | "completed" | "awaiting_approval" | "paused_checkpoint" | "failed";
+  phase?: number;
+  parentJobId?: string;
   startedAt: string;
   finishedAt?: string;
   steps: string[];
   summary?: string;
   proposalId?: string;
+  checkpoint?: Slot3Checkpoint;
   error?: string;
 }
 
@@ -316,6 +776,50 @@ function buildSlot3ToolDeclarations() {
           files_touched: { type: Type.STRING, description: "Comma-separated file paths." }
         },
         required: ["topic", "problem", "root_cause", "solution_pattern"]
+      }
+    },
+    {
+      name: "inspect_media",
+      description: "Visually inspect an image (.png/.jpg/.webp/.gif), inspect a PDF visually (charts/diagrams/pages), or listen to an audio file (.mp3/.wav/.ogg/.m4a) up to 12MB using Gemini multimodal perception.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          path: { type: Type.STRING, description: "Absolute or workspace-relative file path." },
+          question: { type: Type.STRING, description: "What to inspect, verify, or extract visually/audibly." }
+        },
+        required: ["path"]
+      }
+    },
+    {
+      name: "inspect_web_ui",
+      description: "Launch headless Chrome/Edge via Puppeteer to test a web page, localhost server, or local HTML file: checks console/page errors, runs optional clicks/typing/evals, captures a screenshot, and visually evaluates the rendered UI.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          url: { type: Type.STRING, description: "http://localhost:..., https://..., file:///..., or local .html path." },
+          actions_json: { type: Type.STRING, description: "Optional JSON array of interactions: [{\"type\":\"click\",\"selector\":\"#cell-0\"},{\"type\":\"type\",\"selector\":\"#name\",\"text\":\"hi\"},{\"type\":\"wait\",\"ms\":400},{\"type\":\"eval\",\"script\":\"document.title\"}]." },
+          question: { type: Type.STRING, description: "Specific visual or UI verification question." },
+          visual_check: { type: Type.BOOLEAN, description: "Default true. Set false to check only DOM/console errors without screenshot vision call." },
+          viewport_width: { type: Type.INTEGER, description: "Optional viewport width (default 1280)." },
+          viewport_height: { type: Type.INTEGER, description: "Optional viewport height (default 800)." }
+        },
+        required: ["url"]
+      }
+    },
+    {
+      name: "manage_background_process",
+      description: "Start, monitor logs/status of, list, or stop long-running background commands such as dev servers (Vite, Express, Python http.server) for testing.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: { type: Type.STRING, enum: ["start", "list", "logs", "status", "stop"], description: "Lifecycle action." },
+          command: { type: Type.STRING, description: "Shell command to launch (required for start)." },
+          cwd: { type: Type.STRING, description: "Optional working directory for start." },
+          label: { type: Type.STRING, description: "Short readable name for start." },
+          proc_id: { type: Type.STRING, description: "Process ID returned by start (required for logs/status/stop)." },
+          wait_ms: { type: Type.INTEGER, description: "Optional initial wait ms (300-5000, default 1500) before returning startup logs." }
+        },
+        required: ["action"]
       }
     },
     {
@@ -535,6 +1039,7 @@ export function enqueueSlot3EngineerJob(params: {
   goal: string;
   mode?: "deep" | "fast";
   targetDir?: string;
+  continueJobId?: string;
   apiKey: string;
   appRoot: string;
   getMcpTools?: () => any[];
@@ -543,11 +1048,15 @@ export function enqueueSlot3EngineerJob(params: {
   logError: (msg: string) => void;
   onFinished: (job: Slot3JobRecord) => void;
 }): Slot3JobRecord {
+  const priorJob = params.continueJobId ? getSlot3Job(params.continueJobId) : undefined;
+  const phase = priorJob ? (priorJob.phase || 1) + 1 : 1;
   const job: Slot3JobRecord = {
     jobId: `s3_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     goal: String(params.goal || "").trim(),
     mode: params.mode === "fast" ? "fast" : "deep",
     status: "running",
+    phase,
+    ...(priorJob ? { parentJobId: priorJob.jobId } : {}),
     startedAt: new Date().toISOString(),
     steps: []
   };
@@ -555,7 +1064,7 @@ export function enqueueSlot3EngineerJob(params: {
   if (slot3Jobs.length > 25) slot3Jobs.shift();
 
   slot3Queue = slot3Queue
-    .then(() => runSlot3JobInternal(job, params))
+    .then(() => runSlot3JobInternal(job, params, priorJob))
     .catch((err: any) => {
       job.status = "failed";
       job.error = err?.message || String(err);
@@ -573,6 +1082,7 @@ async function runSlot3JobInternal(
     goal: string;
     mode?: "deep" | "fast";
     targetDir?: string;
+    continueJobId?: string;
     apiKey: string;
     appRoot: string;
     getMcpTools?: () => any[];
@@ -580,9 +1090,10 @@ async function runSlot3JobInternal(
     logTrace: (event: string, data?: Record<string, any>) => void;
     logError: (msg: string) => void;
     onFinished: (job: Slot3JobRecord) => void;
-  }
+  },
+  priorJob?: Slot3JobRecord
 ): Promise<void> {
-  params.logTrace("SLOT3_JOB_STARTED", { jobId: job.jobId, mode: job.mode, goal: job.goal.slice(0, 120) });
+  params.logTrace("SLOT3_JOB_STARTED", { jobId: job.jobId, mode: job.mode, phase: job.phase || 1, parentJobId: priorJob?.jobId, goal: job.goal.slice(0, 120) });
   const priorLearnings = await dbSearchAgentLearnings(job.goal, 5).catch(() => []);
   const recentLearnings = priorLearnings.length > 0 ? priorLearnings : await dbGetRecentAgentLearnings(4).catch(() => []);
   const learningsBlock = recentLearnings.length > 0
@@ -591,7 +1102,9 @@ async function runSlot3JobInternal(
         .join("\n")
     : "(No prior learnings recorded yet.)";
 
-  const workingDir = params.targetDir ? resolvePathAgainstRoot(params.targetDir, params.appRoot) : params.appRoot;
+  const workingDir = params.targetDir
+    ? resolvePathAgainstRoot(params.targetDir, params.appRoot)
+    : (priorJob?.checkpoint?.workingDir || params.appRoot);
   const systemInstruction = [
     "You are MEERA's Slot 3 Autonomous Engineering, Forensics & Self-Learning Agent (on-demand only).",
     `MEERA Project Root: ${params.appRoot}`,
@@ -604,8 +1117,10 @@ async function runSlot3JobInternal(
     "3. GIT & FILE FORENSICS: Use trace_git_changes or execute_command (`git log --stat`, `git log --diff-filter=D --summary`, PowerShell Recycle Bin inspect) to trace why code changed or when files were deleted.",
     "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
     "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file, edit_file, npm install/build/test directly, and ALWAYS run a verification command before claiming done.",
+    "   - UI & WEB VERIFICATION: When building or debugging a web UI/app, use `manage_background_process` (for servers) + `inspect_web_ui` (Puppeteer click/console/visual screenshot QA) and `inspect_media` (for visual inspection of images, PDFs, audio) before finishing!",
+    "   - Stop any temporary background servers you started once verification finishes (`manage_background_process(action='stop', ...)`), unless the user asked to leave it running.",
     "   - MEERA's OWN source code (server/, renderer/, WhatsApp_MCP_New/, electron/, package.json): NEVER directly edit or overwrite! Read-only inspect, verify exact target snippets, then call `propose_meera_update(title, why, plan, edits_json)` so Sourabh can approve cleanly.",
-    "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
+    "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, rg, ast-grep, gh, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
     "6. SELF-LEARNING: Check prior learnings below first; after solving a non-trivial bug, finding a deleted file pattern, or verifying a new workflow, call `save_learning(...)` once.",
     "7. STRICT HONESTY: State ONLY file paths, symbols, git commits, and command outputs directly observed in tool outputs.",
     "",
@@ -619,8 +1134,22 @@ async function runSlot3JobInternal(
   });
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
   const tools = buildSlot3ToolDeclarations();
-  const contents: any[] = [{ role: "user", parts: [{ text: job.goal }] }];
+  const initialUserPrompt = priorJob?.checkpoint
+    ? [
+        `[CONTINUATION PHASE ${job.phase} FROM CHECKPOINT job_id=${priorJob.jobId}]`,
+        `Original Goal: ${priorJob.goal}`,
+        `Continuation Request: ${job.goal}`,
+        `Working Directory: ${priorJob.checkpoint.workingDir}`,
+        `Files Previously Touched: ${priorJob.checkpoint.filesTouched.join(", ") || "none"}`,
+        `Previous Recent Steps: ${priorJob.checkpoint.completedSteps.slice(-10).join(" -> ") || "none"}`,
+        `Checkpoint State & Remaining Work:\n${priorJob.checkpoint.remainingWork}`,
+        "",
+        "Resume seamlessly from this checkpoint without repeating already-finished work."
+      ].join("\n")
+    : job.goal;
+  const contents: any[] = [{ role: "user", parts: [{ text: initialUserPrompt }] }];
   const MAX_ROUNDS = 14;
+  const filesTouched = new Set<string>(priorJob?.checkpoint?.filesTouched || []);
 
   let finalReply = "";
   for (let round = 0; round < MAX_ROUNDS; round++) {
@@ -734,7 +1263,30 @@ async function runSlot3JobInternal(
               files: validation.normalized.map((e) => e.path),
               note: "Staged for user confirmation. Ask Sourabh before applying."
             };
+            for (const f of validation.normalized) filesTouched.add(f.path);
           }
+        } else if (tName === "inspect_media") {
+          const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
+          output = await inspectMediaWithGemini(ai, models, mediaPath, String(tArgs.question || ""));
+        } else if (tName === "inspect_web_ui") {
+          output = await inspectWebUiWithPuppeteer(ai, models, {
+            url: String(tArgs.url || ""),
+            appRoot: workingDir,
+            actionsJson: typeof tArgs.actions_json === "string" ? tArgs.actions_json : undefined,
+            question: typeof tArgs.question === "string" ? tArgs.question : undefined,
+            visualCheck: tArgs.visual_check !== false,
+            viewportWidth: tArgs.viewport_width ? Number(tArgs.viewport_width) : undefined,
+            viewportHeight: tArgs.viewport_height ? Number(tArgs.viewport_height) : undefined
+          });
+        } else if (tName === "manage_background_process") {
+          output = await manageBackgroundProcess({
+            action: String(tArgs.action || "list"),
+            command: typeof tArgs.command === "string" ? tArgs.command : undefined,
+            cwd: typeof tArgs.cwd === "string" ? tArgs.cwd : undefined,
+            label: typeof tArgs.label === "string" ? tArgs.label : undefined,
+            proc_id: typeof tArgs.proc_id === "string" ? tArgs.proc_id : undefined,
+            wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
+          }, workingDir);
         } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
           if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
             output = {
@@ -753,6 +1305,9 @@ async function runSlot3JobInternal(
             };
           } else {
             output = await executeDesktopTool(tName, tArgs);
+            if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && tArgs.path && !output?.error) {
+              filesTouched.add(String(tArgs.path));
+            }
           }
         } else {
           output = { ok: false, error: `Tool '${tName}' is not available in Slot 3 Engineer.` };
@@ -773,9 +1328,29 @@ async function runSlot3JobInternal(
   }
 
   if (!finalReply) {
-    finalReply = job.proposalId
-      ? `Slot 3 staged MEERA update proposal ${job.proposalId} and is awaiting Sourabh's approval.`
-      : "Slot 3 reached step limit before producing a final summary.";
+    if (job.proposalId) {
+      finalReply = `Slot 3 staged MEERA update proposal ${job.proposalId} and is awaiting Sourabh's approval.`;
+    } else {
+      let checkpointSummary = `Completed ${job.steps.length} step(s) in phase ${job.phase || 1}; step limit reached cleanly.`;
+      try {
+        const synth = await generateTextNoToolsWithFallback(
+          ai,
+          models,
+          [...contents, { role: "user", parts: [{ text: "Step limit reached. Provide a crisp 2-part checkpoint summary: COMPLETED (verified work so far) and REMAINING_NEXT_STEPS (exact steps left to finish)." }] }],
+          "Summarize progress accurately without making new tool calls."
+        );
+        if (synth.text) checkpointSummary = synth.text.slice(0, 1200);
+      } catch {}
+      job.checkpoint = {
+        workingDir,
+        phase: job.phase || 1,
+        completedSteps: job.steps.slice(-20),
+        filesTouched: Array.from(filesTouched),
+        remainingWork: checkpointSummary
+      };
+      job.status = "paused_checkpoint";
+      finalReply = `Phase ${job.phase || 1} reached the 14-step checkpoint safely. ${checkpointSummary}`;
+    }
   }
 
   if (job.status === "running") {
@@ -783,6 +1358,6 @@ async function runSlot3JobInternal(
   }
   job.summary = finalReply.slice(0, 1500);
   job.finishedAt = new Date().toISOString();
-  params.logTrace("SLOT3_JOB_FINISHED", { jobId: job.jobId, status: job.status, proposalId: job.proposalId, steps: job.steps.length });
+  params.logTrace("SLOT3_JOB_FINISHED", { jobId: job.jobId, status: job.status, phase: job.phase || 1, proposalId: job.proposalId, steps: job.steps.length });
   params.onFinished(job);
 }
