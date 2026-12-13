@@ -112,6 +112,7 @@ export interface BenFailoverContext {
 
 const keyModelCooldowns = new Map<string, number>();
 const aiClientsByKey = new Map<string, GoogleGenAI>();
+let globalBenKeyCursor = 0;
 
 function getKeyCooldownId(apiKey: string): string {
   return crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
@@ -129,12 +130,25 @@ function getBenAiClient(apiKey: string): GoogleGenAI {
   return client;
 }
 
-function classifyBenApiError(err: any): "quota" | "auth" | "model_not_found" | "other" {
+type BenErrorKind = "rpd_quota" | "rpm_quota" | "transient" | "auth" | "model_not_found" | "other";
+
+function classifyBenApiError(err: any): BenErrorKind {
   const msg = String(err?.message || err || "");
-  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests/i.test(msg)) return "quota";
+  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily/i.test(msg)) return "rpd_quota";
+  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|PerMinute/i.test(msg)) return "rpm_quota";
   if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
   if (/404|not found|is not supported/i.test(msg)) return "model_not_found";
+  if (/\b500\b|\b502\b|\b503\b|\b504\b|UNAVAILABLE|INTERNAL|overloaded|high demand|fetch failed|ECONNRESET|ETIMEDOUT|timeout/i.test(msg)) {
+    return "transient";
+  }
   return "other";
+}
+
+function getCooldownDurationMs(kind: BenErrorKind): number {
+  if (kind === "rpd_quota" || kind === "auth") return 30 * 60 * 1000;
+  if (kind === "rpm_quota") return 65 * 1000;
+  if (kind === "transient") return 15 * 1000;
+  return 0;
 }
 
 async function callBenGeminiWithFailover(params: {
@@ -202,14 +216,30 @@ async function callBenGeminiWithFailover(params: {
           lastErr = err;
           const kind = classifyBenApiError(err);
           const msg = String(err?.message || err);
+          const cooldownMs = getCooldownDurationMs(kind);
           if (kind === "auth") {
-            keyModelCooldowns.set(authCdKey, Date.now() + 30 * 60 * 1000);
-          } else if (kind === "quota") {
-            keyModelCooldowns.set(cdKey, Date.now() + 15 * 60 * 1000);
+            keyModelCooldowns.set(authCdKey, Date.now() + cooldownMs);
+          } else if (cooldownMs > 0) {
+            keyModelCooldowns.set(cdKey, Date.now() + cooldownMs);
           } else if (kind === "model_not_found") {
             modelUnavailableEverywhere = true;
+            params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
+              slot: slotNum,
+              model,
+              reason: kind,
+              keyMask: mask,
+              error: msg.slice(0, 140)
+            });
             break;
           }
+          params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
+            slot: slotNum,
+            model,
+            reason: kind,
+            cooldownSec: Math.round(cooldownMs / 1000),
+            keyMask: mask,
+            error: msg.slice(0, 140)
+          });
           console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating...`);
         }
       }
@@ -1622,14 +1652,13 @@ async function runSlot3JobInternal(
     `Default Working Directory: ${workingDir}`,
     `MEERA Data/Logs Dir: ${DATA_DIR}`,
     "",
-    "CORE WORKFLOW RULES (EFFICIENT & ACCURATE):",
+    "CORE WORKFLOW RULES (FAST, HIGH-QUALITY & QUOTA-WISE):",
     "1. LOCATE BEFORE READING: Use search_codebase / list_folder / search_files / trace_git_changes FIRST. Read files in tight line ranges (start_line, end_line <= 150 lines) instead of dumping whole files.",
-    "2. BATCH TOOL CALLS: Call multiple read/search tools together in one turn when independent to conserve quota.",
-    "3. GIT & FILE FORENSICS: Use trace_git_changes or execute_command (`git log --stat`, `git log --diff-filter=D --summary`, PowerShell Recycle Bin inspect) to trace why code changed or when files were deleted.",
+    "2. BATCH INDEPENDENT CALLS IN 1 TURN: Emit multiple independent read_file, search, or write_file calls together in ONE turn (e.g. write index.html + styles.css + app.js together in 1 turn!) — independent calls execute in parallel, keeping quality complete while avoiding unnecessary round-trips and 14-step pauses.",
+    "3. GIT & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git log --stat`, `git log --diff-filter=D --summary`) to trace code changes or recover deleted files.",
     "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
-    "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file, edit_file, npm install/build/test directly, and ALWAYS run a verification command before claiming done.",
-    "   - UI & WEB VERIFICATION: When building or debugging a web UI/app, use `manage_background_process` (for servers) + `inspect_web_ui` (Puppeteer click/console/visual screenshot QA) and `inspect_media` (for visual inspection of images, PDFs, audio) before finishing!",
-    "   - Stop any temporary background servers you started once verification finishes (`manage_background_process(action='stop', ...)`), unless the user asked to leave it running.",
+    "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file complete production-ready code cleanly, verify with a real execution check, and stop temporary background servers when done.",
+    "   - UI & WEB VERIFICATION: When verifying a web UI/app, batch actions into 1 `inspect_web_ui` call (`visual_check=true` on the final UI verification pass, `visual_check=false` on intermediate script checks) so layout quality is checked visually without wasting extra vision calls.",
     "   - MEERA's OWN source code (server/, renderer/, WhatsApp_MCP_New/, electron/, package.json): NEVER directly edit or overwrite! Read-only inspect, verify exact target snippets, then call `propose_meera_update(title, why, plan, edits_json)` so Sourabh can approve cleanly.",
     "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, rg, ast-grep, gh, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
     "6. SELF-LEARNING: Check prior learnings below first; after solving a non-trivial bug, finding a deleted file pattern, or verifying a new workflow, call `save_learning(...)` once.",
@@ -1646,10 +1675,11 @@ async function runSlot3JobInternal(
         .filter(Boolean)
     )
   );
+  const startKeyIndex = keyPoolList.length > 0 ? (globalBenKeyCursor++ % keyPoolList.length) : 0;
   const failoverCtx: BenFailoverContext = {
     apiKeys: keyPoolList,
     baseSlotNumber: params.baseSlotNumber || 3,
-    activeKeyIndex: 0,
+    activeKeyIndex: startKeyIndex,
     logTrace: params.logTrace
   };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
@@ -1671,91 +1701,71 @@ async function runSlot3JobInternal(
   const MAX_ROUNDS = 14;
   const filesTouched = new Set<string>(priorJob?.checkpoint?.filesTouched || []);
 
-  let finalReply = "";
-  for (let round = 0; round < MAX_ROUNDS; round++) {
-    const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
-    const candidateContent = res?.candidates?.[0]?.content;
-    if (candidateContent) contents.push(candidateContent);
+  const SEQUENTIAL_STATEFUL_TOOLS = new Set(["inspect_web_ui", "manage_background_process", "propose_meera_update", "recover_recycle_bin", "execute_command", "execute_powershell_script"]);
+  const executeSingleToolCall = async (fc: any): Promise<any> => {
+    const tName = String(fc?.name || "");
+    const tArgs: Record<string, any> = (fc?.args && typeof fc.args === "object") ? fc.args : {};
+    job.steps.push(`${tName}(${JSON.stringify(tArgs).slice(0, 120)})`);
+    let output: any;
 
-    const fnCalls = Array.isArray(res?.functionCalls) && res.functionCalls.length > 0
-      ? res.functionCalls
-      : (candidateContent?.parts || []).filter((p: any) => p?.functionCall).map((p: any) => p.functionCall);
-
-    if (!fnCalls || fnCalls.length === 0) {
-      finalReply = String(res?.text || "").trim() || `Ben completed task using ${modelUsed}.`;
-      break;
-    }
-
-    const toolResponseParts: any[] = [];
-    for (const fc of fnCalls) {
-      const tName = String(fc?.name || "");
-      const tArgs: Record<string, any> = (fc?.args && typeof fc.args === "object") ? fc.args : {};
-      job.steps.push(`${tName}(${JSON.stringify(tArgs).slice(0, 120)})`);
-      let output: any;
-
-      try {
-        if (tName === "discover_pc_tools") {
-          const discovered = await discoverInstalledPcTools();
-          let extraCheck: any = undefined;
-          const extra = String(tArgs.extra_query || "").trim();
-          if (extra && /^[a-z0-9_.\-]+$/i.test(extra)) {
-            const cmdRes = await runCommandChecked(process.platform === "win32" ? "where.exe" : "which", [extra], params.appRoot, 2500);
-            extraCheck = { query: extra, found: cmdRes.ok, path: cmdRes.ok ? cmdRes.out.split(/\r?\n/)[0] : "" };
+    try {
+      if (tName === "discover_pc_tools") {
+        const discovered = await discoverInstalledPcTools();
+        let extraCheck: any = undefined;
+        const extra = String(tArgs.extra_query || "").trim();
+        if (extra && /^[a-z0-9_.\-]+$/i.test(extra)) {
+          const cmdRes = await runCommandChecked(process.platform === "win32" ? "where.exe" : "which", [extra], params.appRoot, 2500);
+          extraCheck = { query: extra, found: cmdRes.ok, path: cmdRes.ok ? cmdRes.out.split(/\r?\n/)[0] : "" };
+        }
+        output = {
+          ok: true,
+          installed: discovered.installed,
+          not_installed: discovered.missing,
+          ...(extraCheck ? { extra_check: extraCheck } : {})
+        };
+      } else if (tName === "fetch_web_page") {
+        output = await fetchPublicWebPage(String(tArgs.url || ""), Number(tArgs.max_chars || 10000));
+      } else if (tName === "invoke_mcp_tool") {
+        const allMcp = (params.getMcpTools ? params.getMcpTools() : []).filter(
+          (t: any) => !String(t?.name || "").startsWith("mcp_whatsapp_")
+        );
+        const q = String(tArgs.query || "").trim().toLowerCase();
+        const targetTool = String(tArgs.tool_name || "").trim();
+        if (!targetTool) {
+          const matches = allMcp
+            .filter((t: any) => !q || String(t.name || "").toLowerCase().includes(q) || String(t.description || "").toLowerCase().includes(q))
+            .slice(0, 12)
+            .map((t: any) => ({ name: t.name, description: String(t.description || "").slice(0, 160), schema: compactSchemaNode(t.inputSchema) }));
+          output = { ok: true, total_available: allMcp.length, matches };
+        } else if (targetTool.startsWith("mcp_whatsapp_") || targetTool.startsWith("telegram_")) {
+          output = { ok: false, error: "WhatsApp/Telegram messaging tools are handled by Meera/Qwen, not Ben." };
+        } else if (!params.callMcpTool) {
+          output = { ok: false, error: "MCP execution bridge is unavailable in this context." };
+        } else {
+          let parsedArgs: Record<string, any> = {};
+          if (typeof tArgs.arguments_json === "string" && tArgs.arguments_json.trim()) {
+            parsedArgs = JSON.parse(tArgs.arguments_json);
           }
-          output = {
-            ok: true,
-            installed: discovered.installed,
-            not_installed: discovered.missing,
-            ...(extraCheck ? { extra_check: extraCheck } : {})
-          };
-        } else if (tName === "fetch_web_page") {
-          output = await fetchPublicWebPage(String(tArgs.url || ""), Number(tArgs.max_chars || 10000));
-        } else if (tName === "invoke_mcp_tool") {
-          const allMcp = (params.getMcpTools ? params.getMcpTools() : []).filter(
-            (t: any) => !String(t?.name || "").startsWith("mcp_whatsapp_")
-          );
-          const q = String(tArgs.query || "").trim().toLowerCase();
-          const targetTool = String(tArgs.tool_name || "").trim();
-          if (!targetTool) {
-            const matches = allMcp
-              .filter((t: any) => !q || String(t.name || "").toLowerCase().includes(q) || String(t.description || "").toLowerCase().includes(q))
-              .slice(0, 12)
-              .map((t: any) => ({ name: t.name, description: String(t.description || "").slice(0, 160), schema: compactSchemaNode(t.inputSchema) }));
-            output = { ok: true, total_available: allMcp.length, matches };
-          } else if (targetTool.startsWith("mcp_whatsapp_") || targetTool.startsWith("telegram_")) {
-            output = { ok: false, error: "WhatsApp/Telegram messaging tools are handled by Meera/Qwen, not Ben." };
-          } else if (!params.callMcpTool) {
-            output = { ok: false, error: "MCP execution bridge is unavailable in this context." };
-          } else {
-            let parsedArgs: Record<string, any> = {};
-            if (typeof tArgs.arguments_json === "string" && tArgs.arguments_json.trim()) {
-              parsedArgs = JSON.parse(tArgs.arguments_json);
-            }
-            const resMcp = await params.callMcpTool(targetTool, parsedArgs);
-            output = resMcp?.enriched ?? resMcp;
-          }
-        } else if (tName === "recall_learnings") {
-          const items = await dbSearchAgentLearnings(String(tArgs.query || ""), 8);
-          output = { ok: true, learnings: items };
-        } else if (tName === "save_learning") {
-          const saved = await dbInsertAgentLearning({
-            topic: String(tArgs.topic || "general"),
-            problem: String(tArgs.problem || ""),
-            root_cause: String(tArgs.root_cause || ""),
-            solution_pattern: String(tArgs.solution_pattern || ""),
-            verified_cmd: String(tArgs.verified_cmd || ""),
-            files_touched: String(tArgs.files_touched || "")
-          });
-          output = { ok: true, id: saved.id };
-        } else if (tName === "propose_meera_update") {
-          let parsedEdits: Slot3StagedEdit[];
-          try {
-            parsedEdits = typeof tArgs.edits_json === "string" ? JSON.parse(tArgs.edits_json) : tArgs.edits_json;
-          } catch {
-            output = { ok: false, error: "Invalid JSON in edits_json." };
-            toolResponseParts.push({ functionResponse: { name: tName, response: { output } } });
-            continue;
-          }
+          const resMcp = await params.callMcpTool(targetTool, parsedArgs);
+          output = resMcp?.enriched ?? resMcp;
+        }
+      } else if (tName === "recall_learnings") {
+        const items = await dbSearchAgentLearnings(String(tArgs.query || ""), 8);
+        output = { ok: true, learnings: items };
+      } else if (tName === "save_learning") {
+        const saved = await dbInsertAgentLearning({
+          topic: String(tArgs.topic || "general"),
+          problem: String(tArgs.problem || ""),
+          root_cause: String(tArgs.root_cause || ""),
+          solution_pattern: String(tArgs.solution_pattern || ""),
+          verified_cmd: String(tArgs.verified_cmd || ""),
+          files_touched: String(tArgs.files_touched || "")
+        });
+        output = { ok: true, id: saved.id };
+      } else if (tName === "propose_meera_update") {
+        let parsedEdits: Slot3StagedEdit[];
+        try {
+          parsedEdits = typeof tArgs.edits_json === "string" ? JSON.parse(tArgs.edits_json) : tArgs.edits_json;
           const validation = validateStagedEdits(parsedEdits, params.appRoot);
           if (!validation.ok) {
             output = { ok: false, error: validation.error };
@@ -1785,87 +1795,151 @@ async function runSlot3JobInternal(
             };
             for (const f of validation.normalized) filesTouched.add(f.path);
           }
-        } else if (tName === "inspect_media") {
-          const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
-          output = await inspectMediaWithGemini(failoverCtx, models, mediaPath, String(tArgs.question || ""));
-        } else if (tName === "inspect_web_ui") {
-          output = await inspectWebUiWithPuppeteer(failoverCtx, models, {
-            action: typeof tArgs.action === "string" ? tArgs.action : "one_shot",
-            sessionId: typeof tArgs.session_id === "string" ? tArgs.session_id : undefined,
-            url: typeof tArgs.url === "string" ? tArgs.url : undefined,
-            appRoot: workingDir,
-            actionsJson: typeof tArgs.actions_json === "string" ? tArgs.actions_json : undefined,
-            question: typeof tArgs.question === "string" ? tArgs.question : undefined,
-            visualCheck: tArgs.visual_check !== false,
-            headless: tArgs.headless !== false,
-            useProfile: Boolean(tArgs.use_profile),
-            viewportWidth: tArgs.viewport_width ? Number(tArgs.viewport_width) : undefined,
-            viewportHeight: tArgs.viewport_height ? Number(tArgs.viewport_height) : undefined
-          });
-        } else if (tName === "manage_background_process") {
-          output = await manageBackgroundProcess({
-            action: String(tArgs.action || "list"),
-            command: typeof tArgs.command === "string" ? tArgs.command : undefined,
-            cwd: typeof tArgs.cwd === "string" ? tArgs.cwd : undefined,
-            label: typeof tArgs.label === "string" ? tArgs.label : undefined,
-            proc_id: typeof tArgs.proc_id === "string" ? tArgs.proc_id : undefined,
-            input: typeof tArgs.input === "string" ? tArgs.input : undefined,
-            append_newline: tArgs.append_newline !== false,
-            wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
-          }, workingDir);
-        } else if (tName === "manage_schedules") {
-          output = await manageSchedulesAction({
-            action: String(tArgs.action || "list"),
-            id: typeof tArgs.id === "string" ? tArgs.id : undefined,
-            label: typeof tArgs.label === "string" ? tArgs.label : undefined,
-            cron_expr: typeof tArgs.cron_expr === "string" ? tArgs.cron_expr : undefined,
-            target: typeof tArgs.target === "string" ? tArgs.target : undefined,
-            prompt: typeof tArgs.prompt === "string" ? tArgs.prompt : undefined,
-            max_runs: tArgs.max_runs !== undefined ? Number(tArgs.max_runs) : undefined
-          });
-        } else if (tName === "recover_recycle_bin") {
-          output = await recoverRecycleBinAction({
-            action: String(tArgs.action || "list"),
-            query: typeof tArgs.query === "string" ? tArgs.query : undefined,
-            recycle_id: typeof tArgs.recycle_id === "string" ? tArgs.recycle_id : undefined,
-            restore_to: typeof tArgs.restore_to === "string" ? tArgs.restore_to : undefined,
-            limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
-          }, workingDir);
-        } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
-          if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
-            output = {
-              ok: false,
-              blocked: true,
-              error: `Direct modification to MEERA source file '${tArgs.path}' is blocked. Call propose_meera_update(title, why, plan, edits_json) to stage it for Sourabh's confirmation.`
-            };
-          } else if (
-            (tName === "execute_command" || tName === "execute_powershell_script") &&
-            /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?[^'"]*\\(server|renderer|electron|WhatsApp_MCP_New)\\/i.test(String(tArgs.command || tArgs.script || ""))
-          ) {
-            output = {
-              ok: false,
-              blocked: true,
-              error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead."
-            };
-          } else {
-            output = await executeDesktopTool(tName, tArgs);
-            if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && tArgs.path && !output?.error) {
-              filesTouched.add(String(tArgs.path));
-            }
-          }
+        } catch {
+          output = { ok: false, error: "Invalid JSON in edits_json." };
+        }
+      } else if (tName === "inspect_media") {
+        const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
+        output = await inspectMediaWithGemini(failoverCtx, models, mediaPath, String(tArgs.question || ""));
+      } else if (tName === "inspect_web_ui") {
+        output = await inspectWebUiWithPuppeteer(failoverCtx, models, {
+          action: typeof tArgs.action === "string" ? tArgs.action : "one_shot",
+          sessionId: typeof tArgs.session_id === "string" ? tArgs.session_id : undefined,
+          url: typeof tArgs.url === "string" ? tArgs.url : undefined,
+          appRoot: workingDir,
+          actionsJson: typeof tArgs.actions_json === "string" ? tArgs.actions_json : undefined,
+          question: typeof tArgs.question === "string" ? tArgs.question : undefined,
+          visualCheck: tArgs.visual_check !== false,
+          headless: tArgs.headless !== false,
+          useProfile: Boolean(tArgs.use_profile),
+          viewportWidth: tArgs.viewport_width ? Number(tArgs.viewport_width) : undefined,
+          viewportHeight: tArgs.viewport_height ? Number(tArgs.viewport_height) : undefined
+        });
+      } else if (tName === "manage_background_process") {
+        output = await manageBackgroundProcess({
+          action: String(tArgs.action || "list"),
+          command: typeof tArgs.command === "string" ? tArgs.command : undefined,
+          cwd: typeof tArgs.cwd === "string" ? tArgs.cwd : undefined,
+          label: typeof tArgs.label === "string" ? tArgs.label : undefined,
+          proc_id: typeof tArgs.proc_id === "string" ? tArgs.proc_id : undefined,
+          input: typeof tArgs.input === "string" ? tArgs.input : undefined,
+          append_newline: tArgs.append_newline !== false,
+          wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
+        }, workingDir);
+      } else if (tName === "manage_schedules") {
+        output = await manageSchedulesAction({
+          action: String(tArgs.action || "list"),
+          id: typeof tArgs.id === "string" ? tArgs.id : undefined,
+          label: typeof tArgs.label === "string" ? tArgs.label : undefined,
+          cron_expr: typeof tArgs.cron_expr === "string" ? tArgs.cron_expr : undefined,
+          target: typeof tArgs.target === "string" ? tArgs.target : undefined,
+          prompt: typeof tArgs.prompt === "string" ? tArgs.prompt : undefined,
+          max_runs: tArgs.max_runs !== undefined ? Number(tArgs.max_runs) : undefined
+        });
+      } else if (tName === "recover_recycle_bin") {
+        output = await recoverRecycleBinAction({
+          action: String(tArgs.action || "list"),
+          query: typeof tArgs.query === "string" ? tArgs.query : undefined,
+          recycle_id: typeof tArgs.recycle_id === "string" ? tArgs.recycle_id : undefined,
+          restore_to: typeof tArgs.restore_to === "string" ? tArgs.restore_to : undefined,
+          limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
+        }, workingDir);
+      } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
+        if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
+          output = {
+            ok: false,
+            blocked: true,
+            error: `Direct modification to MEERA source file '${tArgs.path}' is blocked. Call propose_meera_update(title, why, plan, edits_json) to stage it for Sourabh's confirmation.`
+          };
+        } else if (
+          (tName === "execute_command" || tName === "execute_powershell_script") &&
+          /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?[^'"]*\\(server|renderer|electron|WhatsApp_MCP_New)\\/i.test(String(tArgs.command || tArgs.script || ""))
+        ) {
+          output = {
+            ok: false,
+            blocked: true,
+            error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead."
+          };
         } else {
-          output = { ok: false, error: `Tool '${tName}' is not available in Ben Engineer.` };
+          output = await executeDesktopTool(tName, tArgs);
+          if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && tArgs.path && !output?.error) {
+            filesTouched.add(String(tArgs.path));
+          }
         }
-      } catch (toolErr: any) {
-        output = { ok: false, error: toolErr?.message || String(toolErr) };
+      } else {
+        output = { ok: false, error: `Tool '${tName}' is not available in Ben Engineer.` };
       }
+    } catch (toolErr: any) {
+      output = { ok: false, error: toolErr?.message || String(toolErr) };
+    }
 
-      toolResponseParts.push({
-        functionResponse: {
-          name: tName,
-          response: { output }
+    return {
+      functionResponse: {
+        name: tName,
+        response: { output }
+      }
+    };
+  };
+
+  let finalReply = "";
+  for (let round = 0; round < MAX_ROUNDS; round++) {
+    const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
+    const candidateContent = res?.candidates?.[0]?.content;
+    if (candidateContent) contents.push(candidateContent);
+
+    const fnCalls = Array.isArray(res?.functionCalls) && res.functionCalls.length > 0
+      ? res.functionCalls
+      : (candidateContent?.parts || []).filter((p: any) => p?.functionCall).map((p: any) => p.functionCall);
+
+    if (!fnCalls || fnCalls.length === 0) {
+      finalReply = String(res?.text || "").trim() || `Ben completed task using ${modelUsed}.`;
+      break;
+    }
+
+    let toolResponseParts: any[];
+    const seenMutatePaths = new Set<string>();
+    let hasWriteCollision = false;
+    for (const fc of fnCalls) {
+      const name = String(fc?.name || "");
+      if (name === "write_file" || name === "edit_file" || name === "append_to_file" || name === "recycle_file") {
+        const pKey = String((fc?.args as any)?.path || "").trim().toLowerCase();
+        if (pKey && seenMutatePaths.has(pKey)) {
+          hasWriteCollision = true;
+          break;
         }
-      });
+        if (pKey) seenMutatePaths.add(pKey);
+      }
+    }
+
+    const canRunInParallel = fnCalls.length > 1 && !hasWriteCollision && fnCalls.every((fc: any) => !SEQUENTIAL_STATEFUL_TOOLS.has(String(fc?.name || "")));
+    if (canRunInParallel) {
+      toolResponseParts = await Promise.all(fnCalls.map((fc: any) => executeSingleToolCall(fc)));
+    } else {
+      // Run non-stateful/independent calls concurrently first, while preserving exact response index order.
+      toolResponseParts = new Array(fnCalls.length);
+      const parallelIndices: number[] = [];
+      const sequentialIndices: number[] = [];
+      for (let idx = 0; idx < fnCalls.length; idx++) {
+        const nm = String(fnCalls[idx]?.name || "");
+        if (!hasWriteCollision && !SEQUENTIAL_STATEFUL_TOOLS.has(nm)) {
+          parallelIndices.push(idx);
+        } else {
+          sequentialIndices.push(idx);
+        }
+      }
+      if (parallelIndices.length > 1) {
+        const parallelResults = await Promise.all(parallelIndices.map((idx) => executeSingleToolCall(fnCalls[idx])));
+        for (let i = 0; i < parallelIndices.length; i++) {
+          toolResponseParts[parallelIndices[i]] = parallelResults[i];
+        }
+        for (const idx of sequentialIndices) {
+          toolResponseParts[idx] = await executeSingleToolCall(fnCalls[idx]);
+        }
+      } else {
+        for (let idx = 0; idx < fnCalls.length; idx++) {
+          toolResponseParts[idx] = await executeSingleToolCall(fnCalls[idx]);
+        }
+      }
     }
 
     contents.push({ role: "user", parts: toolResponseParts });
