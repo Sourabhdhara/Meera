@@ -2238,12 +2238,20 @@ async function startServer() {
         }
       });
 
+      const SLOT3_PREFERRED_TOOLS = new Set([
+        "write_file", "edit_file", "search_codebase", "trace_git_changes",
+        "inspect_runtime_logs", "execute_command", "execute_powershell_script",
+        "save_automation_script"
+      ]);
       const buildLiveToolSets = () => {
-        const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => ({
-          ...tool,
-          description: truncateSchemaText(tool.description || "", 150),
-          parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
-        }));
+        const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => {
+          const hint = SLOT3_PREFERRED_TOOLS.has(tool.name) ? "[Multi-step/code/debug: prefer run_slot3_engineer] " : "";
+          return {
+            ...tool,
+            description: truncateSchemaText(`${hint}${tool.description || ""}`, 150),
+            parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
+          };
+        });
         const coreRawMcpTools = dynamicMcpTools.filter(isCoreLiveMcpTool);
         const extendedRawMcpTools = dynamicMcpTools.filter((t: any) => !isCoreLiveMcpTool(t));
         const baseGeminiMcpTools = coreRawMcpTools.map((tool: any) => ({
@@ -2505,7 +2513,7 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, visual media/PDF/audio inspection, Puppeteer web UI testing, background server control, multi-step scripts, and checkpoint continuation without blocking voice.",
+                    description: "Background Autonomous Engineer (Slot 3): AUTOMATICALLY use this whenever the user asks to build apps/games/websites, fix bugs, write multi-step scripts, modify MEERA, inspect images/PDFs/audio visually, test a web UI, or check git/error forensics — even if the user does NOT mention Brain 3/Slot 3. Keep 1-step OS actions (open app, quick read, WhatsApp) direct on Brain 1.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
