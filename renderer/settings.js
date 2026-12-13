@@ -387,6 +387,64 @@ async function loadSlot3State() {
       }
     }
 
+    const schedulesBox = document.querySelector('#slot3-schedules-list');
+    if (schedulesBox) {
+      const schedules = Array.isArray(state.schedules) ? state.schedules : [];
+      schedulesBox.textContent = '';
+      if (schedules.length === 0) {
+        schedulesBox.textContent = 'No recurring schedules yet.';
+      } else {
+        for (const sch of schedules) {
+          const row = document.createElement('div');
+          row.className = 'slot3-proposal';
+          const head = document.createElement('strong');
+          head.textContent = `[${sch.enabled ? 'ACTIVE' : 'PAUSED'} · ${sch.target.toUpperCase()}] ${sch.label} (${sch.cron_expr})`;
+          row.appendChild(head);
+
+          const meta = document.createElement('small');
+          meta.textContent = `Runs: ${sch.run_count}${sch.max_runs ? `/${sch.max_runs}` : ''} | Status: ${sch.last_status || 'scheduled'} | Next: ${sch.next_run_at}`;
+          row.appendChild(meta);
+
+          const btns = document.createElement('div');
+          btns.className = 'vault-actions';
+
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'action vault-secondary';
+          toggleBtn.textContent = sch.enabled ? 'Pause' : 'Resume';
+          toggleBtn.addEventListener('click', async () => {
+            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/toggle`, post({}));
+            await loadSlot3State();
+          });
+
+          const runBtn = document.createElement('button');
+          runBtn.type = 'button';
+          runBtn.className = 'action';
+          runBtn.textContent = 'Run Now';
+          runBtn.addEventListener('click', async () => {
+            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/run`, post({}));
+            showFeedback(`Triggered schedule "${sch.label}".`);
+            await loadSlot3State();
+          });
+
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'action vault-secondary';
+          delBtn.textContent = 'Delete';
+          delBtn.addEventListener('click', async () => {
+            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}`, { method: 'DELETE' });
+            await loadSlot3State();
+          });
+
+          btns.appendChild(toggleBtn);
+          btns.appendChild(runBtn);
+          btns.appendChild(delBtn);
+          row.appendChild(btns);
+          schedulesBox.appendChild(row);
+        }
+      }
+    }
+
     const jobs = Array.isArray(state.jobs) ? state.jobs : [];
     const learnings = Array.isArray(state.learnings) ? state.learnings : [];
     const lines = [];

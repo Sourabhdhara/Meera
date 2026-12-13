@@ -18,6 +18,7 @@ import {
   dbUpsertAgentProposal
 } from "./server_db";
 import { DATA_DIR } from "./server_paths";
+import { manageSchedulesAction } from "./cron_scheduler";
 
 const execFileAsync = promisify(execFile);
 
@@ -179,29 +180,47 @@ function isBlockedMetadataHost(hostname: string): boolean {
   return h === "169.254.169.254" || h === "metadata.google.internal" || h.startsWith("169.254.");
 }
 
-async function inspectWebUiWithPuppeteer(
-  ai: GoogleGenAI,
-  models: string[],
-  params: {
-    url: string;
-    appRoot: string;
-    actionsJson?: string;
-    question?: string;
-    visualCheck?: boolean;
-    viewportWidth?: number;
-    viewportHeight?: number;
+interface BrowserSessionEntry {
+  sessionId: string;
+  browser: Awaited<ReturnType<typeof puppeteer.launch>>;
+  page: any;
+  consoleErrors: string[];
+  pageErrors: string[];
+  requestFailures: string[];
+  headless: boolean;
+  lastUsedAt: number;
+}
+
+const browserSessions = new Map<string, BrowserSessionEntry>();
+const BROWSER_SESSION_IDLE_MS = 10 * 60 * 1000;
+let browserExitHookRegistered = false;
+
+function registerBrowserExitHook() {
+  if (browserExitHookRegistered) return;
+  browserExitHookRegistered = true;
+  process.once("exit", () => {
+    for (const s of browserSessions.values()) {
+      try { s.browser.close().catch(() => {}); } catch {}
+    }
+    browserSessions.clear();
+  });
+}
+
+async function pruneIdleBrowserSessions() {
+  const now = Date.now();
+  for (const [id, entry] of browserSessions.entries()) {
+    if (now - entry.lastUsedAt > BROWSER_SESSION_IDLE_MS) {
+      await entry.browser.close().catch(() => {});
+      browserSessions.delete(id);
+    }
   }
-): Promise<any> {
-  const exe = findLocalBrowserExecutable();
-  if (!exe) {
-    return { ok: false, error: "No local Chrome/Edge executable found for Puppeteer." };
-  }
-  let targetUrl = String(params.url || "").trim();
-  if (!targetUrl) {
-    return { ok: false, error: "url (or local .html file path) is required." };
-  }
+}
+
+function resolveBrowserTargetUrl(rawUrl: string, appRoot: string): { ok: true; url: string } | { ok: false; error: string } {
+  let targetUrl = String(rawUrl || "").trim();
+  if (!targetUrl) return { ok: false, error: "url (or local .html file path) is required." };
   if (!/^(https?|file):\/\//i.test(targetUrl)) {
-    const absLocal = resolvePathAgainstRoot(targetUrl, params.appRoot);
+    const absLocal = resolvePathAgainstRoot(targetUrl, appRoot);
     if (!fs.existsSync(absLocal)) {
       return { ok: false, error: `Local HTML file not found: ${absLocal}` };
     }
@@ -219,148 +238,284 @@ async function inspectWebUiWithPuppeteer(
   if (parsed.protocol !== "file:" && isBlockedMetadataHost(parsed.hostname)) {
     return { ok: false, error: "Blocked metadata host." };
   }
+  return { ok: true, url: targetUrl };
+}
+
+async function inspectBrowserPageState(
+  ai: GoogleGenAI,
+  models: string[],
+  page: any,
+  logs: { consoleErrors: string[]; pageErrors: string[]; requestFailures: string[] },
+  opts: {
+    actionsJson?: string;
+    question?: string;
+    visualCheck?: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
+    navigateUrl?: string;
+  }
+): Promise<any> {
+  const width = Math.min(Math.max(Number(opts.viewportWidth) || 1280, 320), 1920);
+  const height = Math.min(Math.max(Number(opts.viewportHeight) || 800, 320), 1200);
+  await page.setViewport({ width, height });
+
+  if (opts.navigateUrl) {
+    await page.goto(opts.navigateUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
+    await new Promise((r) => setTimeout(r, 450));
+  }
 
   let parsedActions: Array<{ type: string; selector?: string; text?: string; ms?: number; script?: string }> = [];
-  if (params.actionsJson && params.actionsJson.trim()) {
+  if (opts.actionsJson && opts.actionsJson.trim()) {
     try {
-      const raw = JSON.parse(params.actionsJson);
+      const raw = JSON.parse(opts.actionsJson);
       if (Array.isArray(raw)) parsedActions = raw.slice(0, 20);
     } catch {
       return { ok: false, error: "Invalid JSON in actions_json." };
     }
   }
 
-  const width = Math.min(Math.max(Number(params.viewportWidth) || 1280, 320), 1920);
-  const height = Math.min(Math.max(Number(params.viewportHeight) || 800, 320), 1200);
-  const browser = await puppeteer.launch({
-    executablePath: exe,
-    headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+  const actionResults: Array<{ step: number; action: string; ok: boolean; detail?: string }> = [];
+  for (let i = 0; i < parsedActions.length; i++) {
+    const act = parsedActions[i];
+    const actType = String(act?.type || "").toLowerCase();
+    try {
+      if (actType === "click" && act.selector) {
+        await page.waitForSelector(act.selector, { timeout: 4000 });
+        await page.click(act.selector);
+        actionResults.push({ step: i + 1, action: `click(${act.selector})`, ok: true });
+      } else if (actType === "type" && act.selector) {
+        await page.waitForSelector(act.selector, { timeout: 4000 });
+        await page.type(act.selector, String(act.text ?? ""));
+        actionResults.push({ step: i + 1, action: `type(${act.selector})`, ok: true });
+      } else if (actType === "wait") {
+        const waitMs = Math.min(Math.max(Number(act.ms) || 300, 50), 5000);
+        await new Promise((r) => setTimeout(r, waitMs));
+        actionResults.push({ step: i + 1, action: `wait(${waitMs})`, ok: true });
+      } else if (actType === "eval" && act.script) {
+        const evalOut = await page.evaluate((code: string) => {
+          // eslint-disable-next-line no-eval
+          return (0, eval)(code);
+        }, String(act.script));
+        actionResults.push({ step: i + 1, action: "eval", ok: true, detail: JSON.stringify(evalOut ?? null).slice(0, 300) });
+      } else {
+        actionResults.push({ step: i + 1, action: actType || "unknown", ok: false, detail: "Unsupported action or missing selector." });
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    } catch (actErr: any) {
+      actionResults.push({ step: i + 1, action: actType, ok: false, detail: String(actErr?.message || actErr).slice(0, 200) });
+    }
+  }
+
+  const domSnapshot = await page.evaluate(() => {
+    const docEl = document.documentElement;
+    const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2500);
+    const buttons = Array.from(document.querySelectorAll("button, a, input, select, [role='button']"));
+    let zeroSizeInteractive = 0;
+    const interactiveSample = buttons.slice(0, 15).map((el) => {
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle(el);
+      if (style.display !== "none" && style.visibility !== "hidden" && (rect.width === 0 || rect.height === 0)) {
+        zeroSizeInteractive++;
+      }
+      return {
+        tag: el.tagName.toLowerCase(),
+        id: (el as HTMLElement).id || undefined,
+        text: ((el as HTMLElement).innerText || (el as HTMLInputElement).value || "").trim().slice(0, 40)
+      };
+    });
+    return {
+      currentUrl: window.location.href,
+      title: document.title || "",
+      horizontalOverflow: docEl ? docEl.scrollWidth > window.innerWidth + 2 : false,
+      interactiveCount: buttons.length,
+      zeroSizeInteractive,
+      interactiveSample,
+      bodyText
+    };
   });
 
+  const shotsDir = path.join(DATA_DIR, "agent_screenshots");
+  fs.mkdirSync(shotsDir, { recursive: true });
+  try {
+    const existing = fs.readdirSync(shotsDir)
+      .filter((f) => f.endsWith(".png"))
+      .map((f) => ({ f, m: fs.statSync(path.join(shotsDir, f)).mtimeMs }))
+      .sort((a, b) => b.m - a.m);
+    for (const old of existing.slice(24)) {
+      fs.unlinkSync(path.join(shotsDir, old.f));
+    }
+  } catch {}
+  const screenshotPath = path.join(shotsDir, `ui_${Date.now()}.png`);
+  await page.screenshot({ path: screenshotPath, fullPage: false });
+
+  let visualAnalysis: string | undefined;
+  if (opts.visualCheck !== false) {
+    const visPrompt = opts.question?.trim() || "Inspect this rendered web UI screenshot carefully: report visual appearance, layout alignment, overlaps, cut-off controls, contrast/readability, and current UI state.";
+    const visRes = await inspectMediaWithGemini(ai, models, screenshotPath, visPrompt);
+    visualAnalysis = visRes.ok ? visRes.analysis : `Visual inspection error: ${visRes.error}`;
+  }
+
+  return {
+    ok: true,
+    url: domSnapshot.currentUrl,
+    title: domSnapshot.title,
+    console_errors: logs.consoleErrors.slice(-15),
+    page_errors: logs.pageErrors.slice(-15),
+    request_failures: logs.requestFailures.slice(-15),
+    layout_check: {
+      viewport: `${width}x${height}`,
+      horizontal_overflow: domSnapshot.horizontalOverflow,
+      interactive_count: domSnapshot.interactiveCount,
+      zero_size_interactive: domSnapshot.zeroSizeInteractive
+    },
+    interactive_sample: domSnapshot.interactiveSample,
+    action_results: actionResults,
+    visible_text: domSnapshot.bodyText,
+    screenshot_path: screenshotPath,
+    ...(visualAnalysis ? { visual_analysis: visualAnalysis } : {})
+  };
+}
+
+async function inspectWebUiWithPuppeteer(
+  ai: GoogleGenAI,
+  models: string[],
+  params: {
+    action?: string;
+    sessionId?: string;
+    url?: string;
+    appRoot: string;
+    actionsJson?: string;
+    question?: string;
+    visualCheck?: boolean;
+    headless?: boolean;
+    useProfile?: boolean;
+    viewportWidth?: number;
+    viewportHeight?: number;
+  }
+): Promise<any> {
+  registerBrowserExitHook();
+  await pruneIdleBrowserSessions();
+
+  const action = String(params.action || "one_shot").trim().toLowerCase();
+
+  if (action === "list") {
+    return {
+      ok: true,
+      sessions: Array.from(browserSessions.values()).map((s) => ({
+        session_id: s.sessionId,
+        headless: s.headless,
+        url: s.page?.url?.() || "",
+        last_used_at: new Date(s.lastUsedAt).toISOString()
+      }))
+    };
+  }
+
+  if (action === "close") {
+    const sid = String(params.sessionId || "").trim();
+    const entry = browserSessions.get(sid);
+    if (!entry) return { ok: false, error: `Browser session '${sid}' not found.` };
+    await entry.browser.close().catch(() => {});
+    browserSessions.delete(sid);
+    return { ok: true, closed: true, session_id: sid };
+  }
+
+  if (action === "step") {
+    const sid = String(params.sessionId || "").trim();
+    const entry = browserSessions.get(sid);
+    if (!entry) return { ok: false, error: `Browser session '${sid}' not found (it may have timed out or closed).` };
+    entry.lastUsedAt = Date.now();
+    let navigateUrl: string | undefined;
+    if (params.url && params.url.trim()) {
+      const resolved = resolveBrowserTargetUrl(params.url, params.appRoot);
+      if (!resolved.ok) return resolved;
+      navigateUrl = resolved.url;
+    }
+    const report = await inspectBrowserPageState(ai, models, entry.page, entry, {
+      actionsJson: params.actionsJson,
+      question: params.question,
+      visualCheck: params.visualCheck,
+      viewportWidth: params.viewportWidth,
+      viewportHeight: params.viewportHeight,
+      navigateUrl
+    });
+    return { ...report, session_id: sid, session_open: true };
+  }
+
+  const exe = findLocalBrowserExecutable();
+  if (!exe) {
+    return { ok: false, error: "No local Chrome/Edge executable found for Puppeteer." };
+  }
+  const resolved = resolveBrowserTargetUrl(String(params.url || ""), params.appRoot);
+  if (!resolved.ok) return resolved;
+
+  if (action === "open" && browserSessions.size >= 2) {
+    return { ok: false, error: "Max 2 concurrent persistent browser sessions reached. Close an old session_id first." };
+  }
+
+  const launchOpts: any = {
+    executablePath: exe,
+    headless: params.headless !== false,
+    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage"]
+  };
+  if (params.useProfile) {
+    const profileDir = path.join(DATA_DIR, "agent_browser_profile");
+    fs.mkdirSync(profileDir, { recursive: true });
+    launchOpts.userDataDir = profileDir;
+  }
+
+  const browser = await puppeteer.launch(launchOpts);
   const consoleErrors: string[] = [];
   const pageErrors: string[] = [];
   const requestFailures: string[] = [];
-  const actionResults: Array<{ step: number; action: string; ok: boolean; detail?: string }> = [];
 
   try {
-    const page = await browser.newPage();
-    await page.setViewport({ width, height });
-    page.on("console", (msg) => {
+    const pages = await browser.pages();
+    const page = pages[0] || (await browser.newPage());
+    page.on("console", (msg: any) => {
       if (msg.type() === "error") consoleErrors.push(msg.text().slice(0, 300));
     });
-    page.on("pageerror", (err) => {
-      pageErrors.push(String((err as any)?.message || err).slice(0, 300));
+    page.on("pageerror", (err: any) => {
+      pageErrors.push(String(err?.message || err).slice(0, 300));
     });
-    page.on("requestfailed", (req) => {
+    page.on("requestfailed", (req: any) => {
       requestFailures.push(`${req.url()} (${req.failure()?.errorText || "failed"})`.slice(0, 250));
     });
 
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 15000 });
-    await new Promise((r) => setTimeout(r, 450));
-
-    for (let i = 0; i < parsedActions.length; i++) {
-      const act = parsedActions[i];
-      const actType = String(act?.type || "").toLowerCase();
-      try {
-        if (actType === "click" && act.selector) {
-          await page.waitForSelector(act.selector, { timeout: 4000 });
-          await page.click(act.selector);
-          actionResults.push({ step: i + 1, action: `click(${act.selector})`, ok: true });
-        } else if (actType === "type" && act.selector) {
-          await page.waitForSelector(act.selector, { timeout: 4000 });
-          await page.type(act.selector, String(act.text ?? ""));
-          actionResults.push({ step: i + 1, action: `type(${act.selector})`, ok: true });
-        } else if (actType === "wait") {
-          const waitMs = Math.min(Math.max(Number(act.ms) || 300, 50), 5000);
-          await new Promise((r) => setTimeout(r, waitMs));
-          actionResults.push({ step: i + 1, action: `wait(${waitMs})`, ok: true });
-        } else if (actType === "eval" && act.script) {
-          const evalOut = await page.evaluate((code) => {
-            // eslint-disable-next-line no-eval
-            return (0, eval)(code);
-          }, String(act.script));
-          actionResults.push({ step: i + 1, action: "eval", ok: true, detail: JSON.stringify(evalOut ?? null).slice(0, 300) });
-        } else {
-          actionResults.push({ step: i + 1, action: actType || "unknown", ok: false, detail: "Unsupported action or missing selector." });
-        }
-        await new Promise((r) => setTimeout(r, 150));
-      } catch (actErr: any) {
-        actionResults.push({ step: i + 1, action: actType, ok: false, detail: String(actErr?.message || actErr).slice(0, 200) });
+    const report = await inspectBrowserPageState(
+      ai,
+      models,
+      page,
+      { consoleErrors, pageErrors, requestFailures },
+      {
+        actionsJson: params.actionsJson,
+        question: params.question,
+        visualCheck: params.visualCheck,
+        viewportWidth: params.viewportWidth,
+        viewportHeight: params.viewportHeight,
+        navigateUrl: resolved.url
       }
-    }
+    );
 
-    const domSnapshot = await page.evaluate(() => {
-      const docEl = document.documentElement;
-      const bodyText = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 2500);
-      const buttons = Array.from(document.querySelectorAll("button, a, input, select, [role='button']"));
-      let zeroSizeInteractive = 0;
-      const interactiveSample = buttons.slice(0, 15).map((el) => {
-        const rect = el.getBoundingClientRect();
-        const style = window.getComputedStyle(el);
-        if (style.display !== "none" && style.visibility !== "hidden" && (rect.width === 0 || rect.height === 0)) {
-          zeroSizeInteractive++;
-        }
-        return {
-          tag: el.tagName.toLowerCase(),
-          id: (el as HTMLElement).id || undefined,
-          text: ((el as HTMLElement).innerText || (el as HTMLInputElement).value || "").trim().slice(0, 40)
-        };
+    if (action === "open") {
+      const sessionId = `br_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+      browserSessions.set(sessionId, {
+        sessionId,
+        browser,
+        page,
+        consoleErrors,
+        pageErrors,
+        requestFailures,
+        headless: launchOpts.headless,
+        lastUsedAt: Date.now()
       });
-      return {
-        title: document.title || "",
-        horizontalOverflow: docEl ? docEl.scrollWidth > window.innerWidth + 2 : false,
-        scrollWidth: docEl?.scrollWidth || 0,
-        innerWidth: window.innerWidth,
-        interactiveCount: buttons.length,
-        zeroSizeInteractive,
-        interactiveSample,
-        bodyText
-      };
-    });
-
-    const shotsDir = path.join(DATA_DIR, "agent_screenshots");
-    fs.mkdirSync(shotsDir, { recursive: true });
-    try {
-      const existing = fs.readdirSync(shotsDir)
-        .filter((f) => f.endsWith(".png"))
-        .map((f) => ({ f, m: fs.statSync(path.join(shotsDir, f)).mtimeMs }))
-        .sort((a, b) => b.m - a.m);
-      for (const old of existing.slice(24)) {
-        fs.unlinkSync(path.join(shotsDir, old.f));
-      }
-    } catch {}
-    const screenshotPath = path.join(shotsDir, `ui_${Date.now()}.png`);
-    await page.screenshot({ path: screenshotPath, fullPage: false });
-
-    let visualAnalysis: string | undefined;
-    if (params.visualCheck !== false) {
-      const visPrompt = params.question?.trim() || "Inspect this rendered web UI screenshot carefully: report visual appearance, layout alignment, overlaps, cut-off controls, contrast/readability, and current UI state.";
-      const visRes = await inspectMediaWithGemini(ai, models, screenshotPath, visPrompt);
-      visualAnalysis = visRes.ok ? visRes.analysis : `Visual inspection error: ${visRes.error}`;
+      return { ...report, session_id: sessionId, session_open: true };
     }
 
-    return {
-      ok: true,
-      url: targetUrl,
-      title: domSnapshot.title,
-      console_errors: consoleErrors.slice(0, 15),
-      page_errors: pageErrors.slice(0, 15),
-      request_failures: requestFailures.slice(0, 15),
-      layout_check: {
-        viewport: `${width}x${height}`,
-        horizontal_overflow: domSnapshot.horizontalOverflow,
-        interactive_count: domSnapshot.interactiveCount,
-        zero_size_interactive: domSnapshot.zeroSizeInteractive
-      },
-      interactive_sample: domSnapshot.interactiveSample,
-      action_results: actionResults,
-      visible_text: domSnapshot.bodyText,
-      screenshot_path: screenshotPath,
-      ...(visualAnalysis ? { visual_analysis: visualAnalysis } : {})
-    };
-  } finally {
     await browser.close().catch(() => {});
+    return report;
+  } catch (err) {
+    await browser.close().catch(() => {});
+    throw err;
   }
 }
 
@@ -392,7 +547,16 @@ function killProcessTreeSync(pid: number) {
 }
 
 async function manageBackgroundProcess(
-  params: { action: string; command?: string; cwd?: string; label?: string; proc_id?: string; wait_ms?: number },
+  params: {
+    action: string;
+    command?: string;
+    cwd?: string;
+    label?: string;
+    proc_id?: string;
+    input?: string;
+    append_newline?: boolean;
+    wait_ms?: number;
+  },
   appRoot: string
 ): Promise<any> {
   if (!bgExitHookRegistered) {
@@ -431,6 +595,27 @@ async function manageBackgroundProcess(
       alive: entry.alive,
       exit_code: entry.exitCode,
       cwd: entry.cwd,
+      output_tail: entry.output.slice(-4000)
+    };
+  }
+
+  if (action === "send_input") {
+    const entry = bgProcesses.get(String(params.proc_id || "").trim());
+    if (!entry) return { ok: false, error: `Background process '${params.proc_id}' not found.` };
+    if (!entry.alive || !entry.child.stdin || entry.child.stdin.destroyed || !entry.child.stdin.writable) {
+      return { ok: false, error: `Background process '${entry.procId}' is not accepting stdin input (alive=${entry.alive}).` };
+    }
+    const rawInput = String(params.input ?? "");
+    const payload = params.append_newline === false ? rawInput : `${rawInput}\n`;
+    entry.child.stdin.write(payload);
+    const waitMs = Math.min(Math.max(Number(params.wait_ms) || 800, 150), 5000);
+    await new Promise((r) => setTimeout(r, waitMs));
+    return {
+      ok: true,
+      sent: true,
+      proc_id: entry.procId,
+      alive: entry.alive,
+      exit_code: entry.exitCode,
       output_tail: entry.output.slice(-4000)
     };
   }
@@ -479,7 +664,7 @@ async function manageBackgroundProcess(
       return { ok: false, error: `Working directory does not exist: ${workDir}` };
     }
     const procId = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-    const child = spawn(cmdText, [], { cwd: workDir, shell: true, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmdText, [], { cwd: workDir, shell: true, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
 
     const entry: BgProcessEntry = {
       procId,
@@ -792,32 +977,54 @@ function buildSlot3ToolDeclarations() {
     },
     {
       name: "inspect_web_ui",
-      description: "Launch headless Chrome/Edge via Puppeteer to test a web page, localhost server, or local HTML file: checks console/page errors, runs optional clicks/typing/evals, captures a screenshot, and visually evaluates the rendered UI.",
+      description: "Puppeteer Chrome/Edge UI tester. Supports one_shot (open->inspect->close), or stateful multi-turn sessions: open (returns session_id; supports headless=false for manual user login & use_profile=true for saved cookies), step (clicks/types/evals/nav on session_id), list, close.",
       parameters: {
         type: Type.OBJECT,
         properties: {
+          action: { type: Type.STRING, enum: ["one_shot", "open", "step", "list", "close"], description: "Default one_shot. Use open->step->close for multi-turn workflows or manual login handoff." },
+          session_id: { type: Type.STRING, description: "Existing browser session_id for action='step' or 'close'." },
           url: { type: Type.STRING, description: "http://localhost:..., https://..., file:///..., or local .html path." },
-          actions_json: { type: Type.STRING, description: "Optional JSON array of interactions: [{\"type\":\"click\",\"selector\":\"#cell-0\"},{\"type\":\"type\",\"selector\":\"#name\",\"text\":\"hi\"},{\"type\":\"wait\",\"ms\":400},{\"type\":\"eval\",\"script\":\"document.title\"}]." },
+          actions_json: { type: Type.STRING, description: "Optional JSON array: [{\"type\":\"click\",\"selector\":\"#cell-0\"},{\"type\":\"type\",\"selector\":\"#name\",\"text\":\"hi\"},{\"type\":\"wait\",\"ms\":400},{\"type\":\"eval\",\"script\":\"document.title\"}]." },
           question: { type: Type.STRING, description: "Specific visual or UI verification question." },
-          visual_check: { type: Type.BOOLEAN, description: "Default true. Set false to check only DOM/console errors without screenshot vision call." },
+          visual_check: { type: Type.BOOLEAN, description: "Default true. Set false to skip screenshot vision call." },
+          headless: { type: Type.BOOLEAN, description: "Default true. Set false on action='open' when user needs a visible window to sign in manually." },
+          use_profile: { type: Type.BOOLEAN, description: "Default false. Set true on action='open' to persist cookies/sessions in agent_browser_profile." },
           viewport_width: { type: Type.INTEGER, description: "Optional viewport width (default 1280)." },
           viewport_height: { type: Type.INTEGER, description: "Optional viewport height (default 800)." }
-        },
-        required: ["url"]
+        }
       }
     },
     {
       name: "manage_background_process",
-      description: "Start, monitor logs/status of, list, or stop long-running background commands such as dev servers (Vite, Express, Python http.server) for testing.",
+      description: "Start, send interactive stdin input to, monitor logs/status of, list, or stop long-running background commands (dev servers, Python/Node REPLs, interactive CLIs).",
       parameters: {
         type: Type.OBJECT,
         properties: {
-          action: { type: Type.STRING, enum: ["start", "list", "logs", "status", "stop"], description: "Lifecycle action." },
+          action: { type: Type.STRING, enum: ["start", "send_input", "list", "logs", "status", "stop"], description: "Lifecycle action." },
           command: { type: Type.STRING, description: "Shell command to launch (required for start)." },
           cwd: { type: Type.STRING, description: "Optional working directory for start." },
           label: { type: Type.STRING, description: "Short readable name for start." },
-          proc_id: { type: Type.STRING, description: "Process ID returned by start (required for logs/status/stop)." },
-          wait_ms: { type: Type.INTEGER, description: "Optional initial wait ms (300-5000, default 1500) before returning startup logs." }
+          proc_id: { type: Type.STRING, description: "Process ID returned by start (required for send_input/logs/status/stop)." },
+          input: { type: Type.STRING, description: "Text/command line to write to stdin (for send_input)." },
+          append_newline: { type: Type.BOOLEAN, description: "Default true. Appends newline when sending stdin." },
+          wait_ms: { type: Type.INTEGER, description: "Optional wait ms after start/send_input before reading output." }
+        },
+        required: ["action"]
+      }
+    },
+    {
+      name: "manage_schedules",
+      description: "Create, list, pause, resume, or delete persistent recurring cron tasks (min 15-min interval for quota safety). Target='ben' runs autonomous background tasks; target='meera' speaks reminders.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          action: { type: Type.STRING, enum: ["create", "list", "pause", "resume", "delete"], description: "Schedule management action." },
+          id: { type: Type.STRING, description: "Schedule ID (required for pause/resume/delete)." },
+          label: { type: Type.STRING, description: "Short human-readable schedule name (for create)." },
+          cron_expr: { type: Type.STRING, description: "5-field cron expression (e.g. '0 9 * * *' daily 9AM, '*/30 * * * *' every 30 min)." },
+          target: { type: Type.STRING, enum: ["ben", "meera"], description: "Default 'ben' (background autonomous task) or 'meera' (spoken reminder)." },
+          prompt: { type: Type.STRING, description: "Task goal or reminder prompt to execute on each trigger." },
+          max_runs: { type: Type.INTEGER, description: "Optional max executions (0 = unlimited)." }
         },
         required: ["action"]
       }
@@ -1270,11 +1477,15 @@ async function runSlot3JobInternal(
           output = await inspectMediaWithGemini(ai, models, mediaPath, String(tArgs.question || ""));
         } else if (tName === "inspect_web_ui") {
           output = await inspectWebUiWithPuppeteer(ai, models, {
-            url: String(tArgs.url || ""),
+            action: typeof tArgs.action === "string" ? tArgs.action : "one_shot",
+            sessionId: typeof tArgs.session_id === "string" ? tArgs.session_id : undefined,
+            url: typeof tArgs.url === "string" ? tArgs.url : undefined,
             appRoot: workingDir,
             actionsJson: typeof tArgs.actions_json === "string" ? tArgs.actions_json : undefined,
             question: typeof tArgs.question === "string" ? tArgs.question : undefined,
             visualCheck: tArgs.visual_check !== false,
+            headless: tArgs.headless !== false,
+            useProfile: Boolean(tArgs.use_profile),
             viewportWidth: tArgs.viewport_width ? Number(tArgs.viewport_width) : undefined,
             viewportHeight: tArgs.viewport_height ? Number(tArgs.viewport_height) : undefined
           });
@@ -1285,8 +1496,20 @@ async function runSlot3JobInternal(
             cwd: typeof tArgs.cwd === "string" ? tArgs.cwd : undefined,
             label: typeof tArgs.label === "string" ? tArgs.label : undefined,
             proc_id: typeof tArgs.proc_id === "string" ? tArgs.proc_id : undefined,
+            input: typeof tArgs.input === "string" ? tArgs.input : undefined,
+            append_newline: tArgs.append_newline !== false,
             wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
           }, workingDir);
+        } else if (tName === "manage_schedules") {
+          output = await manageSchedulesAction({
+            action: String(tArgs.action || "list"),
+            id: typeof tArgs.id === "string" ? tArgs.id : undefined,
+            label: typeof tArgs.label === "string" ? tArgs.label : undefined,
+            cron_expr: typeof tArgs.cron_expr === "string" ? tArgs.cron_expr : undefined,
+            target: typeof tArgs.target === "string" ? tArgs.target : undefined,
+            prompt: typeof tArgs.prompt === "string" ? tArgs.prompt : undefined,
+            max_runs: tArgs.max_runs !== undefined ? Number(tArgs.max_runs) : undefined
+          });
         } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
           if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
             output = {

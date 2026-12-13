@@ -220,6 +220,25 @@ export async function getDb(): Promise<Database> {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_proposals_created ON agent_proposals(created_at);
+
+      CREATE TABLE IF NOT EXISTS agent_schedules (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        cron_expr TEXT NOT NULL,
+        target TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        enabled INTEGER DEFAULT 1,
+        max_runs INTEGER DEFAULT 0,
+        run_count INTEGER DEFAULT 0,
+        consecutive_errors INTEGER DEFAULT 0,
+        last_status TEXT,
+        last_error TEXT,
+        last_run_at TEXT,
+        next_run_at TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_schedules_next ON agent_schedules(next_run_at);
     `);
 
     // Ensure importance column exists for legacy databases
@@ -919,4 +938,85 @@ export async function dbListAgentProposals(limit: number = 25): Promise<AgentPro
   }
   stmt.free();
   return out;
+}
+
+export interface AgentScheduleRecord {
+  id: string;
+  label: string;
+  cron_expr: string;
+  target: "ben" | "meera";
+  prompt: string;
+  enabled: number;
+  max_runs: number;
+  run_count: number;
+  consecutive_errors: number;
+  last_status?: string;
+  last_error?: string;
+  last_run_at?: string;
+  next_run_at: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function dbUpsertAgentSchedule(record: AgentScheduleRecord): Promise<void> {
+  const db = await getDb();
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO agent_schedules
+    (id, label, cron_expr, target, prompt, enabled, max_runs, run_count, consecutive_errors, last_status, last_error, last_run_at, next_run_at, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  `);
+  stmt.run([
+    record.id,
+    record.label,
+    record.cron_expr,
+    record.target,
+    record.prompt,
+    record.enabled ? 1 : 0,
+    Number(record.max_runs) || 0,
+    Number(record.run_count) || 0,
+    Number(record.consecutive_errors) || 0,
+    record.last_status || "",
+    record.last_error || "",
+    record.last_run_at || "",
+    record.next_run_at,
+    record.created_at,
+    record.updated_at
+  ]);
+  stmt.free();
+  scheduleSave();
+}
+
+export async function dbGetAgentSchedule(id: string): Promise<AgentScheduleRecord | null> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_schedules WHERE id = ? LIMIT 1;");
+  stmt.bind([String(id || "").trim()]);
+  let row: AgentScheduleRecord | null = null;
+  if (stmt.step()) {
+    row = stmt.getAsObject() as unknown as AgentScheduleRecord;
+  }
+  stmt.free();
+  return row;
+}
+
+export async function dbListAgentSchedules(limit: number = 50): Promise<AgentScheduleRecord[]> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_schedules ORDER BY created_at DESC LIMIT ?;");
+  stmt.bind([Math.min(Math.max(1, Number(limit) || 50), 100)]);
+  const out: AgentScheduleRecord[] = [];
+  while (stmt.step()) {
+    out.push(stmt.getAsObject() as unknown as AgentScheduleRecord);
+  }
+  stmt.free();
+  return out;
+}
+
+export async function dbDeleteAgentSchedule(id: string): Promise<boolean> {
+  const db = await getDb();
+  const existing = await dbGetAgentSchedule(id);
+  if (!existing) return false;
+  const stmt = db.prepare("DELETE FROM agent_schedules WHERE id = ?;");
+  stmt.run([String(id || "").trim()]);
+  stmt.free();
+  scheduleSave();
+  return true;
 }

@@ -34,8 +34,12 @@ import {
   dbGetRecentDialogueTurns,
   dbGetRecentAgentLearnings,
   dbListAgentProposals,
+  dbListAgentSchedules,
+  dbUpsertAgentSchedule,
+  AgentScheduleRecord,
   dbRecoveryState
 } from "./server_db";
+import { computeNextCronDate, manageSchedulesAction } from "./cron_scheduler";
 import {
   approveAndApplyMeeraProposal,
   enqueueSlot3EngineerJob,
@@ -1450,19 +1454,146 @@ async function startServer() {
     }
   });
 
+  const activeVoiceDeliverers = new Set<(id: string, text: string) => void>();
+  const deliverToAnyLiveVoice = (id: string, text: string) => {
+    for (const fn of activeVoiceDeliverers) {
+      try { fn(id, text); } catch {}
+    }
+  };
+
+  let cronTickBusy = false;
+  const triggerAgentSchedule = async (schedule: AgentScheduleRecord, isManual = false) => {
+    const now = new Date();
+    const nextDate = computeNextCronDate(schedule.cron_expr, now);
+    schedule.run_count = (Number(schedule.run_count) || 0) + 1;
+    schedule.last_run_at = now.toISOString();
+    schedule.updated_at = now.toISOString();
+    if (schedule.max_runs > 0 && schedule.run_count >= schedule.max_runs) {
+      schedule.enabled = 0;
+    } else if (nextDate) {
+      schedule.next_run_at = nextDate.toISOString();
+    } else {
+      schedule.enabled = 0;
+    }
+    schedule.last_status = "running";
+    await dbUpsertAgentSchedule(schedule);
+    logCommand(`SCHEDULE_TRIGGER id=${schedule.id} target=${schedule.target} manual=${isManual} label="${schedule.label}"`);
+    logLiveTrace("SCHEDULE_TRIGGERED", { id: schedule.id, target: schedule.target, label: schedule.label, manual: isManual });
+
+    if (schedule.target === "meera") {
+      schedule.last_status = "completed";
+      schedule.last_error = "";
+      schedule.consecutive_errors = 0;
+      schedule.updated_at = new Date().toISOString();
+      await dbUpsertAgentSchedule(schedule);
+      deliverToAnyLiveVoice(
+        `sched_${schedule.id}`,
+        `[SCHEDULED_REMINDER_FOR_USER] Schedule "${schedule.label}" fired right now. Tell Sourabh concisely: ${schedule.prompt}`
+      );
+      return;
+    }
+
+    const pool = getGeminiKeyPool();
+    const benKey = pool.reserveKeys?.[0] || pool.workerKey || pool.voiceKey || "";
+    if (!benKey) {
+      schedule.last_status = "failed";
+      schedule.last_error = "No Gemini API key available.";
+      schedule.consecutive_errors = (Number(schedule.consecutive_errors) || 0) + 1;
+      if (schedule.consecutive_errors >= 3) schedule.enabled = 0;
+      await dbUpsertAgentSchedule(schedule);
+      return;
+    }
+
+    const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+    enqueueSlot3EngineerJob({
+      goal: `[SCHEDULED CRON TASK: ${schedule.label}]\n${schedule.prompt}`,
+      mode: "deep",
+      apiKey: benKey,
+      appRoot,
+      getMcpTools: () => dynamicMcpTools,
+      callMcpTool: async (toolName, toolArgs) => mcpManager.callTool(toolName, toolArgs),
+      logTrace: (ev, data) => logLiveTrace(ev, { scheduleId: schedule.id, ...(data || {}) }),
+      logError: (msg) => logError(msg),
+      onFinished: async (doneJob) => {
+        try {
+          const fresh = await dbListAgentSchedules(50).then((items) => items.find((x) => x.id === schedule.id));
+          if (fresh) {
+            if (doneJob.status === "failed") {
+              fresh.last_status = "failed";
+              fresh.last_error = String(doneJob.error || "failed").slice(0, 400);
+              fresh.consecutive_errors = (Number(fresh.consecutive_errors) || 0) + 1;
+              if (fresh.consecutive_errors >= 3 || /429|RESOURCE_EXHAUSTED|quota/i.test(fresh.last_error)) {
+                fresh.enabled = 0;
+              }
+            } else {
+              fresh.last_status = doneJob.status;
+              fresh.last_error = "";
+              fresh.consecutive_errors = 0;
+            }
+            fresh.updated_at = new Date().toISOString();
+            await dbUpsertAgentSchedule(fresh);
+          }
+        } catch {}
+
+        const msg = doneJob.proposalId
+          ? `[SCHEDULED_BEN_REPORT] Schedule "${schedule.label}" finished with staged MEERA update proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly and ask permission before calling review_meera_update.`
+          : `[SCHEDULED_BEN_REPORT] Schedule "${schedule.label}" (${doneJob.status}): ${doneJob.summary || doneJob.error || "Completed."}. Briefly report the result to Sourabh.`;
+        deliverToAnyLiveVoice(`sched_${schedule.id}_${doneJob.jobId}`, msg);
+      }
+    });
+  };
+
   app.get("/api/slot3/state", async (_req, res) => {
     try {
-      const [proposals, learnings] = await Promise.all([
+      const [proposals, learnings, schedules] = await Promise.all([
         dbListAgentProposals(20),
-        dbGetRecentAgentLearnings(20)
+        dbGetRecentAgentLearnings(20),
+        dbListAgentSchedules(25)
       ]);
       res.json({
         jobs: listSlot3Jobs(15),
         proposals,
-        learnings
+        learnings,
+        schedules
       });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || "Failed reading Slot 3 state." });
+    }
+  });
+
+  app.post("/api/slot3/schedules/:id/toggle", async (req, res) => {
+    try {
+      const id = String(req.params.id || "");
+      const list = await dbListAgentSchedules(50);
+      const item = list.find((s) => s.id === id);
+      if (!item) return res.status(404).json({ ok: false, error: "Schedule not found." });
+      const result = await manageSchedulesAction({ action: item.enabled ? "pause" : "resume", id });
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Toggle failed." });
+    }
+  });
+
+  app.post("/api/slot3/schedules/:id/run", async (req, res) => {
+    try {
+      const result = await manageSchedulesAction(
+        { action: "run_now", id: String(req.params.id || "") },
+        (sched) => triggerAgentSchedule(sched, true)
+      );
+      if (!result.ok) return res.status(400).json(result);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Run failed." });
+    }
+  });
+
+  app.delete("/api/slot3/schedules/:id", async (req, res) => {
+    try {
+      const result = await manageSchedulesAction({ action: "delete", id: String(req.params.id || "") });
+      if (!result.ok) return res.status(404).json(result);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Delete failed." });
     }
   });
 
@@ -2088,6 +2219,9 @@ async function startServer() {
         }
       };
 
+      const registeredVoiceDeliver = (id: string, text: string) => deliverToVoiceWhenIdle(id, text, false);
+      activeVoiceDeliverers.add(registeredVoiceDeliver);
+
       const deliverWhatsAppEscalationToVoice = (escChatId: string, escSender: string, escQuestion: string) => {
         if (!escChatId) return;
         if (!pendingWaEscalation || pendingWaEscalation.chat_id !== escChatId) {
@@ -2545,6 +2679,23 @@ async function startServer() {
                         decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
                       },
                       required: ["proposal_id", "decision"]
+                    }
+                  },
+                  {
+                    name: "manage_schedules",
+                    description: "Create, list, pause, resume, delete, or run persistent recurring cron schedules (min 15-min interval, e.g. '0 9 * * *' daily 9AM). Target='ben' runs background engineering/check tasks; target='meera' speaks reminders.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        action: { type: Type.STRING, enum: ["create", "list", "pause", "resume", "delete", "run_now"], description: "Schedule action." },
+                        id: { type: Type.STRING, description: "Schedule ID (for pause/resume/delete/run_now)." },
+                        label: { type: Type.STRING, description: "Readable schedule title (for create)." },
+                        cron_expr: { type: Type.STRING, description: "5-field cron expression (e.g. '0 9 * * *' or '*/30 * * * *')." },
+                        target: { type: Type.STRING, enum: ["ben", "meera"], description: "Default 'ben' or 'meera'." },
+                        prompt: { type: Type.STRING, description: "Instruction to execute on trigger." },
+                        max_runs: { type: Type.INTEGER, description: "Optional max trigger count (0 = unlimited)." }
+                      },
+                      required: ["action"]
                     }
                   },
                   {
@@ -3377,6 +3528,25 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
                       })();
+                    } else if (fc.name === "manage_schedules") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const result = await manageSchedulesAction({
+                            action: String(args.action || "list"),
+                            id: typeof args.id === "string" ? args.id : undefined,
+                            label: typeof args.label === "string" ? args.label : undefined,
+                            cron_expr: typeof args.cron_expr === "string" ? args.cron_expr : undefined,
+                            target: typeof args.target === "string" ? args.target : undefined,
+                            prompt: typeof args.prompt === "string" ? args.prompt : undefined,
+                            max_runs: args.max_runs !== undefined ? Number(args.max_runs) : undefined
+                          }, (sched) => triggerAgentSchedule(sched, true));
+                          logCommand(`SCHEDULE_TOOL action=${args.action} ok=${result.ok}`);
+                          sendSafeToolResponse(session, fc.name, fc.id, result);
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
                     } else if (fc.name === "telegram_get_updates" || fc.name === "telegram_send_message") {
                       (async () => {
                         try {
@@ -4183,6 +4353,7 @@ async function startServer() {
       clientWs.on("close", () => {
         console.log("Client disconnected, closing Gemini session");
         isClientClosed = true;
+        activeVoiceDeliverers.delete(registeredVoiceDeliver);
         activeBoardInputSink = null;
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
@@ -4261,6 +4432,27 @@ async function startServer() {
     console.log(`[Server] Running on http://127.0.0.1:${PORT}`);
     console.log(`[Desktop Agent Native] 54 native desktop tools active with 0 ms bridge latency.`);
   });
+
+  const cronTicker = setInterval(async () => {
+    if (cronTickBusy) return;
+    cronTickBusy = true;
+    try {
+      const schedules = await dbListAgentSchedules(50);
+      const nowMs = Date.now();
+      for (const sched of schedules) {
+        if (!sched.enabled) continue;
+        const nextMs = Date.parse(sched.next_run_at || "");
+        if (Number.isFinite(nextMs) && nextMs <= nowMs) {
+          await triggerAgentSchedule(sched, false);
+        }
+      }
+    } catch (cronErr: any) {
+      logError(`CRON_TICK_ERROR: ${cronErr?.message || cronErr}`);
+    } finally {
+      cronTickBusy = false;
+    }
+  }, 60000);
+  cronTicker.unref?.();
 
   // Ensure database is safely and synchronously flushed to disk on shutdown
   process.on("beforeExit", () => { flushToDiskSync(); });
