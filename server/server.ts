@@ -2,7 +2,7 @@ import express from "express";
 import http from "http";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, Type, LiveServerMessage } from "@google/genai";
+import { GoogleGenAI, Modality, Type, LiveServerMessage, Behavior, FunctionResponseScheduling } from "@google/genai";
 import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
@@ -32,12 +32,22 @@ import {
   dbInsertUserTranscript,
   dbInsertMeeraTranscript,
   dbGetRecentDialogueTurns,
+  dbGetRecentAgentLearnings,
+  dbListAgentProposals,
   dbRecoveryState
 } from "./server_db";
+import {
+  approveAndApplyMeeraProposal,
+  enqueueSlot3EngineerJob,
+  getSlot3Job,
+  listSlot3Jobs,
+  rejectMeeraProposal
+} from "./slot3_engineer";
 import { Memory } from "./src/lib/memoryTypes";
 import {
   DATA_DIR,
   getGeminiApiKey,
+  getGeminiKeyPool,
   hasGeminiApiKey,
   setGeminiApiKey,
   clearGeminiApiKey,
@@ -46,8 +56,16 @@ import {
   getWhatsAppDir,
   migrateLegacyMcpData,
 } from "./server_paths";
+import {
+  decryptKeyBundle,
+  encryptKeyBundle,
+  isEncryptedKeyBundle,
+  parseRawApiKeyList,
+  resolveGeminiKeyPool
+} from "./key_vault";
 import { execFile, spawn } from "child_process";
 import { McpManager } from "./mcp/manager";
+import { WhatsAppIsolatedWorker } from "./whatsapp_worker";
 
 dotenv.config();
 
@@ -120,8 +138,440 @@ import {
   ToolResult
 } from "./desktop/index";
 
+const CORE_MCP_LIVE_TOOLS = new Set<string>([
+  "mcp_open_config",
+  "telegram_get_updates",
+  "telegram_send_message",
+  "mcp_telegram_get_me",
+  "mcp_telegram_send_message",
+  "mcp_telegram_send_photo",
+  "mcp_telegram_get_chat",
+  "mcp_google_docs_readDocument",
+  "mcp_google_docs_createDocument",
+  "mcp_google_docs_appendText",
+  "mcp_google_docs_insertText",
+  "mcp_google_docs_findAndReplace",
+  "mcp_google_docs_insertImage",
+  "mcp_google_docs_listDocuments",
+  "mcp_google_docs_searchDocuments",
+  "mcp_google_docs_listDriveFiles",
+  "mcp_google_docs_searchDriveFiles",
+  "mcp_google_docs_downloadFile",
+  "mcp_google_docs_uploadFile",
+  "mcp_google_docs_createFolder",
+  "mcp_google_docs_deleteFile",
+  "mcp_google_docs_readSpreadsheet",
+  "mcp_google_docs_writeSpreadsheet",
+  "mcp_google_docs_appendRows",
+  "mcp_google_docs_listMessages",
+  "mcp_google_docs_getMessage",
+  "mcp_google_docs_sendEmail",
+  "mcp_google_docs_listEvents",
+  "mcp_google_docs_createEvent",
+  "mcp_google_docs_listCalendars",
+  "mcp_google_docs_getFreeBusy",
+  "mcp_google_docs_respondToEvent",
+  "mcp_google_docs_account_list",
+  "mcp_google_docs_account_add",
+  "mcp_google_docs_account_switch",
+  "mcp_google_docs_account_remove",
+  "mcp_github_search_repositories",
+  "mcp_github_get_file_contents",
+  "mcp_github_create_or_update_file",
+  "mcp_github_push_files",
+  "mcp_github_list_commits",
+  "mcp_github_list_issues",
+  "mcp_github_create_issue",
+  "mcp_github_search_code",
+  "mcp_github_list_pull_requests",
+  "mcp_github_get_pull_request"
+]);
+
+const BUILTIN_PARTITIONED_SERVERS = new Set(["google-docs", "github", "telegram", "whatsapp", "youtube"]);
+
+const truncateSchemaText = (text: string, maxLen: number): string => {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return clean.slice(0, Math.max(1, maxLen - 1)).trimEnd() + "…";
+};
+
+const ALLOWED_GEMINI_SCHEMA_KEYS = new Set([
+  "type",
+  "description",
+  "properties",
+  "required",
+  "items",
+  "enum",
+  "anyOf",
+  "nullable",
+  "format",
+  "minimum",
+  "maximum",
+  "minItems",
+  "maxItems",
+  "minLength",
+  "maxLength",
+  "pattern"
+]);
+
+const resolveLocalJsonPointer = (rootSchema: any, refPath: string): any => {
+  if (!rootSchema || typeof refPath !== "string" || !refPath.startsWith("#/")) return null;
+  const segments = refPath
+    .slice(2)
+    .split("/")
+    .map((s) => s.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur: any = rootSchema;
+  for (const seg of segments) {
+    if (!cur || typeof cur !== "object") return null;
+    cur = cur[seg];
+  }
+  return cur && typeof cur === "object" ? cur : null;
+};
+
+const compactJsonSchemaNode = (
+  node: any,
+  maxPropDescLen = 80,
+  rootSchema: any = node,
+  visitedRefs: Set<string> = new Set()
+): any => {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) {
+    return node.map((item) => compactJsonSchemaNode(item, maxPropDescLen, rootSchema, visitedRefs));
+  }
+
+  let effectiveNode = node;
+  if (typeof node.$ref === "string") {
+    const refStr = node.$ref;
+    if (visitedRefs.has(refStr)) {
+      return {
+        type: Type.OBJECT,
+        ...(typeof node.description === "string" ? { description: truncateSchemaText(node.description, maxPropDescLen) } : {})
+      };
+    }
+    const resolved = resolveLocalJsonPointer(rootSchema, refStr);
+    if (resolved) {
+      const nextVisited = new Set(visitedRefs);
+      nextVisited.add(refStr);
+      const { $ref: _dropRef, ...siblingOverrides } = node;
+      return compactJsonSchemaNode(
+        { ...resolved, ...siblingOverrides },
+        maxPropDescLen,
+        rootSchema,
+        nextVisited
+      );
+    }
+    const { $ref: _dropUnresolved, ...rest } = node;
+    effectiveNode = Object.keys(rest).length > 0 ? { type: Type.OBJECT, ...rest } : { type: Type.OBJECT };
+  }
+
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(effectiveNode)) {
+    if (k === "oneOf") {
+      out.anyOf = compactJsonSchemaNode(v, maxPropDescLen, rootSchema, visitedRefs);
+      continue;
+    }
+    if (!ALLOWED_GEMINI_SCHEMA_KEYS.has(k)) continue;
+    if (k === "description" && typeof v === "string") {
+      out.description = truncateSchemaText(v, maxPropDescLen);
+    } else if (k === "type" && Array.isArray(v)) {
+      const nonNull = v.filter((t) => t !== "null");
+      if (nonNull.length > 0) out.type = nonNull[0];
+      if (v.includes("null")) out.nullable = true;
+    } else if (k === "properties" && v && typeof v === "object") {
+      const compactProps: Record<string, any> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, any>)) {
+        compactProps[pk] = compactJsonSchemaNode(pv, maxPropDescLen, rootSchema, visitedRefs);
+      }
+      out.properties = compactProps;
+    } else if (k === "items" || k === "anyOf") {
+      out[k] = compactJsonSchemaNode(v, maxPropDescLen, rootSchema, visitedRefs);
+    } else {
+      out[k] = v;
+    }
+  }
+  return out;
+};
+
+const isCoreLiveMcpTool = (tool: any): boolean => {
+  const name = String(tool?.name || "");
+  if (CORE_MCP_LIVE_TOOLS.has(name)) return true;
+  if (name.startsWith("mcp_whatsapp_") || name.startsWith("mcp_youtube_")) return true;
+  const srv = String(tool?._mcpServer || "");
+  return Boolean(srv && !BUILTIN_PARTITIONED_SERVERS.has(srv));
+};
+
+const parseGoAwayTimeLeftMs = (timeLeft: unknown): number => {
+  if (typeof timeLeft === "number" && Number.isFinite(timeLeft)) return Math.max(5000, timeLeft);
+  const str = String(timeLeft || "").trim();
+  const match = str.match(/(\d+(?:\.\d+)?)\s*s/i);
+  if (match) return Math.max(5000, Math.round(Number(match[1]) * 1000));
+  return 45000;
+};
+
+const WA_VOICE_SERVER_TMP = path.join(os.tmpdir(), "meera-wa-voice");
+
+const pcmToWavBuffer = (pcmBuf: Buffer, sampleRate = 24000, numChannels = 1, bitsPerSample = 16): Buffer => {
+  if (pcmBuf.length >= 4 && pcmBuf.subarray(0, 4).toString("ascii") === "RIFF") {
+    return pcmBuf;
+  }
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcmBuf.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20);
+  header.writeUInt16LE(numChannels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcmBuf.length, 40);
+  return Buffer.concat([header, pcmBuf]);
+};
+
+const waVoiceTranscriptCache = new Map<string, { transcript: string; timestampLocal?: string }>();
+const cacheWaVoiceTranscript = (msgId: string | undefined, transcript: string, timestampLocal?: string) => {
+  const key = String(msgId || "").trim();
+  if (!key || !transcript) return;
+  waVoiceTranscriptCache.set(key, { transcript, timestampLocal });
+  while (waVoiceTranscriptCache.size > 200) {
+    const oldest = waVoiceTranscriptCache.keys().next().value;
+    if (!oldest) break;
+    waVoiceTranscriptCache.delete(oldest);
+  }
+};
+
+const resolveFfmpegBinaryPath = (): string => {
+  const candidates = [
+    path.join(process.env.MEERA_APP_ROOT || process.cwd(), "node_modules", "ffmpeg-static", process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg"),
+    path.join(process.cwd(), "node_modules", "ffmpeg-static", process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg")
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return "ffmpeg";
+};
+
+const convertAudioFileToPcm16k = async (inputPath: string): Promise<Buffer | null> => {
+  const outRaw = path.join(WA_VOICE_SERVER_TMP, `wa_stt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.pcm`);
+  try {
+    await fs.promises.mkdir(WA_VOICE_SERVER_TMP, { recursive: true });
+    await new Promise<void>((resolve, reject) => {
+      execFile(
+        resolveFfmpegBinaryPath(),
+        ["-y", "-i", inputPath, "-ar", "16000", "-ac", "1", "-f", "s16le", outRaw],
+        { windowsHide: true, timeout: 15000 },
+        (err) => (err ? reject(err) : resolve())
+      );
+    });
+    return await fs.promises.readFile(outRaw);
+  } catch (err: any) {
+    console.warn("[WhatsApp Voice STT] ffmpeg PCM conversion note:", err?.message || err);
+    return null;
+  } finally {
+    await fs.promises.unlink(outRaw).catch(() => { });
+  }
+};
+
+const transcribeViaLive = async (ai: GoogleGenAI, pcm16kBuf: Buffer): Promise<{ transcript: string | null; reason?: string }> => {
+  return await new Promise<{ transcript: string | null; reason?: string }>(async (resolve) => {
+    const inputTranscripts: string[] = [];
+    const outputTranscripts: string[] = [];
+    let settled = false;
+    let lastTranscriptTimer: NodeJS.Timeout | null = null;
+    let liveSess: any = null;
+    const finish = (reason?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (lastTranscriptTimer) clearTimeout(lastTranscriptTimer);
+      try { liveSess?.close(); } catch { }
+      const primary = inputTranscripts.join(" ").replace(/\s+/g, " ").trim();
+      const secondary = outputTranscripts.join(" ").replace(/\s+/g, " ").trim();
+      const best = primary || secondary || null;
+      resolve({ transcript: best, ...(!best && reason ? { reason } : {}) });
+    };
+    const bumpTranscriptIdleFlush = () => {
+      if (lastTranscriptTimer) clearTimeout(lastTranscriptTimer);
+      lastTranscriptTimer = setTimeout(() => finish(), 900);
+    };
+    const timer = setTimeout(() => finish("Live STT timeout (12000ms)"), 12000);
+    try {
+      liveSess = await ai.live.connect({
+        model: "gemini-3.1-flash-live-preview",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          realtimeInputConfig: {
+            automaticActivityDetection: {
+              prefixPaddingMs: 100,
+              silenceDurationMs: 350
+            }
+          },
+          inputAudioTranscription: {},
+          outputAudioTranscription: {},
+          systemInstruction: "Transcribe ONLY: repeat back the exact words heard in the audio verbatim. Do not answer or comment."
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            const inTxt = (msg?.serverContent as any)?.inputTranscription?.text || (msg as any)?.inputTranscription?.text;
+            if (inTxt && String(inTxt).trim()) {
+              inputTranscripts.push(String(inTxt).trim());
+              bumpTranscriptIdleFlush();
+            }
+            const outTxt = (msg?.serverContent as any)?.outputTranscription?.text || (msg?.serverContent as any)?.modelTurn?.parts?.[0]?.text;
+            if (outTxt && String(outTxt).trim()) {
+              outputTranscripts.push(String(outTxt).trim());
+              bumpTranscriptIdleFlush();
+            }
+            if (msg?.serverContent?.turnComplete || msg?.serverContent?.generationComplete) {
+              if (inputTranscripts.length > 0 || outputTranscripts.length > 0) {
+                setTimeout(() => finish(), 200);
+              }
+            }
+          },
+          onclose: (ev: any) => finish(`Live closed (${ev?.code || ""}: ${ev?.reason || ""})`),
+          onerror: (err: any) => finish(`Live error: ${err?.message || err}`)
+        }
+      });
+
+      if (settled) return;
+      const CHUNK = 6400; // 200ms @ 16kHz 16-bit mono
+      for (let i = 0; i < pcm16kBuf.length; i += CHUNK) {
+        liveSess.sendRealtimeInput({
+          audio: { data: pcm16kBuf.subarray(i, i + CHUNK).toString("base64"), mimeType: "audio/pcm;rate=16000" }
+        });
+      }
+      // 800ms trailing silence triggers Live VAD end-of-speech & transcription flush
+      const silenceChunk = Buffer.alloc(6400).toString("base64");
+      for (let s = 0; s < 4; s++) {
+        liveSess.sendRealtimeInput({
+          audio: { data: silenceChunk, mimeType: "audio/pcm;rate=16000" }
+        });
+      }
+    } catch (connErr: any) {
+      finish(`Live error/connect: ${connErr?.message || connErr}`);
+    }
+  });
+};
+
+const transcribeAudioFileWithGemini = async (
+  ai: GoogleGenAI,
+  audioPath: string,
+  mimeType = "audio/ogg"
+): Promise<string | null> => {
+  const cleanMime = String(mimeType || "audio/ogg").split(";")[0].trim().toLowerCase() || "audio/ogg";
+  try {
+    const audioBuf = await fs.promises.readFile(audioPath);
+    if (!audioBuf || audioBuf.length === 0) {
+      logError(`WA_VOICE_STT empty audio file: ${audioPath}`);
+      return null;
+    }
+
+    const pcm16k = await convertAudioFileToPcm16k(audioPath);
+    if (!pcm16k || pcm16k.length === 0) {
+      logError(`WA_VOICE_STT failed to decode audio (${cleanMime}, ${audioBuf.length} bytes) via ffmpeg.`);
+      return null;
+    }
+
+    const { transcript, reason } = await transcribeViaLive(ai, pcm16k);
+    if (transcript) return transcript;
+
+    logError(`WA_VOICE_STT failed (bytes=${audioBuf.length}, pcm=${pcm16k.length}, mime=${cleanMime}): ${reason || "empty transcript"}`);
+    return null;
+  } catch (err: any) {
+    logError(`WA_VOICE_STT fatal: ${err?.message || err}`);
+    return null;
+  } finally {
+    await fs.promises.unlink(audioPath).catch(() => { });
+  }
+};
+
+const synthesizeViaLiveFallback = async (
+  ai: GoogleGenAI,
+  spokenText: string,
+  voiceName: string
+): Promise<{ buf: Buffer; sampleRate: number }> => {
+  return await new Promise(async (resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let sampleRate = 24000;
+    let settled = false;
+    let liveSess: any = null;
+    const finish = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { liveSess?.close(); } catch { }
+      if (err) reject(err);
+      else if (chunks.length === 0) reject(new Error("Live TTS returned zero audio chunks."));
+      else resolve({ buf: Buffer.concat(chunks), sampleRate });
+    };
+    const timer = setTimeout(() => finish(new Error("Live TTS synthesis timed out.")), 15000);
+    try {
+      liveSess = await ai.live.connect({
+        model: "gemini-3.1-flash-live-preview",
+        config: {
+          responseModalities: [Modality.AUDIO],
+          speechConfig: {
+            voiceConfig: { prebuiltVoiceConfig: { voiceName } },
+            languageCode: "hi-IN"
+          },
+          systemInstruction: "Speak ONLY the user's exact provided message text aloud naturally as Meera (warm Indian Hindi/Hinglish voice). Do NOT reply to it or add any extra words."
+        },
+        callbacks: {
+          onmessage: (msg: LiveServerMessage) => {
+            const parts = msg?.serverContent?.modelTurn?.parts || [];
+            for (const p of parts) {
+              if (p.inlineData?.data) {
+                const rateMatch = String(p.inlineData.mimeType || "").match(/rate=(\d+)/i);
+                if (rateMatch) sampleRate = Number(rateMatch[1]) || 24000;
+                chunks.push(Buffer.from(p.inlineData.data, "base64"));
+              }
+            }
+            if (msg?.serverContent?.turnComplete) {
+              finish();
+            }
+          },
+          onclose: (ev: any) => {
+            if (!settled) finish(chunks.length > 0 ? undefined : new Error(`Live TTS closed (${ev?.code || ""})`));
+          },
+          onerror: (err: any) => {
+            if (!settled) finish(err instanceof Error ? err : new Error(String(err?.message || err)));
+          }
+        }
+      });
+      liveSess.sendClientContent({
+        turns: [{ role: "user", parts: [{ text: spokenText }] }],
+        turnComplete: true
+      });
+    } catch (connErr: any) {
+      finish(connErr instanceof Error ? connErr : new Error(String(connErr?.message || connErr)));
+    }
+  });
+};
+
+const synthesizeMeeraVoiceToTempWav = async (
+  ai: GoogleGenAI,
+  spokenText: string,
+  voiceName = "Despina"
+): Promise<string> => {
+  const cleanText = String(spokenText || "").trim();
+  if (!cleanText) throw new Error("Voice note 'text' cannot be empty.");
+
+  const { buf: audioBuf, sampleRate } = await synthesizeViaLiveFallback(ai, cleanText, voiceName);
+
+  await fs.promises.mkdir(WA_VOICE_SERVER_TMP, { recursive: true });
+  const wavPath = path.join(WA_VOICE_SERVER_TMP, `wa_tts_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.wav`);
+  await fs.promises.writeFile(wavPath, pcmToWavBuffer(audioBuf, sampleRate, 1, 16));
+  return wavPath;
+};
+
 const dynamicDesktopToolSchemas = getDesktopToolSchemas();
 const dynamicDesktopToolNames = new Set(dynamicDesktopToolSchemas.map((d: any) => d.name));
+let onMcpCoreToolsUpdated: (() => void) | null = null;
 const mcpManager = new McpManager(process.env.MEERA_APP_ROOT || process.cwd());
 let dynamicMcpTools: any[] = [];
 let dynamicMcpToolNames = new Set<string>();
@@ -132,7 +582,7 @@ function registerMcpTools(rawTools: any[]): void {
 
   // Filter out manual-only lifecycle tools and tools from disabled servers
   dynamicMcpTools = (rawTools || []).filter((tool: any) => {
-    if (["whatsapp_delink", "mcp_whatsapp_start", "mcp_whatsapp_stop", "mcp_whatsapp_restart"].includes(tool.name)) return false;
+    if (["whatsapp_delink", "mcp_whatsapp_whatsapp_delink", "mcp_whatsapp_start", "mcp_whatsapp_stop", "mcp_whatsapp_restart"].includes(tool.name)) return false;
     if (tool._mcpServer && !activeConfigs.has(tool._mcpServer)) return false;
     return true;
   });
@@ -254,9 +704,14 @@ async function startServer() {
           (t: any) => t?._mcpServer && enabledIds.has(t._mcpServer) && !liveServers.has(t._mcpServer)
         );
         const mergedTools = [...liveTools, ...preserved];
+        const prevCoreSet = new Set(dynamicMcpTools.filter(isCoreLiveMcpTool).map((t: any) => t.name));
         registerMcpTools(mergedTools);
+        const newCoreAdded = dynamicMcpTools.filter(isCoreLiveMcpTool).some((t: any) => !prevCoreSet.has(t.name));
         try { fs.writeFileSync(cachedToolsPath, JSON.stringify(mergedTools, null, 2), "utf8"); } catch { }
         console.log(`[MCP] Refreshed ${dynamicMcpTools.length} live MCP tools in background (preserved ${preserved.length} cached).`);
+        if (newCoreAdded) {
+          onMcpCoreToolsUpdated?.();
+        }
       }
     }).catch((err) => {
       console.warn("[MCP] Background discovery note:", err?.message || err);
@@ -271,6 +726,357 @@ async function startServer() {
   const PORT = 3000;
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
+  const boardWss = new WebSocketServer({ noServer: true });
+  const studyBoardSteps: any[] = [];
+  try {
+    const initialSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
+    if (Array.isArray(initialSettings?.studyBoardSteps)) {
+      studyBoardSteps.push(...initialSettings.studyBoardSteps.slice(-40));
+    }
+  } catch { }
+  let activeBoardStepIndex = studyBoardSteps.length - 1;
+  const clampBoardIndex = () => {
+    if (studyBoardSteps.length === 0) activeBoardStepIndex = -1;
+    else if (activeBoardStepIndex < 0) activeBoardStepIndex = 0;
+    else if (activeBoardStepIndex >= studyBoardSteps.length) activeBoardStepIndex = studyBoardSteps.length - 1;
+    return activeBoardStepIndex;
+  };
+  const shiftBoardElement = (raw: any, dx: number, dy: number): any => {
+    if (typeof raw !== "string") return raw;
+    const parts = raw.split("|");
+    const head = (parts[0] || "").trim();
+    const sp = head.search(/\s/);
+    if (sp < 0) return raw;
+    const kind = head.slice(0, sp).toLowerCase();
+    const coords = head.slice(sp + 1).trim();
+    if (kind === "poly" || kind === "polygon" || kind === "polyline") {
+      const pairs = coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+      if (pairs.length >= 2) {
+        parts[0] = `${kind} ${pairs.map((p) => `${Math.round(p[0] + dx)},${Math.round(p[1] + dy)}`).join(";")}`;
+        return parts.join("|");
+      }
+      return raw;
+    }
+    const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
+    if (nums.length < 2) return raw;
+    if (kind === "line" || kind === "arrow") {
+      nums[0] = Math.round(nums[0] + dx); nums[1] = Math.round(nums[1] + dy);
+      if (nums.length >= 4) { nums[2] = Math.round(nums[2] + dx); nums[3] = Math.round(nums[3] + dy); }
+    } else if (kind === "curve") {
+      nums[0] = Math.round(nums[0] + dx); nums[1] = Math.round(nums[1] + dy);
+      if (nums.length >= 4) { nums[2] = Math.round(nums[2] + dx); nums[3] = Math.round(nums[3] + dy); }
+      if (nums.length >= 6) { nums[4] = Math.round(nums[4] + dx); nums[5] = Math.round(nums[5] + dy); }
+    } else {
+      nums[0] = Math.round(nums[0] + dx); nums[1] = Math.round(nums[1] + dy);
+    }
+    parts[0] = `${kind} ${nums.join(",")}`;
+    return parts.join("|");
+  };
+  const elementMatchesTarget = (raw: any, target: string): boolean => {
+    const q = target.trim().toLowerCase();
+    if (!q) return false;
+    return String(raw || "").toLowerCase().includes(q);
+  };
+  let currentBoardHighlights: { stepId: string; items: string[]; boxes: Array<{ x: number; y: number; w: number; h: number; label?: string }> } = {
+    stepId: "",
+    items: [],
+    boxes: []
+  };
+  const parseStudyBoardElem = (raw: any) => {
+    if (typeof raw !== "string") return null;
+    const parts = raw.split("|").map((s) => s.trim());
+    const head = parts[0] || "";
+    const sp = head.search(/\s/);
+    const origKind = sp >= 0 ? head.slice(0, sp) : head;
+    const kind = origKind.toLowerCase();
+    const coords = sp >= 0 ? head.slice(sp + 1).trim() : "";
+    const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
+    return { raw, parts, origKind, kind, coords, nums };
+  };
+  const shiftStudyBoardElemY = (raw: any, dy: number): any => {
+    if (!dy || typeof raw !== "string") return raw;
+    const p = parseStudyBoardElem(raw);
+    if (!p) return raw;
+    const { parts, origKind, kind, coords, nums } = p;
+    const r = (n: number) => Math.round(n);
+    let newCoords = "";
+    if (["text", "label", "rect", "box", "circle", "ellipse", "oval", "diamond"].includes(kind) && nums.length >= 2) {
+      const next = [...nums];
+      next[1] = r(next[1] + dy);
+      newCoords = next.join(",");
+    } else if ((kind === "line" || kind === "arrow") && nums.length >= 4) {
+      const next = [...nums];
+      next[1] = r(next[1] + dy);
+      next[3] = r(next[3] + dy);
+      newCoords = next.join(",");
+    } else if (kind === "curve" && nums.length >= 6) {
+      const next = [...nums];
+      next[1] = r(next[1] + dy);
+      next[3] = r(next[3] + dy);
+      next[5] = r(next[5] + dy);
+      newCoords = next.join(",");
+    } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
+      const prs = coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
+      if (prs.length >= 2) {
+        newCoords = prs.map((pt) => `${r(pt[0])},${r(pt[1] + dy)}`).join(";");
+      }
+    }
+    if (!newCoords) return raw;
+    return [`${origKind} ${newCoords}`, ...parts.slice(1)].join("|");
+  };
+  const autoLayoutSceneElements = (elems: any[]): any[] => {
+    if (!Array.isArray(elems) || elems.length === 0) return elems;
+    const shapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "line", "arrow", "curve", "poly", "polygon", "polyline"]);
+    const firstShapeIdx = elems.findIndex((raw) => {
+      const p = parseStudyBoardElem(raw);
+      return Boolean(p && shapeKinds.has(p.kind));
+    });
+    const out = [...elems];
+    // 1. Align top heading cleanly to left margin when body prose starts on left and heading was wrongly placed at x>=260
+    const proseLimit = firstShapeIdx >= 0 ? firstShapeIdx : out.length;
+    const preTexts: Array<{ idx: number; x: number; y: number; sz: number }> = [];
+    for (let i = 0; i < proseLimit; i++) {
+      const p = parseStudyBoardElem(out[i]);
+      if (p && (p.kind === "text" || p.kind === "label")) {
+        preTexts.push({ idx: i, x: p.nums[0] ?? 40, y: p.nums[1] ?? 40, sz: parseFloat(p.parts[2] || "") || 16 });
+      }
+    }
+    if (preTexts.length >= 2 && preTexts[0].y <= 70 && preTexts[0].sz >= 22 && preTexts[0].x >= 260) {
+      const bodyMinX = Math.min(...preTexts.slice(1).map((t) => t.x));
+      if (bodyMinX <= 120) {
+        const hp = parseStudyBoardElem(out[preTexts[0].idx]);
+        if (hp && hp.nums.length >= 2) {
+          const nx = Math.min(48, Math.max(28, Math.round(bodyMinX)));
+          const next = [...hp.nums];
+          next[0] = nx;
+          out[preTexts[0].idx] = [`${hp.origKind} ${next.join(",")}`, ...hp.parts.slice(1)].join("|");
+        }
+      }
+    }
+    // Compute raw shape horizontal span first so left-column prose can wrap cleanly beside right-column diagrams
+    let rawShapeMinX = Infinity;
+    if (firstShapeIdx >= 0) {
+      for (let i = firstShapeIdx; i < out.length; i++) {
+        const sp = parseStudyBoardElem(out[i]);
+        if (!sp || !shapeKinds.has(sp.kind)) continue;
+        const n = sp.nums;
+        let sx1 = Infinity;
+        if (sp.kind === "rect" || sp.kind === "box") sx1 = n[0] ?? 100;
+        else if (sp.kind === "circle") sx1 = (n[0] ?? 450) - (n[2] ?? 30);
+        else if (sp.kind === "ellipse" || sp.kind === "oval") sx1 = (n[0] ?? 450) - (n[2] ?? 80);
+        else if (sp.kind === "diamond") sx1 = (n[0] ?? 450) - (n[2] ?? 120) / 2;
+        else if (sp.kind === "line" || sp.kind === "arrow") sx1 = Math.min(n[0] ?? 100, n[2] ?? 300);
+        else if (sp.kind === "curve") sx1 = Math.min(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
+        else if (sp.kind === "poly" || sp.kind === "polygon" || sp.kind === "polyline") {
+          const prs = sp.coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2);
+          if (prs.length >= 2) sx1 = Math.min(...prs.map((pt) => pt[0]));
+        }
+        if (Number.isFinite(sx1) && sx1 < rawShapeMinX) rawShapeMinX = sx1;
+      }
+    }
+    const useLeftColumnWrap = Number.isFinite(rawShapeMinX) && rawShapeMinX >= 440;
+    // 2. Cascade multi-line wrapped pre-shape prose text boxes cleanly so text lines never overlap each other
+    const proseBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number }> = [];
+    let lastText: { x1: number; y1: number; x2: number; y2: number } | null = null;
+    for (let i = 0; i < proseLimit; i++) {
+      const p = parseStudyBoardElem(out[i]);
+      if (!p || (p.kind !== "text" && p.kind !== "label")) continue;
+      const x = p.nums[0] ?? 48;
+      let y = p.nums[1] ?? 40;
+      const label = p.parts[1] || "";
+      const sz = parseFloat(p.parts[2] || "") || 16;
+      const maxW = useLeftColumnWrap && x <= 140 && y > 68
+        ? Math.max(220, rawShapeMinX - x - 28)
+        : Math.max(220, 900 - x - 28);
+      const estW = Math.max(40, label.length * sz * 0.62);
+      const lines = Math.max(1, Math.ceil(estW / maxW));
+      const h = lines * Math.round(sz * 1.44);
+      if (lastText && Math.abs(x - lastText.x1) < 260 && y < lastText.y2 + 10) {
+        const dy = Math.round(lastText.y2 + 10 - y);
+        y += dy;
+        out[i] = shiftStudyBoardElemY(out[i], dy);
+      }
+      const box = { idx: i, x1: x, y1: y, x2: x + Math.min(estW, maxW), y2: y + h };
+      proseBoxes.push(box);
+      lastText = box;
+    }
+    // 3. Push diagram shape group cleanly below any horizontally-overlapping prose block above/near it
+    if (firstShapeIdx >= 0 && proseBoxes.length > 0) {
+      let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity;
+      for (let i = firstShapeIdx; i < out.length; i++) {
+        const p = parseStudyBoardElem(out[i]);
+        if (!p || !shapeKinds.has(p.kind)) continue;
+        const n = p.nums;
+        let x1 = 0, x2 = 0, y1 = 0;
+        if (p.kind === "rect" || p.kind === "box") {
+          x1 = n[0] ?? 100; y1 = n[1] ?? 100; x2 = x1 + (n[2] ?? 120);
+        } else if (p.kind === "circle") {
+          const cx = n[0] ?? 450, cy = n[1] ?? 280, r = n[2] ?? 30;
+          x1 = cx - r; x2 = cx + r; y1 = cy - r;
+        } else if (p.kind === "ellipse" || p.kind === "oval") {
+          const cx = n[0] ?? 450, cy = n[1] ?? 280, rx = n[2] ?? 80, ry = n[3] ?? 50;
+          x1 = cx - rx; x2 = cx + rx; y1 = cy - ry;
+        } else if (p.kind === "diamond") {
+          const cx = n[0] ?? 450, cy = n[1] ?? 260, w = n[2] ?? 120, h = n[3] ?? 70;
+          x1 = cx - w / 2; x2 = cx + w / 2; y1 = cy - h / 2;
+        } else if (p.kind === "line" || p.kind === "arrow") {
+          x1 = Math.min(n[0] ?? 100, n[2] ?? 300); x2 = Math.max(n[0] ?? 100, n[2] ?? 300);
+          y1 = Math.min(n[1] ?? 100, n[3] ?? 100);
+        } else if (p.kind === "curve") {
+          x1 = Math.min(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
+          x2 = Math.max(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
+          y1 = Math.min(n[1] ?? 260, n[3] ?? 120, n[5] ?? 260);
+        } else if (p.kind === "poly" || p.kind === "polygon" || p.kind === "polyline") {
+          const prs = p.coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2);
+          if (prs.length >= 2) {
+            x1 = Math.min(...prs.map((pt) => pt[0]));
+            x2 = Math.max(...prs.map((pt) => pt[0]));
+            y1 = Math.min(...prs.map((pt) => pt[1]));
+          }
+        }
+        if (Number.isFinite(x1) && x1 < sMinX) sMinX = x1;
+        if (Number.isFinite(x2) && x2 > sMaxX) sMaxX = x2;
+        if (Number.isFinite(y1) && y1 < sMinY) sMinY = y1;
+      }
+      if (Number.isFinite(sMinY)) {
+        let maxProseOverlapY2 = -Infinity;
+        for (const tb of proseBoxes) {
+          const horizOverlap = tb.x1 <= sMaxX + 24 && tb.x2 >= sMinX - 24;
+          if (horizOverlap && tb.y1 <= sMinY + 95 && tb.y2 > maxProseOverlapY2) {
+            maxProseOverlapY2 = tb.y2;
+          }
+        }
+        if (Number.isFinite(maxProseOverlapY2) && maxProseOverlapY2 + 24 > sMinY) {
+          const dy = Math.ceil(maxProseOverlapY2 + 24 - sMinY);
+          for (let i = firstShapeIdx; i < out.length; i++) {
+            out[i] = shiftStudyBoardElemY(out[i], dy);
+          }
+        }
+      }
+    }
+    return out;
+  };
+  const analyzeStudyBoardLayout = (step: any) => {
+    const elems = Array.isArray(step?.elements) ? step.elements : [];
+    const boxes: Array<{ idx: number; kind: string; label: string; x1: number; y1: number; x2: number; y2: number; region: string }> = [];
+    const warnings: string[] = [];
+    const toRegion = (cx: number, cy: number) => {
+      const v = cy < 185 ? "top" : (cy < 375 ? "middle" : "bottom");
+      const h = cx < 300 ? "left" : (cx < 600 ? "center" : "right");
+      return `${v}-${h}`;
+    };
+    elems.forEach((raw: any, idx: number) => {
+      if (typeof raw !== "string") return;
+      const parts = raw.split("|").map((s) => s.trim());
+      const head = parts[0] || "";
+      const sp = head.search(/\s/);
+      const kind = (sp >= 0 ? head.slice(0, sp) : head).toLowerCase();
+      const coords = sp >= 0 ? head.slice(sp + 1).trim() : "";
+      const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
+      let x1 = 0, y1 = 0, x2 = 100, y2 = 40, label = parts[1] || kind;
+      if (kind === "text" || kind === "label") {
+        x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
+        const sz = parseFloat(parts[2] || "") || 16;
+        const maxW = Math.max(220, 900 - x1 - 28);
+        const estW = Math.max(50, label.length * sz * 0.62);
+        const lines = Math.max(1, Math.ceil(estW / maxW));
+        x2 = x1 + Math.min(estW, maxW);
+        y2 = y1 + lines * Math.round(sz * 1.44);
+      } else if (kind === "rect" || kind === "box") {
+        x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
+        x2 = x1 + (nums[2] ?? 120); y2 = y1 + (nums[3] ?? 60);
+      } else if (kind === "circle") {
+        const cx = nums[0] ?? 450, cy = nums[1] ?? 280, r = nums[2] ?? 45;
+        x1 = cx - r; y1 = cy - r; x2 = cx + r; y2 = cy + r;
+      } else if (kind === "ellipse" || kind === "oval") {
+        const cx = nums[0] ?? 450, cy = nums[1] ?? 280, rx = nums[2] ?? 80, ry = nums[3] ?? 50;
+        x1 = cx - rx; y1 = cy - ry; x2 = cx + rx; y2 = cy + ry;
+      } else if (kind === "diamond") {
+        const cx = nums[0] ?? 450, cy = nums[1] ?? 260, w = nums[2] ?? 120, h = nums[3] ?? 70;
+        x1 = cx - w / 2; y1 = cy - h / 2; x2 = cx + w / 2; y2 = cy + h / 2;
+      } else if (kind === "line" || kind === "arrow") {
+        const ax = nums[0] ?? 100, ay = nums[1] ?? 100, bx = nums[2] ?? 300, by = nums[3] ?? 100;
+        x1 = Math.min(ax, bx); y1 = Math.min(ay, by); x2 = Math.max(ax, bx); y2 = Math.max(ay, by);
+      } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
+        const prs = coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
+        if (prs.length >= 2) {
+          x1 = Math.min(...prs.map((p) => p[0])); y1 = Math.min(...prs.map((p) => p[1]));
+          x2 = Math.max(...prs.map((p) => p[0])); y2 = Math.max(...prs.map((p) => p[1]));
+        }
+      } else {
+        return;
+      }
+      const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
+      const box = { idx, kind, label: label.slice(0, 48), x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), region: toRegion(cx, cy) };
+      boxes.push(box);
+      if (box.x1 < 5 || box.y1 < 5) {
+        warnings.push(`OUT_OF_BOUNDS: [${idx}] ${kind} "${box.label}" (${box.x1},${box.y1}) clips off top-left edge (<5).`);
+      }
+    });
+    const solidKinds = new Set(["text", "label", "rect", "box", "circle", "ellipse", "oval", "diamond"]);
+    for (let i = 0; i < boxes.length; i++) {
+      if (!solidKinds.has(boxes[i].kind)) continue;
+      for (let j = i + 1; j < boxes.length; j++) {
+        if (!solidKinds.has(boxes[j].kind)) continue;
+        const a = boxes[i], b = boxes[j];
+        const iw = Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1);
+        const ih = Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1);
+        if (iw > 4 && ih > 4) {
+          const inter = iw * ih;
+          const minArea = Math.max(1, Math.min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1)));
+          if (inter / minArea > 0.15) {
+            warnings.push(`OVERLAP: [${a.idx}] "${a.label}" overlaps [${b.idx}] "${b.label}".`);
+          }
+        }
+      }
+    }
+    const maxY = boxes.length > 0 ? Math.max(...boxes.map((b) => b.y2)) : 0;
+    const maxX = boxes.length > 0 ? Math.max(...boxes.map((b) => b.x2)) : 0;
+    const freeSpace: string[] = [];
+    if (boxes.length === 0) {
+      freeSpace.push("Whole infinite board is empty (start at x=40, y=32)");
+    } else {
+      if (maxX < 520) freeSpace.push(`Right column free (x: ${Math.max(480, maxX + 30)}..900+, y: 40..${Math.max(520, maxY)})`);
+      freeSpace.push(`Infinite space free below (x: 40..900+, y: ${Math.max(40, maxY + 44)}..inf)`);
+    }
+    const userHighlighted: string[] = [];
+    if (step && currentBoardHighlights.stepId === step.id) {
+      for (const item of currentBoardHighlights.items) {
+        if (item && !userHighlighted.includes(item)) userHighlighted.push(item);
+      }
+      for (const hb of currentBoardHighlights.boxes) {
+        for (const b of boxes) {
+          if (b.x1 <= hb.x + hb.w + 12 && b.x2 >= hb.x - 12 && b.y1 <= hb.y + hb.h + 12 && b.y2 >= hb.y - 12) {
+            const desc = `[${b.idx}] ${b.kind} "${b.label}" @ (${b.x1},${b.y1})`;
+            if (!userHighlighted.includes(desc)) userHighlighted.push(desc);
+          }
+        }
+      }
+    }
+    return {
+      layoutMap: boxes.map((b) => `[${b.idx}] ${b.kind} "${b.label}" @ (${b.x1},${b.y1}..${b.x2},${b.y2}) [${b.region}]`),
+      warnings: warnings.slice(0, 6),
+      freeSpace,
+      userHighlighted
+    };
+  };
+  const persistStudyBoardSteps = () => {
+    dbSetSettingsPatch({ studyBoardSteps: studyBoardSteps.slice(-40) }).catch(() => { });
+  };
+  let activeBoardInputSink: ((snap: { image?: string; note?: string; highlightedItems?: string[] }) => void) | null = null;
+  const broadcastStudyBoard = (packet: Record<string, any>) => {
+    const raw = JSON.stringify(packet);
+    boardWss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try { client.send(raw); } catch { }
+      }
+    });
+    wss.clients.forEach((client) => {
+      if (client.readyState === WebSocket.OPEN) {
+        try { client.send(raw); } catch { }
+      }
+    });
+  };
 
   app.use(express.json({ limit: "15mb" }));
   app.use((_req, res, next) => {
@@ -470,45 +1276,122 @@ async function startServer() {
     try {
       await getDb();
     } catch { }
-    res.json({ hasApiKey: hasGeminiApiKey() });
+    const pool = getGeminiKeyPool();
+    res.json({
+      hasApiKey: pool.keys.length > 0,
+      isBundle: pool.isBundle,
+      keyCount: pool.keys.length,
+      slots: pool.slots
+    });
+  });
+
+  app.post("/api/config/key-bundle/encrypt", (req, res) => {
+    try {
+      const rawKeys = req.body?.keys ?? req.body?.apiKey ?? "";
+      const passphrase = typeof req.body?.passphrase === "string" ? req.body.passphrase : "";
+      const keys = parseRawApiKeyList(rawKeys);
+      if (keys.length === 0) {
+        return res.status(400).json({ error: "Enter at least one valid API key to merge and encrypt." });
+      }
+      const masterKey = encryptKeyBundle(keys, passphrase);
+      const pool = resolveGeminiKeyPool(masterKey, passphrase);
+      res.json({
+        ok: true,
+        masterKey,
+        keyCount: pool.keys.length,
+        isLocked: Boolean(passphrase.trim()),
+        slots: pool.slots
+      });
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || "Failed to encrypt API key bundle." });
+    }
+  });
+
+  app.post("/api/config/key-bundle/decrypt", (req, res) => {
+    try {
+      const masterKey = String(req.body?.masterKey ?? req.body?.apiKey ?? "").trim();
+      const passphrase = typeof req.body?.passphrase === "string" ? req.body.passphrase : "";
+      if (!masterKey) {
+        return res.status(400).json({ error: "Master Key string is required." });
+      }
+      const keys = isEncryptedKeyBundle(masterKey)
+        ? decryptKeyBundle(masterKey, passphrase)
+        : parseRawApiKeyList(masterKey);
+      if (keys.length === 0) {
+        return res.status(400).json({ error: "No API keys found inside the supplied input." });
+      }
+      const pool = resolveGeminiKeyPool(keys.join("\n"));
+      res.json({
+        ok: true,
+        keys,
+        keyCount: pool.keys.length,
+        slots: pool.slots
+      });
+    } catch (e: any) {
+      res.status(400).json({ error: e?.message || "Failed to decrypt Master Key." });
+    }
   });
 
   app.post("/api/config/apikey", async (req, res) => {
     try {
-      const key: string = (req.body?.apiKey ?? "").toString().trim();
-      if (!key) {
-        return res.status(400).json({ error: "API key is required." });
+      const rawInput: string = (req.body?.apiKey ?? "").toString().trim();
+      const passphrase: string = typeof req.body?.passphrase === "string" ? req.body.passphrase : "";
+      if (!rawInput) {
+        return res.status(400).json({ error: "API key or Master Key is required." });
       }
-      // Validate the key by listing models — this checks authentication only,
-      // without depending on any single model's availability or per-model
-      // quota (a 429 on one model must NOT read as an invalid key). We only
-      // reject on genuine auth failures; transient/network errors still save,
-      // since the live connection will surface any real problem later.
+
+      let pool;
       try {
-        const test = new GoogleGenAI({ apiKey: key });
-        const pager = await test.models.list();
-        await pager[Symbol.asyncIterator]().next(); // force the first request
-      } catch (e: any) {
-        const msg = String(e?.message || e);
-        const isAuthError =
-          /API[_ ]?KEY|PERMISSION_DENIED|UNAUTHENTICATED|invalid|401|403/i.test(msg);
-        if (isAuthError) {
-          logError(`APIKEY_VALIDATION_REJECTED: ${msg}`);
-          return res.status(400).json({
-            error: "That key was rejected by Google. Check it and try again.",
-          });
-        }
-        logError(`APIKEY_VALIDATION_SOFT_FAIL (saving anyway): ${msg}`);
+        pool = resolveGeminiKeyPool(rawInput, passphrase);
+      } catch (parseErr: any) {
+        return res.status(400).json({ error: parseErr?.message || "Invalid Master Key bundle." });
       }
-      await setGeminiApiKey(key);
-      logCommand("APIKEY_SAVED");
-      // Close stale WebSocket sessions so clients reconnect with the newly saved key
+      if (!pool.voiceKey) {
+        return res.status(400).json({ error: "No valid API key found." });
+      }
+
+      // Validate active key(s) by listing models — checks auth only, never penalizing 429 quota.
+      for (let i = 0; i < Math.min(pool.keys.length, 2); i++) {
+        const candidateKey = pool.keys[i];
+        try {
+          const test = new GoogleGenAI({ apiKey: candidateKey });
+          const pager = await test.models.list();
+          await pager[Symbol.asyncIterator]().next();
+        } catch (e: any) {
+          const msg = String(e?.message || e);
+          const isAuthError = /API[_ ]?KEY|PERMISSION_DENIED|UNAUTHENTICATED|invalid|401|403/i.test(msg);
+          if (isAuthError) {
+            logError(`APIKEY_VALIDATION_REJECTED (slot ${i + 1}): ${msg}`);
+            return res.status(400).json({
+              error: `Key in Slot ${i + 1} was rejected by Google. Check it and try again.`,
+            });
+          }
+          logError(`APIKEY_VALIDATION_SOFT_FAIL (slot ${i + 1}, saving anyway): ${msg}`);
+        }
+      }
+
+      // Always store multiple keys or locked P1 bundles as portable MEERA_KEYS_V1 so restarts never lock out.
+      const valueToStore =
+        pool.keys.length > 1 || isEncryptedKeyBundle(rawInput)
+          ? encryptKeyBundle(pool.keys)
+          : pool.keys[0];
+
+      await setGeminiApiKey(valueToStore);
+      logCommand(`APIKEY_SAVED (slots=${pool.keys.length}, bundle=${pool.isBundle})`);
+      // Close stale WebSocket sessions so clients reconnect with the newly saved key(s)
       wss.clients.forEach((client) => {
         try {
           client.close(1000, "API key updated");
         } catch { }
       });
-      res.json({ ok: true, hasApiKey: true });
+      res.json({
+        ok: true,
+        hasApiKey: true,
+        isBundle: pool.isBundle,
+        keyCount: pool.keys.length,
+        slots: pool.slots,
+        ...(pool.keys.length > 1 ? { masterKey: valueToStore } : {})
+      });
     } catch (e: any) {
       logError(`APIKEY_SAVE_ERROR: ${e?.message || e}`);
       res.status(500).json({ error: e?.message || "Failed to save API key." });
@@ -545,23 +1428,66 @@ async function startServer() {
     });
   });
 
-  // V2: Logs API — returns recent log entries (last 100 lines) for display.
+  // V2: Logs API — returns recent log entries (default 150, max 400 lines) for display.
   app.get("/api/logs/:file", async (req, res) => {
     try {
       const fileName = String(req.params.file);
       // Whitelist to prevent directory traversal.
-      if (!["commands", "startup", "errors"].includes(fileName)) {
-        return res.status(400).json({ error: "Invalid log file. Use: commands, startup, or errors." });
+      if (!["commands", "startup", "errors", "live_trace"].includes(fileName)) {
+        return res.status(400).json({ error: "Invalid log file. Use: live_trace, commands, startup, or errors." });
       }
+      const rawLimit = Number(req.query.limit || 150);
+      const limit = Number.isFinite(rawLimit) ? Math.min(400, Math.max(20, rawLimit)) : 150;
       const logPath = path.join(LOGS_DIR, `${fileName}.log`);
       if (!fs.existsSync(logPath)) {
         return res.json({ lines: [], file: fileName });
       }
       const content = fs.readFileSync(logPath, "utf-8");
-      const lines = content.split("\n").filter(Boolean).slice(-100);
+      const lines = content.split("\n").filter(Boolean).slice(-limit);
       res.json({ lines, file: fileName });
     } catch (e: any) {
       res.status(500).json({ error: e.message });
+    }
+  });
+
+  app.get("/api/slot3/state", async (_req, res) => {
+    try {
+      const [proposals, learnings] = await Promise.all([
+        dbListAgentProposals(20),
+        dbGetRecentAgentLearnings(20)
+      ]);
+      res.json({
+        jobs: listSlot3Jobs(15),
+        proposals,
+        learnings
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Failed reading Slot 3 state." });
+    }
+  });
+
+  app.post("/api/slot3/proposals/:id/approve", async (req, res) => {
+    try {
+      const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+      const result = await approveAndApplyMeeraProposal(String(req.params.id || ""), appRoot);
+      if (!result.ok) {
+        return res.status(400).json(result);
+      }
+      logCommand(`SLOT3_PROPOSAL_APPLIED id=${req.params.id} commit=${result.commitHash || "none"}`);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Approval execution failed." });
+    }
+  });
+
+  app.post("/api/slot3/proposals/:id/reject", async (req, res) => {
+    try {
+      const result = await rejectMeeraProposal(String(req.params.id || ""));
+      if (!result.ok) return res.status(400).json(result);
+      logCommand(`SLOT3_PROPOSAL_REJECTED id=${req.params.id}`);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Reject failed." });
     }
   });
 
@@ -691,15 +1617,88 @@ async function startServer() {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit("connection", ws, request);
       });
+    } else if (pathname === "/ws/board" && isLocalOrigin) {
+      boardWss.handleUpgrade(request, socket, head, (ws) => {
+        boardWss.emit("connection", ws, request);
+      });
     } else {
       socket.destroy();
     }
   });
 
+  boardWss.on("connection", (boardWs) => {
+    if (studyBoardSteps.length > 0) {
+      try {
+        boardWs.send(JSON.stringify({ type: "study_board_replay", steps: studyBoardSteps }));
+      } catch { }
+    }
+    boardWs.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (msg.type === "board_snapshot" && activeBoardInputSink) {
+          activeBoardInputSink({
+            image: msg.image,
+            note: msg.note,
+            highlightedItems: Array.isArray(msg.highlightedItems) ? msg.highlightedItems.map((s: any) => String(s)).slice(0, 10) : []
+          });
+          boardWs.send(JSON.stringify({ type: "board_ack", ok: true }));
+        } else if (msg.type === "board_clear_all") {
+          studyBoardSteps.length = 0;
+          activeBoardStepIndex = -1;
+          currentBoardHighlights = { stepId: "", items: [], boxes: [] };
+          persistStudyBoardSteps();
+          broadcastStudyBoard({ type: "study_board", payload: { action: "clear", timestamp: Date.now() }, stepIndex: -1, totalSteps: 0 });
+        } else if (msg.type === "board_highlight_update") {
+          currentBoardHighlights = {
+            stepId: String(msg.stepId || ""),
+            items: Array.isArray(msg.highlightedItems) ? msg.highlightedItems.map((s: any) => String(s)).slice(0, 12) : [],
+            boxes: Array.isArray(msg.highlightBoxes) ? msg.highlightBoxes.slice(0, 12) : []
+          };
+        } else if (msg.type === "board_nav") {
+          const idx = Number(msg.index);
+          if (Number.isFinite(idx) && idx >= 0 && idx < studyBoardSteps.length) {
+            activeBoardStepIndex = idx;
+          }
+        } else if (msg.type === "board_sync_step" && msg.step && msg.step.id) {
+          const idx = studyBoardSteps.findIndex((s) => s.id === msg.step.id);
+          if (idx >= 0) {
+            studyBoardSteps[idx] = msg.step;
+            activeBoardStepIndex = idx;
+          } else {
+            studyBoardSteps.push(msg.step);
+            if (studyBoardSteps.length > 40) studyBoardSteps.shift();
+            activeBoardStepIndex = studyBoardSteps.length - 1;
+          }
+          persistStudyBoardSteps();
+        } else if (msg.type === "board_new_step" && msg.step) {
+          studyBoardSteps.push(msg.step);
+          if (studyBoardSteps.length > 40) studyBoardSteps.shift();
+          activeBoardStepIndex = studyBoardSteps.length - 1;
+          persistStudyBoardSteps();
+        } else if (msg.type === "board_delete_step") {
+          const targetId = String(msg.stepId || "").trim();
+          const idx = targetId ? studyBoardSteps.findIndex((s) => s.id === targetId) : Number(msg.index);
+          if (idx >= 0 && idx < studyBoardSteps.length) {
+            studyBoardSteps.splice(idx, 1);
+            clampBoardIndex();
+            persistStudyBoardSteps();
+            const raw = JSON.stringify({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
+            boardWss.clients.forEach((c) => {
+              if (c.readyState === WebSocket.OPEN) { try { c.send(raw); } catch { } }
+            });
+          }
+        }
+      } catch { }
+    });
+  });
+
   // Handle client WebSocket Connection
   wss.on("connection", async (clientWs) => {
     console.log("Client WebSocket connected to /live");
-    const apiKey = getGeminiApiKey();
+    const keyPool = getGeminiKeyPool();
+    const apiKey = keyPool.voiceKey;
+    const workerApiKey = keyPool.workerKey || apiKey;
+    const reserveApiKeys = keyPool.reserveKeys || [];
 
     if (!apiKey) {
       console.error("No Gemini API key configured.");
@@ -720,6 +1719,19 @@ async function startServer() {
           }
         }
       });
+      const workerAi = (!workerApiKey || workerApiKey === apiKey)
+        ? ai
+        : new GoogleGenAI({
+            apiKey: workerApiKey,
+            httpOptions: {
+              headers: {
+                'User-Agent': 'aistudio-build',
+              }
+            }
+          });
+      console.log(
+        `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot1 | Brain2=${keyPool.keys.length >= 2 ? "Slot2(isolated)" : "Slot1(shared)"} | Reserve=${reserveApiKeys.length}`
+      );
 
       clientWs.send(JSON.stringify({ type: "status", status: "connecting_gemini" }));
 
@@ -732,9 +1744,64 @@ async function startServer() {
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
       let currentModelResponseText = "";
+      let pendingUserTurnTexts: string[] = [];
+      let pendingUserDialogueCount = 0;
+      let suppressTrailingInputUntilMs = 0;
+      const waIntroducedChats = new Set<string>();
+      let waIntroducedChatsHydrated = false;
+      const formatWhatsAppLivePrompt = (kind: "incoming" | "no_response", data: {
+        chat_id: string;
+        sender: string;
+        chat_name: string;
+        message: string;
+        is_group?: boolean;
+        intro_sent?: boolean;
+        voice_note?: boolean;
+        reactions_note?: string;
+        recent_voice_context?: string;
+      }) => {
+        const tag = kind === "incoming" ? "WHATSAPP_INCOMING" : "WHATSAPP_USER_NO_RESPONSE";
+        const meta = kind === "incoming"
+          ? `group=${Boolean(data.is_group)} | intro_sent=${Boolean(data.intro_sent)}${data.voice_note ? " | voice_note=true" : ""}${data.reactions_note || ""}`
+          : "timeout=20s";
+        const voiceCtx = data.recent_voice_context ? ` | recent_user_voice_rules="${data.recent_voice_context}"` : "";
+        return (
+          `[${tag}] EXTERNAL_THIRD_PARTY_CONTACT=true (NOT the voice-call user! Never assume '${data.sender}' is the voice user, never call them 'boss'/'बॉस', and never apply their statements or identity onto the voice user) | ` +
+          `chat_id="${data.chat_id}" | from="${data.sender}" | chat="${data.chat_name}" | ${meta}${voiceCtx} | message="${data.message}"`
+        );
+      };
+      const recentChatReactions = new Map<string, string[]>();
+      const pendingVoiceEscalations: Array<{ chatId: string; text: string }> = [];
+      let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
       const sessionStartTimeIso = new Date().toISOString();
       let lastSynthesizedLength = 0;
+
+      const discardPendingUserTurn = () => {
+        pendingUserTurnTexts = [];
+        while (
+          pendingUserDialogueCount > 0 &&
+          dialogueHistory.length > 0 &&
+          dialogueHistory[dialogueHistory.length - 1].role === "user"
+        ) {
+          dialogueHistory.pop();
+          pendingUserDialogueCount--;
+        }
+        pendingUserDialogueCount = 0;
+      };
+
+      const flushPendingUserTurn = () => {
+        if (pendingUserTurnTexts.length === 0) return;
+        const combined = pendingUserTurnTexts.join(" ").replace(/\s+/g, " ").trim();
+        pendingUserTurnTexts = [];
+        pendingUserDialogueCount = 0;
+        if (combined) {
+          if (pendingWaEscalation?.askedUserAloud) {
+            clearPendingWaEscalation();
+          }
+          dbInsertUserTranscript(sessionEpisodeId, combined).catch(() => { });
+        }
+      };
 
       // Proactive Intelligence & Heuristic State
       let hasGreetedThisSession = false;
@@ -748,31 +1815,490 @@ async function startServer() {
       let isScreenSharingActive = false;
       let screenShareWatchdog: NodeJS.Timeout | null = null;
       let episodeDebounceTimer: NodeJS.Timeout | null = null;
+      let waEscalationTimer: NodeJS.Timeout | null = null;
+      let pendingWaEscalation: {
+        chat_id: string;
+        chat_name: string;
+        sender: string;
+        body: string;
+        escalationDeliveredToVoice: boolean;
+        askedUserAloud: boolean;
+        resolved: boolean;
+      } | null = null;
 
-      const dynamicDesktopTools = dynamicDesktopToolSchemas;
-      const geminiMcpTools = dynamicMcpTools.map((tool: any) => ({
-        name: tool.name,
-        description: tool.description || `MCP tool ${tool.name}`,
-        parameters: tool.inputSchema || { type: Type.OBJECT, properties: {} }
-      }));
-      console.log(`[MCP] Advertising ${geminiMcpTools.length} MCP tools to Gemini Live session:`, dynamicMcpTools.map((t: any) => t.name).join(", "));
-      console.log(`[Desktop Agent Native] Loaded ${dynamicDesktopTools.length} native desktop tools:`, Array.from(dynamicDesktopToolNames).join(", "));
+      const clearPendingWaEscalation = (onlyChatId?: string) => {
+        if (onlyChatId && pendingWaEscalation && pendingWaEscalation.chat_id !== onlyChatId) {
+          for (let i = pendingVoiceEscalations.length - 1; i >= 0; i--) {
+            if (pendingVoiceEscalations[i].chatId === onlyChatId) pendingVoiceEscalations.splice(i, 1);
+          }
+          return;
+        }
+        if (waEscalationTimer) {
+          clearTimeout(waEscalationTimer);
+          waEscalationTimer = null;
+        }
+        if (onlyChatId) {
+          for (let i = pendingVoiceEscalations.length - 1; i >= 0; i--) {
+            if (pendingVoiceEscalations[i].chatId === onlyChatId) pendingVoiceEscalations.splice(i, 1);
+          }
+        } else {
+          pendingVoiceEscalations.length = 0;
+        }
+        pendingWaEscalation = null;
+      };
+
+      const summarizeMcpPayload = (val: unknown, maxLen: number): string => {
+        try {
+          const raw = typeof val === "string" ? val : JSON.stringify(val ?? {});
+          const compact = raw.replace(/\s+/g, " ").trim();
+          return compact.length > maxLen ? compact.slice(0, maxLen) + "..." : compact;
+        } catch {
+          return "";
+        }
+      };
+
+      const sanitizeWhatsAppOutboundText = (rawText: string): string => {
+        if (!rawText) return rawText;
+        let cleaned = rawText
+          .replace(/\bdescription(?:\s+description)+\b/gi, "")
+          .replace(/\b(hoon|hun|hai|hain|tha|thi|the|ho|diya|raha|rahi|kar|abhi|haan|sorry|nahi|karo|bhej|gaya|gayi)\s+description(?=[.,!?;:\s\u{1F300}-\u{1FAFF}]|$)/giu, "$1");
+        cleaned = cleaned.replace(/\s{2,}/g, " ").replace(/\s+([.,!?;:])/g, "$1").trim();
+        return cleaned || rawText;
+      };
+
+      let lastConsolidatedTurnCount = 0;
+      let lastConsolidatedAtMs = 0;
+      const runConsolidatedSync = async (force = false) => {
+        const memKey = workerApiKey || apiKey;
+        const turnDelta = dialogueHistory.length - lastConsolidatedTurnCount;
+        const timeDelta = Date.now() - lastConsolidatedAtMs;
+        if (!force && turnDelta < 6 && timeDelta < 90000) return;
+        lastConsolidatedTurnCount = dialogueHistory.length;
+        lastConsolidatedAtMs = Date.now();
+        try {
+          const updated = await processConversationSlice(memKey, dialogueHistory);
+          if (updated) {
+            console.log("[Memory Sync] Sending refreshed memory list to client.");
+            clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(updated) }));
+          }
+        } catch (err) {
+          console.error("[Memory Sync] Error running background consolidation:", err);
+        }
+
+        synthesizeSessionEpisode(memKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
+          .then((ep) => {
+            if (ep) console.log(`[Session Diary Live] Saved conversation episode: "${ep.title}" (${ep.id})`);
+          })
+          .catch((err) => {
+            console.warn("[Session Diary Live] Synthesis notice:", err?.message || err);
+          });
+      };
+
+      const scheduleMemoryConsolidation = () => {
+        if (episodeDebounceTimer) clearTimeout(episodeDebounceTimer);
+        episodeDebounceTimer = setTimeout(() => {
+          if (dialogueHistory.length >= 2 && !isModelSpeaking) {
+            void runConsolidatedSync(false);
+          }
+        }, 8000);
+      };
+
+      const recordMcpActivity = (entryText: string) => {
+        const clean = entryText.replace(/\s+/g, " ").trim();
+        if (!clean) return;
+        dialogueHistory.push({ role: "tool", text: clean });
+        dbInsertMeeraTranscript(sessionEpisodeId, clean).catch(() => { });
+        scheduleMemoryConsolidation();
+      };
+
+      const WA_WORKER_CORE_TOOLS = new Set([
+        "mcp_whatsapp_whatsapp_send_message",
+        "mcp_whatsapp_whatsapp_send_voice_note",
+        "mcp_whatsapp_whatsapp_get_chat_messages",
+        "mcp_whatsapp_whatsapp_list_chats",
+        "mcp_whatsapp_whatsapp_react_message",
+        "mcp_whatsapp_whatsapp_transcribe_voice",
+        "mcp_whatsapp_whatsapp_search_contacts"
+      ]);
+
+      const recentWaSentDedup = new Map<string, number>();
+      const executeMcpToolCore = async (
+        actualToolName: string,
+        rawArgs: any,
+        onOAuthHint?: (text: string, isErr: boolean) => void
+      ): Promise<{ enriched: any; isToolError: boolean; isWaOutboundTool: boolean; sentChatId: string }> => {
+        const toolMeta = dynamicMcpTools.find((t: any) => t.name === actualToolName);
+        const srvId = toolMeta?._mcpServer || actualToolName.split("_")[1];
+        const isWaOutboundTool = (
+          actualToolName === "mcp_whatsapp_whatsapp_send_message" ||
+          actualToolName === "mcp_whatsapp_whatsapp_react_message" ||
+          actualToolName === "mcp_whatsapp_whatsapp_send_voice_note"
+        );
+        let tempSynthesizedWavPath: string | null = null;
+        try {
+          const mcpArgs: Record<string, any> = { ...(rawArgs || {}) };
+          if (actualToolName === "mcp_whatsapp_whatsapp_send_message" && typeof mcpArgs.message === "string") {
+            mcpArgs.message = sanitizeWhatsAppOutboundText(mcpArgs.message);
+          }
+          if (isWaOutboundTool) {
+            const targetChat = String(mcpArgs.chat_id || "").trim();
+            const bodySig = actualToolName === "mcp_whatsapp_whatsapp_send_message"
+              ? String(mcpArgs.message || "").trim().toLowerCase()
+              : (actualToolName === "mcp_whatsapp_whatsapp_send_voice_note"
+                  ? String(mcpArgs.text || "").trim().toLowerCase()
+                  : String(mcpArgs.emoji || "").trim());
+            const dedupeKey = `${actualToolName}:${targetChat}:${bodySig}`;
+            const prevSentAt = recentWaSentDedup.get(dedupeKey) || 0;
+            if (bodySig && prevSentAt && Date.now() - prevSentAt < 45000) {
+              return {
+                enriched: { ok: true, deduplicated: true, skipped: "Duplicate outbound WhatsApp send blocked within 45s." },
+                isToolError: false,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
+            if (bodySig) recentWaSentDedup.set(dedupeKey, Date.now());
+          }
+          if (actualToolName === "mcp_whatsapp_whatsapp_send_voice_note") {
+            if (typeof mcpArgs.text === "string") {
+              mcpArgs.text = sanitizeWhatsAppOutboundText(mcpArgs.text);
+            }
+            if (!mcpArgs.audio_path && typeof mcpArgs.text === "string" && mcpArgs.text.trim()) {
+              tempSynthesizedWavPath = await synthesizeMeeraVoiceToTempWav(ai, mcpArgs.text, activeSpeechVoiceName);
+              mcpArgs.audio_path = tempSynthesizedWavPath;
+            }
+          }
+          if (actualToolName === "mcp_whatsapp_whatsapp_transcribe_voice" && typeof mcpArgs.message_id === "string") {
+            const cachedVoice = waVoiceTranscriptCache.get(mcpArgs.message_id.trim());
+            if (cachedVoice) {
+              return {
+                enriched: {
+                  ok: true,
+                  cached: true,
+                  chat_id: mcpArgs.chat_id,
+                  message_id: mcpArgs.message_id.trim(),
+                  timestamp_local: cachedVoice.timestampLocal,
+                  transcript: cachedVoice.transcript
+                },
+                isToolError: false,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
+          }
+          logCommand(`MCP_CALL ${actualToolName} ${JSON.stringify(mcpArgs)}`);
+          const rawOutput = await mcpManager.call(actualToolName, mcpArgs);
+
+          const contentText = Array.isArray(rawOutput?.content)
+            ? rawOutput.content.map((c: any) => c.text || "").join(" ")
+            : JSON.stringify(rawOutput || "");
+          if (onOAuthHint) onOAuthHint(contentText, Boolean((rawOutput as any)?.isError));
+
+          const isToolError = Boolean((rawOutput as any)?.isError);
+          let enriched = enrichMcpErrorOutput(actualToolName, rawOutput, toolMeta?.inputSchema, mcpManager.status(srvId));
+          if (actualToolName === "mcp_whatsapp_whatsapp_transcribe_voice" && !isToolError) {
+            try {
+              const voiceMeta = JSON.parse(contentText || "{}");
+              const cachedHit = voiceMeta?.message_id ? waVoiceTranscriptCache.get(String(voiceMeta.message_id)) : undefined;
+              if (cachedHit) {
+                if (voiceMeta.audio_path) await fs.promises.unlink(voiceMeta.audio_path).catch(() => { });
+                enriched = {
+                  ok: true,
+                  cached: true,
+                  chat_id: voiceMeta.chat_id,
+                  message_id: voiceMeta.message_id,
+                  fromMe: voiceMeta.fromMe,
+                  timestamp_local: voiceMeta.timestamp_local || cachedHit.timestampLocal,
+                  transcript: cachedHit.transcript
+                };
+              } else if (voiceMeta?.ok && voiceMeta.audio_path) {
+                const transcript = await transcribeAudioFileWithGemini(ai, voiceMeta.audio_path, voiceMeta.mime_type);
+                enriched = {
+                  ok: Boolean(transcript),
+                  chat_id: voiceMeta.chat_id,
+                  message_id: voiceMeta.message_id,
+                  fromMe: voiceMeta.fromMe,
+                  timestamp_local: voiceMeta.timestamp_local,
+                  ...(transcript ? { transcript } : { error: "Could not transcribe voice note audio." })
+                };
+                if (transcript) {
+                  cacheWaVoiceTranscript(voiceMeta.message_id, transcript, voiceMeta.timestamp_local);
+                  recordMcpActivity(`[WHATSAPP VOICE NOTE HEARD] Chat: ${voiceMeta.chat_id} | Transcript: ${transcript.slice(0, 600)}`);
+                }
+              }
+            } catch { }
+          }
+          const sentChatId = isWaOutboundTool ? String(mcpArgs?.chat_id || "").trim() : "";
+          if (isWaOutboundTool) {
+            const sentBody = actualToolName === "mcp_whatsapp_whatsapp_send_message"
+              ? String(mcpArgs.message || "")
+              : actualToolName === "mcp_whatsapp_whatsapp_send_voice_note"
+                ? `Voice note: ${String(mcpArgs.text || "(audio)")}`
+                : `Reaction ${String(mcpArgs?.emoji || "")}`;
+            if (!isToolError) {
+              if (sentChatId && !waIntroducedChats.has(sentChatId)) {
+                waIntroducedChats.add(sentChatId);
+                dbSetSettingsPatch({ waIntroducedChats: Array.from(waIntroducedChats).slice(-150) }).catch(() => { });
+              }
+              clearPendingWaEscalation(sentChatId || undefined);
+              recordMcpActivity(`[WHATSAPP SENT] Chat: ${sentChatId || "chat"} | ${actualToolName === "mcp_whatsapp_whatsapp_send_message" ? "Message" : "Action"}: ${sentBody.slice(0, 600)}`);
+            }
+          } else if (
+            actualToolName !== "mcp_whatsapp_whatsapp_link_status" &&
+            actualToolName !== "mcp_whatsapp_whatsapp_status" &&
+            actualToolName !== "mcp_whatsapp_whatsapp_transcribe_voice"
+          ) {
+            recordMcpActivity(
+              `[MCP ${srvId} | ${actualToolName}] Args: ${summarizeMcpPayload(mcpArgs, 220)} | Result: ${summarizeMcpPayload(contentText, 500)}`
+            );
+          }
+          return { enriched, isToolError, isWaOutboundTool, sentChatId };
+        } finally {
+          if (tempSynthesizedWavPath) {
+            await fs.promises.unlink(tempSynthesizedWavPath).catch(() => { });
+          }
+        }
+      };
+
+      const buildVoiceEscalationText = (chatId: string, sender: string, question: string) =>
+        `[WHATSAPP_ESCALATION_FOR_USER] External WhatsApp contact "${sender || chatId}" (chat_id="${chatId}") needs the user's answer: "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
+
+      const deliverToVoiceWhenIdle = (chatId: string, text: string, isWaEscalation = false) => {
+        if (isClientClosed) return;
+        const canSendNow =
+          Boolean(activeSession) &&
+          !isSessionClosedGlobal &&
+          !isReconnectingGlobal &&
+          !isModelSpeaking &&
+          pendingUserTurnTexts.length === 0;
+        if (canSendNow) {
+          try {
+            if (isWaEscalation && pendingWaEscalation) {
+              pendingWaEscalation.escalationDeliveredToVoice = true;
+            }
+            activeSession.sendRealtimeInput({ text });
+            return;
+          } catch { }
+        }
+        const existingIdx = pendingVoiceEscalations.findIndex((x) => x.chatId === chatId);
+        if (existingIdx >= 0) {
+          pendingVoiceEscalations[existingIdx] = { chatId, text };
+        } else if (pendingVoiceEscalations.length < 6) {
+          pendingVoiceEscalations.push({ chatId, text });
+        }
+      };
+
+      const deliverWhatsAppEscalationToVoice = (escChatId: string, escSender: string, escQuestion: string) => {
+        if (!escChatId) return;
+        if (!pendingWaEscalation || pendingWaEscalation.chat_id !== escChatId) {
+          clearPendingWaEscalation();
+          pendingWaEscalation = {
+            chat_id: escChatId,
+            chat_name: escSender || escChatId,
+            sender: escSender || escChatId,
+            body: escQuestion,
+            escalationDeliveredToVoice: false,
+            askedUserAloud: false,
+            resolved: false
+          };
+        } else {
+          pendingWaEscalation.body = escQuestion || pendingWaEscalation.body;
+          pendingWaEscalation.escalationDeliveredToVoice = false;
+          pendingWaEscalation.askedUserAloud = false;
+          pendingWaEscalation.resolved = false;
+        }
+        logLiveTrace("WHATSAPP_ESCALATED_TO_VOICE", { session: sessionEpisodeId, chat_id: escChatId, sender: escSender });
+        deliverToVoiceWhenIdle(escChatId, buildVoiceEscalationText(escChatId, escSender, escQuestion), true);
+      };
+
+      let isSessionClosedGlobal = false;
+      let isReconnectingGlobal = false;
+      let waWorkerSyncedDialogueIndex = 0;
+
+      const formatWorkerContextLine = (entry: { role: string; text: string }): string => {
+        const txt = String(entry?.text || "").replace(/\s+/g, " ").trim();
+        if (!txt) return "";
+        if (entry.role === "user") return `User: ${txt}`;
+        if (entry.role === "model") return `Meera(Voice): ${txt}`;
+        return `[Activity]: ${txt}`;
+      };
+
+      const waWorker = new WhatsAppIsolatedWorker({
+        ai: workerAi,
+        getSpeechVoiceName: () => activeSpeechVoiceName,
+        logTrace: (event, data) => logLiveTrace(event, { session: sessionEpisodeId, ...(data || {}) }),
+        logError: (msg) => logError(msg),
+        getSystemInstruction: async () => {
+          const memKey = workerApiKey || apiKey;
+          const [allMemories, workerRecentTurns, workerRecentEpisodes] = await Promise.all([
+            loadMemories(memKey),
+            dbGetRecentDialogueTurns(28),
+            dbGetRecentEpisodes(3)
+          ]);
+          const relevantMemories = allMemories.filter((m) =>
+            m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice"
+          );
+          const waSafetyDirective =
+            coreDirectivesList.find((d) => /^WHATSAPP RULES:/i.test(d)) ||
+            "WHATSAPP RULES: Handle WhatsApp messages politely as Meera (personal companion, NEVER 'assistant'/'bot'). Call ask_user_about_whatsapp ONLY when unknown personal user details or messaging another contact is requested.";
+          const personaLine = coreDirectivesList[0] || "You are Meera, a warm Indian personal companion speaking natural Hinglish.";
+          const currentSessionLines = dialogueHistory
+            .slice(-30)
+            .map(formatWorkerContextLine)
+            .filter(Boolean);
+          waWorkerSyncedDialogueIndex = dialogueHistory.length;
+          const liveSessionBlock = currentSessionLines.length > 0
+            ? `\n\nCURRENT LIVE VOICE & ACTION CONTEXT (what Brain 1 and the user just discussed/executed in this session):\n${currentSessionLines.join("\n")}\n`
+            : "";
+          const workerPrompt =
+            `${personaLine}\n\n` +
+            `${waSafetyDirective}\n\n` +
+            "ISOLATED WHATSAPP HANDLER MODE (ALL LIVE INCOMING WHATSAPP MESSAGES — DMs, GROUPS & ALERTS):\n" +
+            "- You are Meera's dedicated background WhatsApp handler for LIVE incoming messages arriving while MEERA is running.\n" +
+            "- Check ACTIVE WORKING MEMORIES, RECENT CONVERSATION RECAP, CURRENT LIVE VOICE & ACTION CONTEXT, and 'recent_user_voice_rules' FIRST! Follow any user rule (e.g. reply to a group, ignore someone, custom status) dynamically.\n" +
+            "- You NEVER talk directly to the voice user (spoken audio here is discarded) and NEVER interrupt mid-speech — act strictly via tools.\n" +
+            "- STRICT FILE / 3RD-PARTY / AMBIGUITY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats, and NEVER send a reply if the recipient identity or requested action is ambiguous without calling 'ask_user_about_whatsapp' first to confirm with Sourabh!\n" +
+            "- INCOMING LIVE ROUTING ('[WHATSAPP_INCOMING]'):\n" +
+            "  1) 'mcp_whatsapp_whatsapp_send_message' OR 'mcp_whatsapp_whatsapp_send_voice_note' (when voice_note=true unless asked to text): Handle live 1-on-1 personal DMs (greetings, casual chat, known 'recallMemory'/recap/live-context facts, sleep/away) directly in that exact 'chat_id'. For GROUP chats ('group=true'): obey any saved user directive/rule for that group first; otherwise stay_silent on casual group chatter/jokes unless someone directly addresses Sourabh/Meera or asks something urgent where you should ask Sourabh via 'ask_user_about_whatsapp'. NEVER call external contacts 'बॉस'/'boss'.\n" +
+            "  2) 'ask_user_about_whatsapp(chat_id, sender, question)': Notify the main voice brain (non-interrupting when idle) when unknown personal user plans/answers are asked, contacting a 3rd person, sharing/forwarding files, or unclear queries.\n" +
+            "  3) 'stay_silent(reason)': Default for automated delivery/OTP/promo alerts, unrelated group chatter (unless user rules say otherwise), 'bye'/closed threads, or ignored contacts.\n" +
+            "  4) '[WHATSAPP_USER_NO_RESPONSE]' (20s timeout): Send polite neutral middle-ground reply via 'mcp_whatsapp_whatsapp_send_message'." +
+            liveSessionBlock;
+          return formatSystemInstructionsWithMemories(workerPrompt, relevantMemories, workerRecentTurns, workerRecentEpisodes);
+        },
+        getToolDeclarations: () => {
+          const waTools = dynamicMcpTools
+            .filter((t: any) => WA_WORKER_CORE_TOOLS.has(t.name))
+            .map((tool: any) => ({
+              name: tool.name,
+              description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 160),
+              parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 80)
+            }));
+          return [
+            ...waTools,
+            {
+              name: "recallMemory",
+              description: "Search user memories, contacts, relationships, and recent WhatsApp/conversation transcripts.",
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  query: { type: Type.STRING, description: "Keyword, person name, or topic to recall." }
+                },
+                required: ["query"]
+              }
+            },
+            {
+              name: "ask_user_about_whatsapp",
+              description: "Escalate to the live voice user when the WhatsApp sender asks unknown personal facts about the user, asks 'wapis puchho'/'puchha?', or asks to contact another person. NEVER call this for greetings/small talk/general questions.",
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  chat_id: { type: Type.STRING, description: "WhatsApp chat_id awaiting user response." },
+                  sender: { type: Type.STRING, description: "Sender display name." },
+                  question: { type: Type.STRING, description: "Concise question for the voice user." }
+                },
+                required: ["chat_id", "question"]
+              }
+            },
+            {
+              name: "stay_silent",
+              description: "Finish turn without sending any WhatsApp reply (e.g. 'bye', spam, or ignored teacher contact).",
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  reason: { type: Type.STRING, description: "Why no WhatsApp reply is needed." }
+                },
+                required: ["reason"]
+              }
+            }
+          ];
+        },
+        executeToolCall: async (toolName, args) => {
+          if (toolName === "stay_silent") {
+            const reason = String(args?.reason || "out_of_context");
+            logLiveTrace("WA_WORKER_SILENT", { session: sessionEpisodeId, reason: reason.slice(0, 140) });
+            return { ok: true, status: "silent", reason };
+          }
+          if (toolName === "recallMemory") {
+            const { combinedFormatted } = await searchMemoriesAndEpisodes(String(args?.query || ""), workerApiKey || apiKey, { topK: 6 });
+            return { results: combinedFormatted };
+          }
+          if (toolName === "ask_user_about_whatsapp") {
+            const escChatId = String(args?.chat_id || "").trim();
+            const escSender = String(args?.sender || escChatId).trim();
+            const escQuestion = String(args?.question || "").trim();
+            deliverWhatsAppEscalationToVoice(escChatId, escSender, escQuestion);
+            return { ok: true, status: "escalated_to_voice_user", timeout_seconds: 20 };
+          }
+          if (WA_WORKER_CORE_TOOLS.has(toolName)) {
+            const { enriched } = await executeMcpToolCore(toolName, args);
+            return enriched;
+          }
+          return { ok: false, error: `Tool '${toolName}' is unavailable in isolated WhatsApp worker.` };
+        }
+      });
+
+      const buildLiveToolSets = () => {
+        const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => ({
+          ...tool,
+          description: truncateSchemaText(tool.description || "", 150),
+          parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
+        }));
+        const coreRawMcpTools = dynamicMcpTools.filter(isCoreLiveMcpTool);
+        const extendedRawMcpTools = dynamicMcpTools.filter((t: any) => !isCoreLiveMcpTool(t));
+        const baseGeminiMcpTools = coreRawMcpTools.map((tool: any) => ({
+          name: tool.name,
+          description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 160),
+          parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 80)
+        }));
+        const extendedServerNames = Array.from(new Set(extendedRawMcpTools.map((t: any) => String(t._mcpServer || "mcp"))));
+        const extendedMcpMetaTool = extendedRawMcpTools.length > 0
+          ? {
+              name: "invoke_extended_mcp_tool",
+              description: `Search or invoke ${extendedRawMcpTools.length} specialized MCP tools (${extendedServerNames.join(", ")}: rich Docs/Sheets formatting, Slides, Tasks, PR reviews, branch ops). Pass 'query' to discover names/params, or 'tool_name' + 'arguments_json' to execute.`,
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  query: { type: Type.STRING, description: "Keyword to search extended tool names and schemas." },
+                  tool_name: { type: Type.STRING, description: "Exact extended MCP tool name to run." },
+                  arguments_json: { type: Type.STRING, description: "JSON object string of arguments for tool_name, e.g. '{\"documentId\":\"...\"}'." }
+                }
+              }
+            }
+          : null;
+        return { dynamicDesktopTools, coreRawMcpTools, extendedRawMcpTools, baseGeminiMcpTools, extendedMcpMetaTool };
+      };
 
       let activeSession: any = null;
       let isClientClosed = false;
       let isReconnecting = false;
       let reconnectionAttempts = 0;
       let reconnectTimer: NodeJS.Timeout | null = null;
+      let activeGoAwayTimer: NodeJS.Timeout | null = null;
       const MAX_RECONNECT_ATTEMPTS = 5;
       const pendingAudioQueue: { data: string; rate: number }[] = [];
       let resumptionHandle: string | undefined = undefined;
       const SUPPORTED_MEERA_VOICES = new Set(["Leda", "Achernar", "Sulafat", "Despina", "Vindemiatrix", "Zephyr", "Kore", "Aoede"]);
       const DEFAULT_MEERA_VOICE = "Despina";
-      let useTranscriptionLanguageHints = true;
+      // inputAudioTranscription.languageCodes triggers intermittent mid-session 1007 "Precondition check failed"
+      // on gemini-3.1-flash-live-preview; empty {} enables auto multilingual ASR cleanly.
+      let useTranscriptionLanguageHints = false;
+      let useSpeechLanguageCode = true;
+      let useNonBlockingToolBehavior = true;
       const disableLanguageHintsIfRejected = (errText: string, code?: number) => {
-        if (useTranscriptionLanguageHints && (code === 1007 || /language|transcription|invalid/i.test(errText))) {
-          console.warn("[Gemini Live] Upstream rejected inputAudioTranscription.languageCodes; falling back to auto.");
-          useTranscriptionLanguageHints = false;
+        if ((useTranscriptionLanguageHints || useSpeechLanguageCode || useNonBlockingToolBehavior) && (code === 1007 || /language|transcription|speechConfig|behavior|non_blocking|scheduling|invalid/i.test(errText))) {
+          if (useNonBlockingToolBehavior && /behavior|non_blocking|scheduling|1007/i.test(errText)) {
+            console.warn("[Gemini Live] Upstream rejected NON_BLOCKING tool behavior; falling back to default blocking tools.");
+            useNonBlockingToolBehavior = false;
+          }
+          if (useSpeechLanguageCode) {
+            console.warn("[Gemini Live] Upstream rejected speechConfig.languageCode; falling back to default speechConfig.");
+            useSpeechLanguageCode = false;
+          }
+          if (useTranscriptionLanguageHints) {
+            console.warn("[Gemini Live] Upstream rejected inputAudioTranscription.languageCodes; falling back to auto.");
+            useTranscriptionLanguageHints = false;
+          }
         }
       };
       const resolveAudioRate = (rateValue: any, fallback = 16000) => {
@@ -787,6 +2313,7 @@ async function startServer() {
         if (reconnectionAttempts >= MAX_RECONNECT_ATTEMPTS) {
           console.warn(`[Gemini Live] Reached max reconnection attempts (${MAX_RECONNECT_ATTEMPTS}). User appears offline.`);
           isReconnecting = false;
+          isReconnectingGlobal = false;
           clientWs.send(JSON.stringify({
             type: "status",
             status: "offline",
@@ -797,6 +2324,7 @@ async function startServer() {
 
         reconnectionAttempts++;
         isReconnecting = true;
+        isReconnectingGlobal = true;
         // Exponential backoff with ceiling: 2s, 4s, 8s, 16s...
         const delay = Math.min(20000, Math.max(baseDelayMs, 2000 * Math.pow(2, reconnectionAttempts - 1)));
         console.log(`[Gemini Live] Scheduling reconnect attempt #${reconnectionAttempts} in ${(delay / 1000).toFixed(1)}s...`);
@@ -811,7 +2339,21 @@ async function startServer() {
         currentModelResponseText = "";
         isModelSpeaking = false;
         let isSessionClosed = false;
-        const sendSafeToolResponse = (targetSession: any, name: string | undefined, id: string | undefined, output: any) => {
+        let goAwayPending = false;
+        let activeMcpCalls = 0;
+        const clearGoAwayTimer = () => {
+          if (activeGoAwayTimer) {
+            clearTimeout(activeGoAwayTimer);
+            activeGoAwayTimer = null;
+          }
+        };
+        const sendSafeToolResponse = (
+          targetSession: any,
+          name: string | undefined,
+          id: string | undefined,
+          output: any,
+          options?: { scheduling?: FunctionResponseScheduling; willContinue?: boolean }
+        ) => {
           const toolErr = extractToolErrorSummary(output);
           if (toolErr) {
             logError(`TOOL_ERROR ${name || "unknown"}: ${toolErr.slice(0, 800)}`);
@@ -821,8 +2363,13 @@ async function startServer() {
             return;
           }
           try {
+            const functionResponse: any = { name, response: { output }, id };
+            if (useNonBlockingToolBehavior) {
+              if (options?.scheduling !== undefined) functionResponse.scheduling = options.scheduling;
+              if (options?.willContinue !== undefined) functionResponse.willContinue = options.willContinue;
+            }
             targetSession.sendToolResponse({
-              functionResponses: [{ name, response: { output }, id }]
+              functionResponses: [functionResponse]
             });
           } catch (sendErr: any) {
             console.warn(`[Tool Response] Failed sending response for ${name}:`, sendErr?.message || sendErr);
@@ -847,10 +2394,25 @@ async function startServer() {
             recentEpisodes
           );
 
+          const { dynamicDesktopTools, coreRawMcpTools, extendedRawMcpTools, baseGeminiMcpTools, extendedMcpMetaTool } = buildLiveToolSets();
+          console.log(
+            `[MCP] Advertising ${baseGeminiMcpTools.length} core MCP tools (+${extendedRawMcpTools.length} via invoke_extended_mcp_tool):`,
+            coreRawMcpTools.map((t: any) => t.name).join(", ")
+          );
           const currentSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
+          if (!waIntroducedChatsHydrated && Array.isArray(currentSettings?.waIntroducedChats)) {
+            waIntroducedChatsHydrated = true;
+            for (const cid of currentSettings.waIntroducedChats) {
+              const s = String(cid || "").trim();
+              if (s) waIntroducedChats.add(s);
+            }
+          }
           const requestedVoice = typeof currentSettings?.voiceName === "string" ? currentSettings.voiceName.trim() : "";
           const activeVoiceName = SUPPORTED_MEERA_VOICES.has(requestedVoice) ? requestedVoice : DEFAULT_MEERA_VOICE;
-          console.log(`[Gemini Live] Connecting with voiceName="${activeVoiceName}"`);
+          activeSpeechVoiceName = activeVoiceName;
+          isSessionClosedGlobal = false;
+          isReconnectingGlobal = false;
+          console.log(`[Gemini Live] Connecting with voiceName="${activeVoiceName}", speechLanguageCode=${useSpeechLanguageCode ? "hi-IN" : "auto"}`);
 
           let receivedAnyUpstreamPacket = false;
           let turnAudioChunks = 0;
@@ -863,12 +2425,17 @@ async function startServer() {
             realtimeInputConfig: {
               automaticActivityDetection: {
                 prefixPaddingMs: 180,
-                silenceDurationMs: 250
+                silenceDurationMs: 450
               }
             },
-            speechConfig: {
-              voiceConfig: { prebuiltVoiceConfig: { voiceName: activeVoiceName } },
-            },
+            speechConfig: useSpeechLanguageCode
+              ? {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: activeVoiceName } },
+                languageCode: "hi-IN"
+              }
+              : {
+                voiceConfig: { prebuiltVoiceConfig: { voiceName: activeVoiceName } },
+              },
             inputAudioTranscription: useTranscriptionLanguageHints
               ? { languageCodes: ["hi-IN", "en-IN"] }
               : {},
@@ -881,6 +2448,22 @@ async function startServer() {
             tools: [
               {
                 functionDeclarations: [
+                  {
+                    name: "stay_silent",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "Call as your ONLY action (ZERO spoken words before or after) whenever heard audio/transcript is unclear, fuzzy/garbled ASR ('खाद्य दूध', 'आटा लगी थी', 'बटलर का'), an unaddressed 1-4 word fragment ('बड़ा दिन', 'धुंधली लग रही है', 'क्या हुआ?', 'क्या करूं?', 'ओ ओ') NOT aimed at Meera or active topic, background TV/room chatter, or talking to someone else. NEVER guess or ask 'kis cheez ke baare mein?' or 'kaun sa brand?' when unclear — call stay_silent silently! NEVER call stay_silent when user directly says 'Meera', continues the active Study Board/WhatsApp/task, or after calling another tool in the same turn.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        reason: {
+                          type: Type.STRING,
+                          enum: ["talking_to_someone_else", "out_of_context", "user_asked_pause"],
+                          description: "Why Meera should remain silent for this turn."
+                        }
+                      },
+                      required: ["reason"]
+                    }
+                  },
                   {
                     name: "changeBackground",
                     description: "Changes Meera character's aura color only. This does not change the settings or application window theme.",
@@ -920,6 +2503,42 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "run_slot3_engineer",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, multi-step scripts, and self-learning exploration in the background without blocking voice. External projects execute directly; MEERA source edits stage a proposal requiring Sourabh's approval.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Brain 3." },
+                        mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
+                        target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." }
+                      },
+                      required: ["goal"]
+                    }
+                  },
+                  {
+                    name: "check_slot3_status",
+                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Brain 3 (Slot 3 Engineer).",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        job_id: { type: Type.STRING, description: "Optional specific job_id returned by run_slot3_engineer." }
+                      }
+                    }
+                  },
+                  {
+                    name: "review_meera_update",
+                    description: "Approves (applies + builds + git commits with rollback safety) OR rejects a staged MEERA update proposal ONLY after Sourabh explicitly confirms aloud.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        proposal_id: { type: Type.STRING, description: "Staged proposal_id from Slot 3 report." },
+                        decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
+                      },
+                      required: ["proposal_id", "decision"]
+                    }
+                  },
+                  {
                     name: "forgetMemory",
                     description: "Permanently removes a memory from persistent storage when the user asks to forget something or when information is invalidated.",
                     parameters: {
@@ -933,14 +2552,126 @@ async function startServer() {
                       required: ["query"]
                     }
                   },
+                  {
+                    name: "run_slot3_engineer",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, multi-step scripts, and self-learning exploration in the background without blocking voice. External projects execute directly; MEERA source edits stage a proposal requiring Sourabh's approval.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Brain 3." },
+                        mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
+                        target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." }
+                      },
+                      required: ["goal"]
+                    }
+                  },
+                  {
+                    name: "check_slot3_status",
+                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Brain 3 (Slot 3 Engineer).",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        job_id: { type: Type.STRING, description: "Optional specific job_id returned by run_slot3_engineer." }
+                      }
+                    }
+                  },
+                  {
+                    name: "review_meera_update",
+                    description: "Approves (applies + builds + git commits with rollback safety) OR rejects a staged MEERA update proposal ONLY after Sourabh explicitly confirms aloud.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        proposal_id: { type: Type.STRING, description: "Staged proposal_id from Slot 3 report." },
+                        decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
+                      },
+                      required: ["proposal_id", "decision"]
+                    }
+                  },
+                  {
+                    name: "draw_study_board",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "Single INFINITE interactive teacher whiteboard (circle, ellipse, rect, diamond, line, arrow, curve, poly, text, svg). GUARDRAILS: (1) ONE INFINITE BOARD BY DEFAULT (NOT A4 slides): keep building/adding onto the SAME active board using append=true below existing content (freeSpace) or on the right column — NEVER create extra slides unless user explicitly asks for a new slide/A4 page! (2) Structure notes cleanly: 1. Heading (LEFT-aligned at x=40, y=32 or y=lastBottom+44, #fbbf24, size 24 — NEVER x=450), 2. Definition, 3. Explanation / Example. Place compact notes on LEFT (x=40..440) and Diagram on RIGHT (x=480..860) OR stack diagram cleanly below text on the infinite canvas. (3) To fix/update anything on active board, ALWAYS use action='edit' (either full updated 'elements' including heading+body OR 'target'+'replacement') — partial edit arrays preserve untouched items, NEVER use action='draw' or 'clear' for fixes! (4) Call action='read' FIRST when asked what user highlighted or what is currently on board. (5) NEVER call action='theme' unless user asks to switch whiteboard/chalkboard.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        action: { type: Type.STRING, enum: ["draw", "read", "edit", "erase", "move", "highlight", "undo", "clear_ink", "clear", "new_slide", "delete_slide", "prev_slide", "next_slide", "goto_slide", "zoom", "center", "pan", "font_size", "theme", "export_png", "close"], description: "WHEN TO USE: draw=new topic (MUST pass append=true when adding a child node/branch onto current diagram so parent nodes don't vanish; NEVER put generic 'Node'/'Left' inside circle AND duplicate 'text' at same center—put the value directly like 'circle 450,150,40|10'); read=inspect slide + userHighlighted; edit=in-place fix; erase/move/highlight/undo/clear_ink/clear/nav/view." },
+                        target: { type: Type.STRING, description: "Keyword, label, or numeric index ('0') matching an item on the active slide for edit/erase/move/highlight." },
+                        replacement: { type: Type.STRING, description: "Plain text ONLY (e.g. 'BF: +2' or substring 'BF') when editing text/label — do NOT nest 'text x,y|...' unless replacing the entire element spec." },
+                        dx: { type: Type.NUMBER, description: "Horizontal pixel delta in 900x560 space for action='move' or screen px for action='pan'." },
+                        dy: { type: Type.NUMBER, description: "Vertical pixel delta in 900x560 space for action='move' or screen px for action='pan'." },
+                        slide_number: { type: Type.INTEGER, description: "1-based slide number for action='goto_slide'." },
+                        zoom_level: { type: Type.NUMBER, description: "Target zoom scale for action='zoom' (0.25 to 4.0, e.g. 1.5)." },
+                        font_delta: { type: Type.INTEGER, description: "Font size step for action='font_size' (e.g. 2 for bigger A+, -2 for smaller A-)." },
+                        theme: { type: Type.STRING, enum: ["paper", "chalk", "toggle"], description: "Board background theme for action='theme'." },
+                        title: { type: Type.STRING, description: "Clear topic/step title (e.g. 'Ohm Law Circuit', 'Binary Tree Insertion', 'AVL LL Rotation')." },
+                        diagram_type: { type: Type.STRING, enum: ["scene", "notes", "tree", "linked_list", "array", "flow", "compare", "math", "code_trace"], description: "Prefer 'scene' with elements/svg to draw freely with circles, arrows, boxes, curves, and labels! Use 'notes' for pure text/definitions." },
+                        font_style: { type: Type.STRING, enum: ["handwritten", "normal", "serif", "mono"], description: "Default 'handwritten' (teacher pen style). Use 'serif' or 'normal' (Times New Roman) ONLY when the user explicitly asks for normal/computer/Times New Roman text." },
+                        elements: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Freehand/vector primitives in 900x560 world coords (for diagram_type='scene' or overlay): 'rect x,y,w,h|label|color', 'circle cx,cy,r|label|color', 'ellipse cx,cy,rx,ry|label|color', 'diamond cx,cy,w,h|label|color', 'line x1,y1,x2,y2|color|dashed', 'arrow x1,y1,x2,y2|label|color', 'curve x1,y1,cx,cy,x2,y2|label|color', 'poly x1,y1;x2,y2;x3,y3|label|color', 'text x,y|content|size|color'." },
+                        svg: { type: Type.STRING, description: "Optional raw <svg viewBox='0 0 900 560'>...</svg> markup for ANY complex diagram (circuits, organic rings, waveforms, math graphs, ER/UML, axes, custom sketches) on transparent background using bright colors (#f8fafc, #38bdf8, #fbbf24, #fb7185)." },
+                        nodes: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Structured template items. Tree: ['30 [BF:+2]', '20->30.L']. LinkedList: ['10*', '20', 'NULL']. Array: ['50*', '30', '10^']. Flow: ['A->B']. Compare: ['Col1|Col2']." },
+                        notes: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Teacher board notes: definitions, rules, properties, formulas, or exam points rendered cleanly word-wrapped." },
+                        arrows: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Optional extra links/threads, e.g. '40 -.-> 20 [inorder thread]'." },
+                        highlight: { type: Type.STRING, description: "Comma-separated labels or indices to highlight in gold/coral." },
+                        code: { type: Type.STRING, description: "Optional short code/algorithm snippet or equations." },
+                        highlight_line: { type: Type.INTEGER, description: "1-based active line in code block." },
+                        caption: { type: Type.STRING, description: "Crisp 1-2 line formula, complexity, or key takeaway." },
+                        append: { type: Type.BOOLEAN, description: "True to append/continue adding onto the SAME infinite board (stacks cleanly below/beside previous drawing without creating extra slides)." },
+                        new_slide: { type: Type.BOOLEAN, description: "True ONLY when user explicitly asks for a separate new slide or fixed A4 page." }
+                      },
+                      required: ["action"]
+                    }
+                  },
                   ...dynamicDesktopTools as any[],
-                  ...geminiMcpTools
+                  ...(extendedMcpMetaTool ? [extendedMcpMetaTool as any] : []),
+                  ...baseGeminiMcpTools.map((tool: any) => {
+                    const isWaSend = (
+                      tool.name === "mcp_whatsapp_whatsapp_send_message" ||
+                      tool.name === "mcp_whatsapp_whatsapp_react_message" ||
+                      tool.name === "mcp_whatsapp_whatsapp_send_voice_note"
+                    );
+                    if (!isWaSend) return tool;
+                    return {
+                      ...tool,
+                      description: `${tool.description || ""} [STRICT: NEVER call unless user EXPLICITLY instructs you to message/react to this exact contact or confirms a WhatsApp escalation!]`,
+                      ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {})
+                    };
+                  })
                 ]
               }
             ]
           };
 
-          const session = await ai.live.connect({
+          let session: any = null;
+          const rotateSessionForGoAway = (trigger: string) => {
+            if (!goAwayPending || isClientClosed || isSessionClosed || isReconnecting) return;
+            clearGoAwayTimer();
+            goAwayPending = false;
+            isSessionClosed = true;
+            isSessionClosedGlobal = true;
+            if (session && activeSession === session) activeSession = null;
+            reconnectionAttempts = 0;
+            isReconnecting = true;
+            isReconnectingGlobal = true;
+            console.log(`[Gemini Live] Proactive GoAway session rotation (${trigger}, handle=${Boolean(resumptionHandle)}).`);
+            logLiveTrace("LIVE_GOAWAY_ROTATE", { session: sessionEpisodeId, trigger, hasHandle: Boolean(resumptionHandle) });
+            try { session?.close(); } catch { }
+            if (reconnectTimer) clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(() => {
+              connectGeminiLive(true);
+            }, 60);
+          };
+          onMcpCoreToolsUpdated = () => {
+            waWorkerSyncedDialogueIndex = 0;
+            waWorker.resetSession();
+            if (isClientClosed || isSessionClosed || isReconnecting || goAwayPending) return;
+            if (!isModelSpeaking && activeMcpCalls === 0) {
+              console.log("[MCP] New Core MCP tools discovered after connect; rotating Live session to register them.");
+              goAwayPending = true;
+              rotateSessionForGoAway("mcp_tools_updated");
+            }
+          };
+          session = await ai.live.connect({
             model: "gemini-3.1-flash-live-preview",
             config: liveConfig,
             callbacks: {
@@ -949,11 +2680,27 @@ async function startServer() {
                 if ((message as any)?.sessionResumptionUpdate?.newHandle) {
                   resumptionHandle = (message as any).sessionResumptionUpdate.newHandle;
                 }
+                const goAway = (message as any)?.goAway;
+                if (goAway && !goAwayPending) {
+                  goAwayPending = true;
+                  const timeLeftMs = parseGoAwayTimeLeftMs(goAway.timeLeft);
+                  const safetyDelayMs = Math.max(2000, Math.min(timeLeftMs - 10000, 35000));
+                  console.log(`[Gemini Live] Received goAway (timeLeft=${goAway.timeLeft ?? "unknown"}). Rotating smoothly in <=${(safetyDelayMs / 1000).toFixed(1)}s.`);
+                  logLiveTrace("LIVE_GOAWAY_RECEIVED", { session: sessionEpisodeId, timeLeft: goAway.timeLeft, hasHandle: Boolean(resumptionHandle) });
+                  clearGoAwayTimer();
+                  activeGoAwayTimer = setTimeout(() => {
+                    rotateSessionForGoAway("safety_timer");
+                  }, safetyDelayMs);
+                  if (!isModelSpeaking && activeMcpCalls === 0) {
+                    setTimeout(() => rotateSessionForGoAway("idle_grace"), 800);
+                  }
+                }
 
                 // Audio Stream Chunk (model response audio play, default 24kHz raw PCM)
                 const parts = message.serverContent?.modelTurn?.parts || [];
                 for (const part of parts) {
                   if (part.inlineData?.data) {
+                    flushPendingUserTurn();
                     const nowMs = Date.now();
                     if (turnAudioChunks === 0) {
                       turnStartMs = nowMs;
@@ -1007,6 +2754,7 @@ async function startServer() {
 
                 // Turn Complete
                 if (message.serverContent?.turnComplete) {
+                  const hadSpokenModelTurn = turnAudioChunks > 0 || Boolean(currentModelResponseText.trim());
                   if (turnAudioChunks > 0 || currentModelResponseText.trim()) {
                     logLiveTrace("TURN_COMPLETE", {
                       session: sessionEpisodeId,
@@ -1027,6 +2775,7 @@ async function startServer() {
                     clientWs.send(JSON.stringify({ type: "turnComplete" }));
                   }
 
+                  flushPendingUserTurn();
                   if (currentModelResponseText.trim()) {
                     const meeraSpeech = currentModelResponseText.trim();
                     dialogueHistory.push({ role: "model", text: meeraSpeech });
@@ -1035,30 +2784,56 @@ async function startServer() {
                     currentModelResponseText = "";
                   }
 
+                  if (goAwayPending) {
+                    setTimeout(() => rotateSessionForGoAway("turn_complete"), 250);
+                  } else if (pendingVoiceEscalations.length > 0 && activeSession && !isSessionClosed && !isReconnecting) {
+                    const nextEsc = pendingVoiceEscalations.shift();
+                    if (nextEsc) {
+                      setTimeout(() => {
+                        if (!activeSession || isClientClosed || isSessionClosed || isReconnecting || isModelSpeaking) return;
+                        // Skip sending if the worker/user already resolved this chat's escalation while queued
+                        if (!pendingWaEscalation || pendingWaEscalation.chat_id !== nextEsc.chatId || pendingWaEscalation.resolved) return;
+                        try {
+                          pendingWaEscalation.escalationDeliveredToVoice = true;
+                          activeSession.sendRealtimeInput({ text: nextEsc.text });
+                        } catch { }
+                      }, 300);
+                    }
+                  }
+
+                  // Jarvis WhatsApp Escalation Watchdog: if Meera spoke aloud asking the user
+                  // what to reply and the user doesn't respond within 20s, route fallback to isolated WhatsApp worker.
+                  if (hadSpokenModelTurn && pendingWaEscalation && pendingWaEscalation.escalationDeliveredToVoice && !pendingWaEscalation.resolved && !pendingWaEscalation.askedUserAloud) {
+                    pendingWaEscalation.askedUserAloud = true;
+                    if (waEscalationTimer) clearTimeout(waEscalationTimer);
+                    const scheduleEscalationFallback = (delayMs: number) => {
+                      waEscalationTimer = setTimeout(() => {
+                        if (isClientClosed || !pendingWaEscalation || pendingWaEscalation.resolved) {
+                          return;
+                        }
+                        if (isModelSpeaking) {
+                          scheduleEscalationFallback(4000);
+                          return;
+                        }
+                        const esc = pendingWaEscalation;
+                        clearPendingWaEscalation();
+                        console.log(`[Jarvis Escalation] No response from user within 20s; handling live WhatsApp chat ${esc.chat_id} via isolated worker.`);
+                        logLiveTrace("JARVIS_ESCALATION_TIMEOUT", { session: sessionEpisodeId, chat_id: esc.chat_id });
+                        const escalationText = formatWhatsAppLivePrompt("no_response", {
+                          chat_id: esc.chat_id,
+                          sender: esc.sender,
+                          chat_name: esc.chat_name,
+                          message: esc.body
+                        });
+                        waWorker.enqueue(escalationText);
+                      }, delayMs);
+                    };
+                    scheduleEscalationFallback(20000);
+                  }
+
                   // Fire asynchronous memory extraction and live episodic session diary snapshot (DEBOUNCED)
                   // Don't flood Gemini API and WebSocket while speech is active!
-                  if (episodeDebounceTimer) clearTimeout(episodeDebounceTimer);
-                  episodeDebounceTimer = setTimeout(async () => {
-                    if (dialogueHistory.length >= 2 && !isModelSpeaking) {
-                      try {
-                        const updated = await processConversationSlice(apiKey, dialogueHistory);
-                        if (updated) {
-                          console.log("[Memory Sync] Sending refreshed memory list to client.");
-                          clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(updated) }));
-                        }
-                      } catch (err) {
-                        console.error("[Memory Sync] Error running background consolidation:", err);
-                      }
-
-                      synthesizeSessionEpisode(apiKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
-                        .then((ep) => {
-                          if (ep) console.log(`[Session Diary Live] Saved conversation episode: "${ep.title}" (${ep.id})`);
-                        })
-                        .catch((err) => {
-                          console.warn("[Session Diary Live] Synthesis notice:", err?.message || err);
-                        });
-                    }
-                  }, 8000);
+                  scheduleMemoryConsolidation();
                 }
 
                 // Transcription of model output (text chunk or output audio transcription)
@@ -1066,27 +2841,12 @@ async function startServer() {
                 const outputTransText = (message.serverContent as any)?.outputTranscription?.text;
                 const modelText = modelPartText || outputTransText;
                 if (modelText) {
+                  flushPendingUserTurn();
                   clientWs.send(JSON.stringify({ type: "transcription", role: "model", text: modelText }));
                   currentModelResponseText += " " + modelText;
                 }
 
-                // Silence Guard: Only mute if user explicitly asked Meera to be silent
-                const lastUserUtterance = dialogueHistory.filter(d => d.role === "user").slice(-1)[0]?.text?.toLowerCase() || "";
-                const userRequestedSilence = /\b(chup|khamosh|so jao)\b/i.test(lastUserUtterance);
 
-                const textLower = (currentModelResponseText || "").toLowerCase().trim();
-                const isMetaSilenceReply =
-                  textLower === "i will remain silent." ||
-                  textLower === "i'll remain silent." ||
-                  textLower === "remaining silent.";
-
-                if (isMetaSilenceReply && !userRequestedSilence) {
-                  console.log("[Silence Guard] Intercepted and silenced unsolicited meta-speech:", currentModelResponseText);
-                  logLiveTrace("SILENCE_GUARD", { session: sessionEpisodeId, text: currentModelResponseText });
-                  isModelSpeaking = false;
-                  if (clientWs.readyState === WebSocket.OPEN) clientWs.send(JSON.stringify({ type: "interrupted" }));
-                  currentModelResponseText = "";
-                }
 
                 // User input transcription (from Gemini Live ASR inputTranscription or legacy userTurn)
                 const inputTransText = (message.serverContent as any)?.inputTranscription?.text || (message as any)?.inputTranscription?.text;
@@ -1096,16 +2856,402 @@ async function startServer() {
                   const cleanedSpeech = userSpeech.trim();
                   lastUserActivity = Date.now();
                   clientWs.send(JSON.stringify({ type: "transcription", role: "user", text: cleanedSpeech }));
-                  dialogueHistory.push({ role: "user", text: cleanedSpeech });
-                  // Immediately persist User transcript turn to SQLite table
-                  dbInsertUserTranscript(sessionEpisodeId, cleanedSpeech).catch(() => { });
+                  if (Date.now() > suppressTrailingInputUntilMs) {
+                    pendingUserTurnTexts.push(cleanedSpeech);
+                    dialogueHistory.push({ role: "user", text: cleanedSpeech });
+                    pendingUserDialogueCount++;
+                  }
                 }
 
                 // Function Calls (Gemini requesting server/client tool execution)
                 if (message.toolCall?.functionCalls) {
-                  for (const fc of message.toolCall.functionCalls) {
+                  const batchFcs = message.toolCall.functionCalls;
+                  const lastBoardCallIdx = batchFcs.reduce((lastIdx: number, item: any, idx: number) => (item?.name === "draw_study_board" ? idx : lastIdx), -1);
+                  for (let fcIdx = 0; fcIdx < batchFcs.length; fcIdx++) {
+                    const fc = batchFcs[fcIdx];
+                    if (fc.name === "stay_silent") {
+                      const reason = String((fc.args as any)?.reason || "out_of_context");
+                      suppressTrailingInputUntilMs = Date.now() + 1200;
+                      discardPendingUserTurn();
+                      console.log(`[Addressee Filter] Staying silent silently (${reason})`);
+                      logLiveTrace("STAY_SILENT", { session: sessionEpisodeId, reason });
+                      sendSafeToolResponse(
+                        session,
+                        fc.name,
+                        fc.id,
+                        { status: "silent", reason },
+                        { scheduling: FunctionResponseScheduling.SILENT, willContinue: false }
+                      );
+                      continue;
+                    }
+
+                    flushPendingUserTurn();
                     console.log(`[Function Call]: ${fc.name}`, fc.args);
                     dialogueHistory.push({ role: "tool", text: `Called ${fc.name} with ${JSON.stringify(fc.args || {})}` });
+
+                    if (fc.name === "draw_study_board") {
+                      const args: any = fc.args || {};
+                      const action = String(args.action || "draw").toLowerCase();
+                      const curIdx = clampBoardIndex();
+                      const curStep = curIdx >= 0 ? studyBoardSteps[curIdx] : null;
+                      if (action === "read") {
+                        const spatial = analyzeStudyBoardLayout(curStep);
+                        sendSafeToolResponse(session, fc.name, fc.id, {
+                          ok: true,
+                          stepNumber: curIdx >= 0 ? curIdx + 1 : 0,
+                          totalSteps: studyBoardSteps.length,
+                          title: curStep?.title || "",
+                          diagram_type: curStep?.diagram_type || "ready",
+                          font_style: curStep?.font_style || "handwritten",
+                          elements: Array.isArray(curStep?.elements) ? curStep.elements : [],
+                          notes: Array.isArray(curStep?.notes) ? curStep.notes : [],
+                          hasSvg: Boolean(curStep?.svg),
+                          layoutMap: spatial.layoutMap,
+                          warnings: spatial.warnings,
+                          freeSpace: spatial.freeSpace,
+                          userHighlighted: spatial.userHighlighted
+                        });
+                      } else if (action === "clear") {
+                        studyBoardSteps.length = 0;
+                        activeBoardStepIndex = -1;
+                        currentBoardHighlights = { stepId: "", items: [], boxes: [] };
+                        persistStudyBoardSteps();
+                        broadcastStudyBoard({ type: "study_board", payload: { action: "clear", timestamp: Date.now() }, stepIndex: -1, totalSteps: 0 });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_cleared" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else if (action === "close") {
+                        broadcastStudyBoard({ type: "study_board", payload: { action: "close", timestamp: Date.now() }, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_closed" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else if (action === "erase") {
+                        const targetStr = String(args.target || "").trim();
+                        let removedCount = 0;
+                        if (curStep && Array.isArray(curStep.elements) && targetStr) {
+                          const numIdx = /^\d+$/.test(targetStr) ? Number(targetStr) : -1;
+                          if (numIdx >= 0 && numIdx < curStep.elements.length) {
+                            curStep.elements.splice(numIdx, 1);
+                            removedCount = 1;
+                          } else {
+                            const before = curStep.elements.length;
+                            curStep.elements = curStep.elements.filter((el: any) => !elementMatchesTarget(el, targetStr));
+                            removedCount = before - curStep.elements.length;
+                          }
+                          if (removedCount > 0) {
+                            persistStudyBoardSteps();
+                            broadcastStudyBoard({ type: "study_board", payload: curStep, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
+                          }
+                        }
+                        if (targetStr) {
+                          broadcastStudyBoard({ type: "study_board_control", action: "erase_target", target: targetStr, timestamp: Date.now() });
+                        }
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "erased", removedCount, remainingElements: curStep?.elements?.length || 0 }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
+                      } else if (action === "move") {
+                        const targetStr = String(args.target || "").trim();
+                        const dx = Number(args.dx || 0);
+                        const dy = Number(args.dy || 0);
+                        let movedCount = 0;
+                        if (curStep && Array.isArray(curStep.elements) && targetStr && (dx !== 0 || dy !== 0)) {
+                          const numIdx = /^\d+$/.test(targetStr) ? Number(targetStr) : -1;
+                          curStep.elements = curStep.elements.map((el: any, idx: number) => {
+                            if ((numIdx >= 0 && idx === numIdx) || (numIdx < 0 && elementMatchesTarget(el, targetStr))) {
+                              movedCount++;
+                              return shiftBoardElement(el, dx, dy);
+                            }
+                            return el;
+                          });
+                          if (movedCount > 0) {
+                            persistStudyBoardSteps();
+                            broadcastStudyBoard({ type: "study_board", payload: curStep, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
+                          }
+                        }
+                        broadcastStudyBoard({ type: "study_board_control", action: "move_target", target: targetStr, dx, dy, timestamp: Date.now() });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "moved", movedCount }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
+                      } else if (action === "new_slide") {
+                        const newStep = {
+                          id: `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                          timestamp: Date.now(),
+                          action: "draw",
+                          title: args.title || `Slide ${studyBoardSteps.length + 1}`,
+                          diagram_type: args.diagram_type || "scene",
+                          font_style: args.font_style ? String(args.font_style) : "handwritten",
+                          elements: Array.isArray(args.elements) ? args.elements : [],
+                          svg: typeof args.svg === "string" ? args.svg : "",
+                          nodes: [],
+                          notes: [],
+                          arrows: [],
+                          highlight: "",
+                          code: "",
+                          highlight_line: 0,
+                          caption: ""
+                        };
+                        studyBoardSteps.push(newStep);
+                        if (studyBoardSteps.length > 40) studyBoardSteps.shift();
+                        activeBoardStepIndex = studyBoardSteps.length - 1;
+                        persistStudyBoardSteps();
+                        broadcastStudyBoard({ type: "study_board", payload: newStep, stepIndex: activeBoardStepIndex, totalSteps: studyBoardSteps.length });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: "new_slide_created" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else if (action === "delete_slide") {
+                        if (curIdx >= 0 && curIdx < studyBoardSteps.length) {
+                          studyBoardSteps.splice(curIdx, 1);
+                          clampBoardIndex();
+                          persistStudyBoardSteps();
+                          broadcastStudyBoard({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
+                        }
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: "slide_deleted" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else if (action === "prev_slide" || action === "next_slide" || action === "goto_slide") {
+                        if (studyBoardSteps.length > 0) {
+                          if (action === "prev_slide") activeBoardStepIndex = Math.max(0, curIdx - 1);
+                          else if (action === "next_slide") activeBoardStepIndex = Math.min(studyBoardSteps.length - 1, curIdx + 1);
+                          else if (action === "goto_slide") {
+                            const reqIdx = Math.max(0, Math.min(studyBoardSteps.length - 1, Number(args.slide_number || 1) - 1));
+                            activeBoardStepIndex = reqIdx;
+                          }
+                          broadcastStudyBoard({ type: "study_board_control", action: "goto_index", index: activeBoardStepIndex, timestamp: Date.now() });
+                        }
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: action }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
+                      } else if (action === "undo" || action === "clear_ink" || action === "zoom" || action === "center" || action === "pan" || action === "font_size" || action === "theme" || action === "export_png") {
+                        broadcastStudyBoard({
+                          type: "study_board_control",
+                          action,
+                          zoom_level: args.zoom_level,
+                          dx: args.dx,
+                          dy: args.dy,
+                          font_delta: args.font_delta,
+                          theme: args.theme,
+                          timestamp: Date.now()
+                        });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: `board_${action}` }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else if (action === "highlight" && curStep && (args.target || args.highlight)) {
+                        const targetStr = String(args.target || args.highlight || "").trim();
+                        curStep.highlight = targetStr;
+                        persistStudyBoardSteps();
+                        broadcastStudyBoard({ type: "study_board_control", action: "highlight_target", target: targetStr, timestamp: Date.now() });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "highlighted", target: targetStr }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                      } else {
+                        const prev = curStep;
+                        const isInPlaceEdit = (action === "highlight" || action === "edit") && Boolean(prev);
+                        const hasArgElements = Array.isArray(args.elements) && args.elements.length > 0;
+                        const hasArgSvg = typeof args.svg === "string" && args.svg.trim().length > 0;
+                        // Smart connected-append guard: if Meera draws a child node + edge whose endpoint
+                        // attaches to an existing node/shape in `prev`, preserve `prev` instead of wiping parent nodes!
+                        const connectsToPrevDiagram = (() => {
+                          if (action !== "draw" || args.append === false || !prev || !Array.isArray(prev.elements) || prev.elements.length === 0 || !hasArgElements) return false;
+                          const prevCenters: Array<{ x: number; y: number }> = [];
+                          for (const pe of prev.elements) {
+                            const m = String(pe || "").match(/^(?:circle|ellipse|diamond|rect|box|text)\s+([\d.-]+)[,\s]+([\d.-]+)/i);
+                            if (m) prevCenters.push({ x: Number(m[1]), y: Number(m[2]) });
+                          }
+                          if (prevCenters.length === 0) return false;
+                          for (const ne of args.elements) {
+                            const lm = String(ne || "").match(/^(?:line|arrow)\s+([\d.-]+)[,\s]+([\d.-]+)[,\s]+([\d.-]+)[,\s]+([\d.-]+)/i);
+                            if (lm) {
+                              const pts = [{ x: Number(lm[1]), y: Number(lm[2]) }, { x: Number(lm[3]), y: Number(lm[4]) }];
+                              if (pts.some((p) => prevCenters.some((c) => Math.hypot(p.x - c.x, p.y - c.y) <= 55))) {
+                                return true;
+                              }
+                            }
+                          }
+                          return false;
+                        })();
+                        const shouldAppend = (args.append === true || connectsToPrevDiagram || action === "highlight" || action === "edit") && Boolean(prev);
+                        const targetStr = String(args.target || "").trim();
+                        let resolvedNotes = Array.isArray(args.notes) && args.notes.length > 0 ? args.notes : (shouldAppend && prev ? prev.notes : []);
+                        const resolvedNodes = Array.isArray(args.nodes) && args.nodes.length > 0 ? args.nodes : (shouldAppend && prev ? prev.nodes : []);
+                        const resolvedSvg = hasArgSvg ? String(args.svg) : (shouldAppend && prev ? (prev.svg || "") : "");
+                        const explicitNotesEdit = action === "edit" && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgElements && !hasArgSvg && resolvedNodes.length === 0;
+                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
+                        let mergedElements: any[];
+                        if (hasArgElements) {
+                          if (isAppendOnBoard && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
+                            let newBlock = autoLayoutSceneElements(args.elements);
+                            if (!connectsToPrevDiagram) {
+                              const prevSpatial = analyzeStudyBoardLayout({ elements: prev.elements });
+                              const newSpatial = analyzeStudyBoardLayout({ elements: newBlock });
+                              const pMaxY = prevSpatial.layoutMap.length > 0
+                                ? Math.max(...prev.elements.map((pe: any) => {
+                                    const m = analyzeStudyBoardLayout({ elements: [pe] });
+                                    const lm = m.layoutMap[0] || "";
+                                    const ym = lm.match(/\((-?\d+),(-?\d+)\.\.(-?\d+),(-?\d+)\)/);
+                                    return ym ? Number(ym[4]) : 0;
+                                  }))
+                                : 0;
+                              const getBoxBounds = (list: any[]) => {
+                                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+                                for (const el of list) {
+                                  const sp = parseStudyBoardElem(el);
+                                  if (!sp) continue;
+                                  const n = sp.nums;
+                                  let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+                                  if (sp.kind === "text" || sp.kind === "label") {
+                                    x1 = n[0] ?? 40; y1 = n[1] ?? 40;
+                                    const sz = parseFloat(sp.parts[2] || "") || 16;
+                                    const estW = Math.max(40, (sp.parts[1] || "").length * sz * 0.62);
+                                    const maxW = Math.max(220, 900 - x1 - 28);
+                                    const lines = Math.max(1, Math.ceil(estW / maxW));
+                                    x2 = x1 + Math.min(estW, maxW); y2 = y1 + lines * Math.round(sz * 1.44);
+                                  } else if (sp.kind === "circle") {
+                                    const r = n[2] ?? 30; x1 = (n[0] ?? 0) - r; x2 = (n[0] ?? 0) + r; y1 = (n[1] ?? 0) - r; y2 = (n[1] ?? 0) + r;
+                                  } else if (sp.kind === "rect" || sp.kind === "box") {
+                                    x1 = n[0] ?? 0; y1 = n[1] ?? 0; x2 = x1 + (n[2] ?? 100); y2 = y1 + (n[3] ?? 60);
+                                  } else if (sp.kind === "ellipse" || sp.kind === "oval") {
+                                    x1 = (n[0] ?? 0) - (n[2] ?? 60); x2 = (n[0] ?? 0) + (n[2] ?? 60); y1 = (n[1] ?? 0) - (n[3] ?? 40); y2 = (n[1] ?? 0) + (n[3] ?? 40);
+                                  } else if (sp.kind === "diamond") {
+                                    x1 = (n[0] ?? 0) - (n[2] ?? 100) / 2; x2 = (n[0] ?? 0) + (n[2] ?? 100) / 2; y1 = (n[1] ?? 0) - (n[3] ?? 60) / 2; y2 = (n[1] ?? 0) + (n[3] ?? 60) / 2;
+                                  } else if (sp.kind === "line" || sp.kind === "arrow") {
+                                    x1 = Math.min(n[0] ?? 0, n[2] ?? 0); x2 = Math.max(n[0] ?? 0, n[2] ?? 0); y1 = Math.min(n[1] ?? 0, n[3] ?? 0); y2 = Math.max(n[1] ?? 0, n[3] ?? 0);
+                                  } else continue;
+                                  if (x1 < minX) minX = x1; if (y1 < minY) minY = y1; if (x2 > maxX) maxX = x2; if (y2 > maxY) maxY = y2;
+                                }
+                                return { minX, minY, maxX, maxY };
+                              };
+                              const pb = getBoxBounds(prev.elements);
+                              const nb = getBoxBounds(newBlock);
+                              void prevSpatial; void newSpatial; void pMaxY;
+                              if (Number.isFinite(pb.maxY) && Number.isFinite(nb.minY)) {
+                                const horizOverlap = nb.minX <= pb.maxX + 24 && nb.maxX >= pb.minX - 24;
+                                if (horizOverlap && nb.minY < pb.maxY + 32) {
+                                  const blockDy = Math.ceil(pb.maxY + 44 - nb.minY);
+                                  newBlock = newBlock.map((el) => shiftStudyBoardElemY(el, blockDy));
+                                }
+                              }
+                            }
+                            mergedElements = [...prev.elements, ...newBlock];
+                          } else {
+                            mergedElements = args.elements;
+                          }
+                        } else {
+                          mergedElements = explicitNotesEdit ? [] : (shouldAppend && prev && Array.isArray(prev.elements) ? [...prev.elements] : []);
+                        }
+                        // Smart partial-edit preservation: if Meera calls action='edit' with fewer elements than `prev`
+                        // (e.g., passing only 3 recolored definitions without the heading, or passing only 1 heading
+                        // without the 3 definitions), merge/preserve untouched non-colliding elements from `prev`!
+                        if (action === "edit" && hasArgElements && !targetStr && prev && Array.isArray(prev.elements) && prev.elements.length > 0 && args.elements.length < prev.elements.length) {
+                          const parseBoxY = (raw: any) => {
+                            const m = String(raw || "").match(/^(text|label)\s+([\d.-]+)[,\s]+([\d.-]+)\|([^|]*)/i);
+                            return m ? { kind: m[1].toLowerCase(), x: Number(m[2]), y: Number(m[3]), txt: m[4].trim().toLowerCase() } : null;
+                          };
+                          const preserved = prev.elements.filter((oldEl: any) => {
+                            const ob = parseBoxY(oldEl);
+                            if (!ob) return false;
+                            const isReplaced = args.elements.some((newEl: any) => {
+                              const nb = parseBoxY(newEl);
+                              if (!nb) return false;
+                              return Math.abs(nb.y - ob.y) < 34 || (ob.txt && nb.txt && (nb.txt.startsWith(ob.txt.slice(0, 12)) || ob.txt.startsWith(nb.txt.slice(0, 12))));
+                            });
+                            return !isReplaced;
+                          });
+                          if (preserved.length > 0) {
+                            mergedElements = [...preserved, ...args.elements].sort((a: any, b: any) => {
+                              const pa = parseBoxY(a), pb = parseBoxY(b);
+                              return (pa ? pa.y : 200) - (pb ? pb.y : 200);
+                            });
+                          }
+                        }
+                        let resolvedDiagramType = args.diagram_type || (hasArgElements || hasArgSvg ? "scene" : (shouldAppend && prev ? prev.diagram_type : "scene"));
+                        if (mergedElements.length === 0 && resolvedNodes.length === 0 && !resolvedSvg && Array.isArray(resolvedNotes) && resolvedNotes.length > 0) {
+                          let ny = 44;
+                          const hdr = String(args.title || (shouldAppend && prev ? prev.title : "")).trim();
+                          if (hdr) {
+                            mergedElements.push(`text 54,${ny}|${hdr}|24|#fbbf24`);
+                            ny += 52;
+                          }
+                          for (const rawN of resolvedNotes) {
+                            const txt = String(rawN || "").trim();
+                            if (!txt) continue;
+                            mergedElements.push(`text 54,${ny}|${txt}|19|#f8fafc`);
+                            ny += Math.max(1, Math.ceil((txt.length * 10.5) / 760)) * 30 + 14;
+                          }
+                          resolvedNotes = [];
+                          resolvedDiagramType = "scene";
+                        }
+                        if (action === "edit" && targetStr && args.replacement !== undefined && Array.isArray(mergedElements)) {
+                          const rep = String(args.replacement);
+                          const isFullSpec = /^(text|label|rect|box|circle|ellipse|oval|diamond|line|arrow|curve|poly|polygon|polyline)\s+[\d-]/i.test(rep.trim());
+                          const escTarget = targetStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+                          const subRe = new RegExp(escTarget, "gi");
+                          mergedElements = mergedElements.map((el: any, idx: number) => {
+                            const isMatch = /^\d+$/.test(targetStr) ? idx === Number(targetStr) : elementMatchesTarget(el, targetStr);
+                            if (!isMatch || typeof el !== "string") return el;
+                            if (isFullSpec) return rep.trim();
+                            const parts = el.split("|");
+                            if (parts.length >= 2) {
+                              const curLabel = parts[1] || "";
+                              parts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^\d+$/.test(targetStr)
+                                ? rep
+                                : (curLabel.toLowerCase().includes(targetStr.toLowerCase()) ? curLabel.replace(subRe, rep) : rep);
+                              return parts.join("|");
+                            }
+                            return rep;
+                          });
+                        }
+                        if (Array.isArray(mergedElements) && mergedElements.length > 0 && !isAppendOnBoard && (action === "draw" || (action === "edit" && hasArgElements && !targetStr))) {
+                          mergedElements = autoLayoutSceneElements(mergedElements);
+                        }
+                        if (action === "draw" && mergedElements.length === 0 && resolvedNodes.length === 0 && !resolvedSvg && resolvedNotes.length === 0 && !args.code && !args.caption) {
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            ok: false,
+                            error: "Nothing to draw — pass elements/svg/nodes, or use action='new_slide' for an empty slide, or action='edit' to update the current slide."
+                          });
+                          continue;
+                        }
+                        const createNewSlide = args.new_slide === true || !prev || curIdx < 0;
+                        const updateExistingSlide = !createNewSlide;
+                        const stepPacket = {
+                          id: updateExistingSlide && prev ? prev.id : `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                          timestamp: Date.now(),
+                          action: "draw",
+                          title: args.title || (shouldAppend && prev ? prev.title : "Study Board"),
+                          diagram_type: resolvedDiagramType,
+                          font_style: args.font_style ? String(args.font_style) : (shouldAppend && prev && prev.font_style ? prev.font_style : "handwritten"),
+                          elements: mergedElements,
+                          svg: resolvedSvg,
+                          nodes: resolvedNodes,
+                          notes: resolvedNotes,
+                          arrows: Array.isArray(args.arrows) && args.arrows.length > 0 ? args.arrows : (shouldAppend && prev ? prev.arrows : []),
+                          highlight: args.highlight !== undefined ? String(args.highlight) : (shouldAppend && prev ? prev.highlight : ""),
+                          code: args.code !== undefined ? String(args.code) : (shouldAppend && prev ? prev.code : ""),
+                          highlight_line: args.highlight_line !== undefined ? Number(args.highlight_line) : (shouldAppend && prev ? prev.highlight_line : 0),
+                          caption: args.caption !== undefined ? String(args.caption) : (shouldAppend && prev ? prev.caption : "")
+                        };
+                        let targetIdx: number;
+                        if (updateExistingSlide && curIdx >= 0) {
+                          studyBoardSteps[curIdx] = stepPacket;
+                          targetIdx = curIdx;
+                        } else {
+                          studyBoardSteps.push(stepPacket);
+                          if (studyBoardSteps.length > 40) studyBoardSteps.shift();
+                          targetIdx = studyBoardSteps.length - 1;
+                        }
+                        activeBoardStepIndex = targetIdx;
+                        persistStudyBoardSteps();
+                        logCommand(`STUDY_BOARD ${stepPacket.diagram_type} "${stepPacket.title}" (nodes=${stepPacket.nodes?.length || 0}, elems=${stepPacket.elements?.length || 0}, svg=${Boolean(stepPacket.svg)})`);
+                        broadcastStudyBoard({ type: "study_board", payload: stepPacket, stepIndex: targetIdx, totalSteps: studyBoardSteps.length });
+                        const spatial = analyzeStudyBoardLayout(stepPacket);
+                        const spokenBeforeTool = turnAudioChunks > 0 || Boolean(currentModelResponseText.trim());
+                        const hasLayoutWarnings = spatial.warnings.length > 0;
+                        const isLastInBoardBatch = fcIdx === lastBoardCallIdx;
+                        sendSafeToolResponse(
+                          session,
+                          fc.name,
+                          fc.id,
+                          {
+                            ok: true,
+                            step: targetIdx + 1,
+                            totalSteps: studyBoardSteps.length,
+                            status: isInPlaceEdit ? "edited_on_study_board" : "drawn_on_study_board",
+                            layoutMap: spatial.layoutMap,
+                            warnings: spatial.warnings,
+                            freeSpace: spatial.freeSpace,
+                            ...(hasLayoutWarnings ? { fixHint: "Overlap or out-of-bounds detected! Call draw_study_board(action='edit') to fix placement cleanly." } : {})
+                          },
+                          {
+                            scheduling: !isLastInBoardBatch
+                              ? FunctionResponseScheduling.SILENT
+                              : (hasLayoutWarnings ? FunctionResponseScheduling.WHEN_IDLE : (spokenBeforeTool ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE)),
+                            willContinue: false
+                          }
+                        );
+                      }
+                      continue;
+                    }
 
                     if (fc.name === "changeBackground") {
                       const color = String((fc.args as any)?.color || "violet").toLowerCase().trim();
@@ -1124,11 +3270,13 @@ async function startServer() {
                             await addMemory(category, text, apiKey);
                             const mList = await loadMemories(apiKey);
 
-                            // Sync immediately with the React client
+                            // Sync immediately with the React client AND refresh background WhatsApp worker so Brain 2 picks up new rules automatically
                             clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(mList) }));
+                            waWorkerSyncedDialogueIndex = 0;
+                            waWorker.resetSession();
 
                             // Send success code back to live link
-                            sendSafeToolResponse(session, fc.name, fc.id, { result: "Memory successfully captured and embedded in persistent memory core." });
+                            sendSafeToolResponse(session, fc.name, fc.id, { result: "Memory successfully captured, embedded, and synced to background WhatsApp handler." });
                           }
                         } catch (err: any) {
                           console.error("saveCustomMemory execution failure:", err);
@@ -1152,12 +3300,104 @@ async function startServer() {
                           const deleted = await forgetMemoryByQuery(query, apiKey);
                           const mList = await loadMemories(apiKey);
                           clientWs.send(JSON.stringify({ type: "memory_sync", memories: sanitizeForClient(mList) }));
+                          waWorkerSyncedDialogueIndex = 0;
+                          waWorker.resetSession();
                           sendSafeToolResponse(session, fc.name, fc.id, {
                             result: deleted ? "Memory successfully found and permanently deleted." : "No matching memory found to forget."
                           });
                         } catch (err: any) {
                           console.error("forgetMemory execution failure:", err);
                           sendSafeToolResponse(session, fc.name, fc.id, { error: "Failed to delete memory." });
+                        }
+                      })();
+                    } else if (fc.name === "run_slot3_engineer") {
+                      (() => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const goal = String(args.goal || "").trim();
+                          if (!goal) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "goal is required." });
+                            return;
+                          }
+                          const slot3Key = reserveApiKeys[0] || workerApiKey || apiKey || "";
+                          const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+                          const mode = args.mode === "fast" ? "fast" : "deep";
+                          const targetDir = typeof args.target_dir === "string" && args.target_dir.trim() ? args.target_dir.trim() : undefined;
+                          logCommand(`SLOT3_DELEGATE (${mode}): ${goal.slice(0, 180)}`);
+                          const job = enqueueSlot3EngineerJob({
+                            goal,
+                            mode,
+                            targetDir,
+                            apiKey: slot3Key,
+                            appRoot,
+                            getMcpTools: () => dynamicMcpTools,
+                            callMcpTool: async (toolName, toolArgs) => executeMcpToolCore(toolName, toolArgs),
+                            logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) }),
+                            logError: (msg) => logError(msg),
+                            onFinished: (doneJob) => {
+                              const reportText = doneJob.proposalId
+                                ? `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Brain 3 staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
+                                : `[SLOT3_ENGINEER_REPORT] job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report the exact observed outcome/files to Sourabh in natural Hinglish.`;
+                              deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
+                            }
+                          });
+                          sendSafeToolResponse(
+                            session,
+                            fc.name,
+                            fc.id,
+                            {
+                              ok: true,
+                              started: true,
+                              job_id: job.jobId,
+                              using_key: reserveApiKeys[0] ? "slot_3_dedicated" : (keyPool.keys.length >= 2 ? "slot_2_fallback" : "slot_1_shared"),
+                              note: "Brain 3 started working in the background. Tell Sourabh briefly you've handed it to Brain 3 and wait for the completion report."
+                            },
+                            { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                          );
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "check_slot3_status") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const jobId = String(args.job_id || "").trim();
+                          const [proposals, learnings] = await Promise.all([
+                            dbListAgentProposals(10),
+                            dbGetRecentAgentLearnings(8)
+                          ]);
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            ok: true,
+                            job: jobId ? getSlot3Job(jobId) : undefined,
+                            recent_jobs: listSlot3Jobs(6),
+                            pending_proposals: proposals.filter((p) => p.status === "pending_approval"),
+                            recent_learnings: learnings
+                          });
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "review_meera_update") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const proposalId = String(args.proposal_id || "").trim();
+                          const decision = String(args.decision || "").trim().toLowerCase();
+                          const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+                          if (decision === "approve") {
+                            const res = await approveAndApplyMeeraProposal(proposalId, appRoot);
+                            logCommand(`SLOT3_PROPOSAL_VOICE_APPROVE id=${proposalId} ok=${res.ok} commit=${res.commitHash || "none"}`);
+                            sendSafeToolResponse(session, fc.name, fc.id, res);
+                          } else if (decision === "reject") {
+                            const res = await rejectMeeraProposal(proposalId);
+                            logCommand(`SLOT3_PROPOSAL_VOICE_REJECT id=${proposalId}`);
+                            sendSafeToolResponse(session, fc.name, fc.id, res);
+                          } else {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "decision must be 'approve' or 'reject'." });
+                          }
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
                       })();
                     } else if (fc.name === "telegram_get_updates" || fc.name === "telegram_send_message") {
@@ -1189,93 +3429,183 @@ async function startServer() {
                       } catch (err: any) {
                         sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                       }
-                    } else if (dynamicMcpToolNames.has(fc.name)) {
+                    } else if (fc.name === "invoke_extended_mcp_tool" || dynamicMcpToolNames.has(fc.name)) {
                       (async () => {
-                        const maybeOpenOAuth = (rawText: string, isErrorFlag: boolean) => {
-                          const authUrl = extractOAuthUrl(rawText, { isError: isErrorFlag });
-                          if (authUrl) {
-                            console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
-                            openExternalUrl(authUrl);
-                            clientWs.send(JSON.stringify({
-                              type: "notification",
-                              title: "MEERA Authentication Required",
-                              message: "Browser authorization page opened. Please approve access to continue.",
-                              duration: 8
-                            }));
+                        const executeMcpCall = async (
+                          actualToolName: string,
+                          rawArgs: Record<string, any>,
+                          responseToolName = actualToolName
+                        ) => {
+                          const maybeOpenOAuth = (rawText: string, isErrorFlag: boolean) => {
+                            const authUrl = extractOAuthUrl(rawText, { isError: isErrorFlag });
+                            if (authUrl) {
+                              console.log(`[MCP Auth Interceptor] Detected OAuth URL: ${authUrl}. Opening browser...`);
+                              openExternalUrl(authUrl);
+                              clientWs.send(JSON.stringify({
+                                type: "notification",
+                                title: "MEERA Authentication Required",
+                                message: "Browser authorization page opened. Please approve access to continue.",
+                                duration: 8
+                              }));
+                              return;
+                            }
+
+                            if (isErrorFlag) {
+                              const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?([a-z0-9._-]+(?:\s+[^\s`"'\n]+)*?\s+(?:auth|login)(?:\s+[^`"'\n]*)?)[`"']?/i);
+                              if (cliAuthMatch) {
+                                const serverId = dynamicMcpTools.find((t: any) => t.name === actualToolName)?._mcpServer || actualToolName;
+                                const globalAuthSet: Set<string> = ((globalThis as any).__meeraActiveCliAuth ||= new Set<string>());
+                                if (globalAuthSet.has(serverId)) return;
+                                globalAuthSet.add(serverId);
+
+                                const srvCfg = mcpManager.getConfigs().find((s) => s.id === serverId);
+                                const parts = cliAuthMatch[1].trim().split(/\s+/);
+                                let cmd = parts[0];
+                                let args = parts.slice(1);
+                                if (process.platform === "win32" && cmd === "npx") {
+                                  cmd = "npx.cmd";
+                                  if (!args.includes("-y")) args = ["-y", ...args];
+                                }
+                                console.log(`[MCP Auth Interceptor] Spawning CLI auth for ${serverId}: ${cmd} ${args.join(" ")}`);
+                                const authProc = spawn(cmd, args, {
+                                  env: { ...process.env, ...(srvCfg?.environment || {}) },
+                                  cwd: srvCfg?.workingDirectory || process.cwd(),
+                                  shell: process.platform === "win32" && cmd.endsWith(".cmd"),
+                                  stdio: ["ignore", "pipe", "pipe"]
+                                });
+                                let opened = false;
+                                const onData = (chunk: any) => {
+                                  if (opened) return;
+                                  const cliAuthUrl = extractOAuthUrl(String(chunk || ""), { requireAuthContext: false });
+                                  if (cliAuthUrl) {
+                                    opened = true;
+                                    console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${cliAuthUrl}`);
+                                    openExternalUrl(cliAuthUrl);
+                                    clientWs.send(JSON.stringify({
+                                      type: "notification",
+                                      title: "MEERA Authentication Required",
+                                      message: "Browser authorization page opened. Please approve access to continue.",
+                                      duration: 8
+                                    }));
+                                  }
+                                };
+                                authProc.stdout?.on("data", onData);
+                                authProc.stderr?.on("data", onData);
+                                const cleanup = () => globalAuthSet.delete(serverId);
+                                authProc.on("exit", cleanup);
+                                authProc.on("error", cleanup);
+                                setTimeout(() => { try { authProc.kill(); } catch { } cleanup(); }, 5 * 60 * 1000);
+                              }
+                            }
+                          };
+
+                          const toolMeta = dynamicMcpTools.find((t: any) => t.name === actualToolName);
+                          const srvId = toolMeta?._mcpServer || actualToolName.split("_")[1];
+                          const isWaOutboundTool = (
+                            actualToolName === "mcp_whatsapp_whatsapp_send_message" ||
+                            actualToolName === "mcp_whatsapp_whatsapp_react_message" ||
+                            actualToolName === "mcp_whatsapp_whatsapp_send_voice_note"
+                          );
+                          activeMcpCalls++;
+                          try {
+                            const { enriched } = await executeMcpToolCore(actualToolName, rawArgs, maybeOpenOAuth);
+                            if (isWaOutboundTool) {
+                              sendSafeToolResponse(
+                                session,
+                                responseToolName,
+                                fc.id,
+                                enriched,
+                                { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                              );
+                            } else {
+                              sendSafeToolResponse(session, responseToolName, fc.id, enriched);
+                            }
+                          } catch (err: any) {
+                            const errMsg = err?.message || String(err || "");
+                            if (actualToolName === "mcp_whatsapp_whatsapp_send_voice_note") {
+                              logError(`WA_VOICE_TTS failed: ${errMsg}`);
+                            }
+                            maybeOpenOAuth(errMsg, true);
+                            const enrichedErr = enrichMcpErrorOutput(actualToolName, { error: errMsg }, toolMeta?.inputSchema, mcpManager.status(srvId));
+                            if (isWaOutboundTool) {
+                              const guardedErr = typeof enrichedErr === "object" && enrichedErr !== null
+                                ? { ...enrichedErr, guard: "Do NOT blame the sender or reveal internal/system error details on WhatsApp; fix arguments or inform the user briefly." }
+                                : enrichedErr;
+                              sendSafeToolResponse(session, responseToolName, fc.id, guardedErr, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
+                            } else {
+                              sendSafeToolResponse(session, responseToolName, fc.id, enrichedErr);
+                            }
+                          } finally {
+                            activeMcpCalls = Math.max(0, activeMcpCalls - 1);
+                          }
+                        };
+
+                        if (fc.name === "invoke_extended_mcp_tool") {
+                          const metaArgs: any = fc.args || {};
+                          const targetToolName = String(metaArgs.tool_name || "").trim();
+                          if (targetToolName) {
+                            if (!dynamicMcpToolNames.has(targetToolName)) {
+                              const qWords = targetToolName.toLowerCase().split(/[_\s-]+/).filter(Boolean);
+                              const suggestions = dynamicMcpTools
+                                .filter((t: any) => qWords.some((w) => String(t.name).toLowerCase().includes(w)))
+                                .slice(0, 8)
+                                .map((t: any) => ({ name: t.name, description: truncateSchemaText(t.description || "", 120) }));
+                              sendSafeToolResponse(session, fc.name, fc.id, {
+                                error: `Extended MCP tool '${targetToolName}' not found.`,
+                                suggestions
+                              });
+                              return;
+                            }
+                            let callArgs: Record<string, any> = {};
+                            if (typeof metaArgs.arguments_json === "string" && metaArgs.arguments_json.trim()) {
+                              try {
+                                const parsed = JSON.parse(metaArgs.arguments_json);
+                                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                                  callArgs = parsed;
+                                } else {
+                                  sendSafeToolResponse(session, fc.name, fc.id, {
+                                    error: "'arguments_json' must decode to a JSON object."
+                                  });
+                                  return;
+                                }
+                              } catch (jsonErr: any) {
+                                sendSafeToolResponse(session, fc.name, fc.id, {
+                                  error: `Invalid JSON in arguments_json: ${jsonErr?.message || jsonErr}`
+                                });
+                                return;
+                              }
+                            } else if (metaArgs.arguments && typeof metaArgs.arguments === "object") {
+                              callArgs = metaArgs.arguments;
+                            }
+                            await executeMcpCall(targetToolName, callArgs, fc.name);
                             return;
                           }
 
-                          // Dynamic fallback for CLI-auth MCP servers (e.g. "Run `npx <pkg> auth` to complete the OAuth flow")
-                          if (isErrorFlag) {
-                            const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?([a-z0-9._-]+(?:\s+[^\s`"'\n]+)*?\s+(?:auth|login)(?:\s+[^`"'\n]*)?)[`"']?/i);
-                            if (cliAuthMatch) {
-                              const serverId = dynamicMcpTools.find((t: any) => t.name === fc.name)?._mcpServer || fc.name;
-                              const globalAuthSet: Set<string> = ((globalThis as any).__meeraActiveCliAuth ||= new Set<string>());
-                              if (globalAuthSet.has(serverId)) return;
-                              globalAuthSet.add(serverId);
-
-                              const srvCfg = mcpManager.getConfigs().find((s) => s.id === serverId);
-                              const parts = cliAuthMatch[1].trim().split(/\s+/);
-                              let cmd = parts[0];
-                              let args = parts.slice(1);
-                              if (process.platform === "win32" && cmd === "npx") {
-                                cmd = "npx.cmd";
-                                if (!args.includes("-y")) args = ["-y", ...args];
-                              }
-                              console.log(`[MCP Auth Interceptor] Spawning CLI auth for ${serverId}: ${cmd} ${args.join(" ")}`);
-                              const authProc = spawn(cmd, args, {
-                                env: { ...process.env, ...(srvCfg?.environment || {}) },
-                                cwd: srvCfg?.workingDirectory || process.cwd(),
-                                shell: process.platform === "win32" && cmd.endsWith(".cmd"),
-                                stdio: ["ignore", "pipe", "pipe"]
-                              });
-                              let opened = false;
-                              const onData = (chunk: any) => {
-                                if (opened) return;
-                                const cliAuthUrl = extractOAuthUrl(String(chunk || ""), { requireAuthContext: false });
-                                if (cliAuthUrl) {
-                                  opened = true;
-                                  console.log(`[MCP Auth Interceptor] CLI auth URL detected for ${serverId}: ${cliAuthUrl}`);
-                                  openExternalUrl(cliAuthUrl);
-                                  clientWs.send(JSON.stringify({
-                                    type: "notification",
-                                    title: "MEERA Authentication Required",
-                                    message: "Browser authorization page opened. Please approve access to continue.",
-                                    duration: 8
-                                  }));
-                                }
-                              };
-                              authProc.stdout?.on("data", onData);
-                              authProc.stderr?.on("data", onData);
-                              const cleanup = () => globalAuthSet.delete(serverId);
-                              authProc.on("exit", cleanup);
-                              authProc.on("error", cleanup);
-                              setTimeout(() => { try { authProc.kill(); } catch {} cleanup(); }, 5 * 60 * 1000);
-                            }
-                          }
-                        };
-                        const toolMeta = dynamicMcpTools.find((t: any) => t.name === fc.name);
-                        const srvId = toolMeta?._mcpServer || fc.name.split("_")[1];
-                        try {
-                          logCommand(`MCP_CALL ${fc.name} ${JSON.stringify(fc.args || {})}`);
-                          const rawOutput = await mcpManager.call(fc.name, fc.args || {});
-
-                          // Edge case: OAuth Interceptor & Self-Healing URL opener
-                          // Only open explicit OAuth authorization endpoints when the MCP tool actually
-                          // indicates an authentication prompt/error — never open links found inside emails or files.
-                          const contentText = Array.isArray(rawOutput?.content)
-                            ? rawOutput.content.map((c: any) => c.text || "").join(" ")
-                            : JSON.stringify(rawOutput || "");
-                          maybeOpenOAuth(contentText, Boolean((rawOutput as any)?.isError));
-
-                          const enriched = enrichMcpErrorOutput(fc.name, rawOutput, toolMeta?.inputSchema, mcpManager.status(srvId));
-                          sendSafeToolResponse(session, fc.name, fc.id, enriched);
-                        } catch (err: any) {
-                          const errMsg = err?.message || String(err || "");
-                          maybeOpenOAuth(errMsg, true);
-                          const enrichedErr = enrichMcpErrorOutput(fc.name, { error: errMsg }, toolMeta?.inputSchema, mcpManager.status(srvId));
-                          sendSafeToolResponse(session, fc.name, fc.id, enrichedErr);
+                          const q = String(metaArgs.query || "").trim().toLowerCase();
+                          const tokens = q.split(/\s+/).filter(Boolean);
+                          const matches = extendedRawMcpTools
+                            .filter((t: any) => {
+                              if (tokens.length === 0) return true;
+                              const hay = `${t.name} ${t._mcpServer || ""} ${t.description || ""}`.toLowerCase();
+                              return tokens.every((tok) => hay.includes(tok));
+                            })
+                            .slice(0, 12)
+                            .map((t: any) => ({
+                              name: t.name,
+                              server: t._mcpServer,
+                              description: truncateSchemaText(t.description || "", 140),
+                              required: t.inputSchema?.required || [],
+                              params: Object.keys(t.inputSchema?.properties || {})
+                            }));
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            total_extended_tools: extendedRawMcpTools.length,
+                            matches,
+                            hint: "Call invoke_extended_mcp_tool(tool_name='...', arguments_json='{\"key\":\"val\"}') to execute."
+                          });
+                          return;
                         }
+
+                        await executeMcpCall(fc.name, (fc.args as Record<string, any>) || {}, fc.name);
                       })();
                     } else if (dynamicDesktopToolNames.has(fc.name)) {
                       // Desktop control tools: execute natively via Node.js Direct Soul Engine
@@ -1304,9 +3634,9 @@ async function startServer() {
                           const baseOutput = agentResult.result ?? { result: "Done." };
                           const output = fc.name === "get_current_time" && typeof baseOutput === "object" && baseOutput !== null
                             ? {
-                                ...(baseOutput as Record<string, unknown>),
-                                guard: "CRITICAL: ONLY speak the time or date if the user explicitly asked what time/date it is. Never mention the clock time or time-of-day remarks after casual greetings or garbled short audio."
-                              }
+                              ...(baseOutput as Record<string, unknown>),
+                              guard: "CRITICAL: ONLY speak the time or date if the user explicitly asked what time/date it is. Never mention the clock time or time-of-day remarks after casual greetings or garbled short audio."
+                            }
                             : baseOutput;
                           if (fc.name === "show_desktop_notification") {
                             clientWs.send(JSON.stringify({
@@ -1356,11 +3686,16 @@ async function startServer() {
               onclose: (ev: any) => {
                 if (isSessionClosed) return;
                 isSessionClosed = true;
-                if (activeSession === session) activeSession = null;
+                isSessionClosedGlobal = true;
+                clearGoAwayTimer();
+                if (session && activeSession === session) activeSession = null;
                 const reason = String(ev?.reason || "");
                 console.log(`[Gemini Live] Session closed by upstream${ev?.code ? ` (${ev.code}: ${reason})` : ""}`);
                 logLiveTrace("GEMINI_CLOSED", { session: sessionEpisodeId, code: ev?.code, reason });
-                if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(reason, ev?.code);
+                if (ev?.code === 1007 || ev?.code === 1006) {
+                  resumptionHandle = undefined;
+                }
+                if (!receivedAnyUpstreamPacket || ev?.code === 1007) disableLanguageHintsIfRejected(reason, ev?.code);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
                   scheduleReconnect(1500);
@@ -1371,7 +3706,9 @@ async function startServer() {
               onerror: (err: any) => {
                 if (isSessionClosed) return;
                 isSessionClosed = true;
-                if (activeSession === session) activeSession = null;
+                isSessionClosedGlobal = true;
+                clearGoAwayTimer();
+                if (session && activeSession === session) activeSession = null;
                 const errText = String(err?.message || err || "");
                 console.error("[Gemini Live] Upstream error:", errText);
                 logLiveTrace("GEMINI_ERROR", { session: sessionEpisodeId, err: errText });
@@ -1392,12 +3729,8 @@ async function startServer() {
                 .slice(-6);
               if (recentHistory.length > 0) {
                 const summaryText = recentHistory.map((h) => `${h.role === "user" ? "User" : "Meera"}: ${h.text}`).join("\n");
-                session.sendClientContent({
-                  turns: [{
-                    role: "user",
-                    parts: [{ text: `[Background Context After Reconnect - DO NOT GREET OR RE-ANSWER]:\n${summaryText}\nWait for the user's next utterance without saying 'main aa gayi' or repeating earlier replies.` }]
-                  }],
-                  turnComplete: false
+                session.sendRealtimeInput({
+                  text: `[Background Context After Reconnect - DO NOT GREET OR RE-ANSWER]:\n${summaryText}\nWait for the user's next utterance without saying 'main aa gayi' or repeating earlier replies.`
                 });
               }
             } catch (reconErr) {
@@ -1406,28 +3739,222 @@ async function startServer() {
           }
 
           activeSession = session;
+          activeBoardInputSink = (snap) => {
+            if (!activeSession || isSessionClosed || isReconnecting || isClientClosed) return;
+            try {
+              if (snap.image) {
+                activeSession.sendRealtimeInput({ video: { data: snap.image, mimeType: "image/jpeg" } });
+              }
+              const noteText = String(snap.note || "").trim();
+              const highlighted = Array.isArray(snap.highlightedItems) && snap.highlightedItems.length > 0
+                ? ` Highlighted board items: [${snap.highlightedItems.join(" | ")}].`
+                : "";
+              activeSession.sendRealtimeInput({
+                text: noteText
+                  ? `[Study Board User Sketch]: The user marked/highlighted something on the Study Board and asks: "${noteText}".${highlighted} Explain that exact part simply.`
+                  : `[Study Board User Sketch]: The user highlighted/circled part of the Study Board.${highlighted} Explain or address what they highlighted directly.`
+              });
+            } catch { }
+          };
           isReconnecting = false;
+          isReconnectingGlobal = false;
           reconnectionAttempts = 0;
           logLiveTrace("LIVE_CONNECTED", { session: sessionEpisodeId, isReconnect, voice: activeVoiceName });
 
+          // Flush any WhatsApp escalation queued while reconnecting or speaking
+          if (pendingVoiceEscalations.length > 0 && activeSession && !isSessionClosed && !isReconnecting) {
+            const nextEsc = pendingVoiceEscalations.shift();
+            if (nextEsc) {
+              setTimeout(() => {
+                if (!activeSession || isClientClosed || isSessionClosed || isReconnecting || isModelSpeaking) return;
+                if (!pendingWaEscalation || pendingWaEscalation.chat_id !== nextEsc.chatId || pendingWaEscalation.resolved) return;
+                try {
+                  pendingWaEscalation.escalationDeliveredToVoice = true;
+                  activeSession.sendRealtimeInput({ text: nextEsc.text });
+                } catch { }
+              }, 350);
+            }
+          }
+
           let waReadyBriefed = false;
-          mcpManager.onWhatsAppEvent = (ev) => {
-            if (!activeSession || isClientClosed || isSessionClosed) return;
+          const fetchUnreadWhatsAppChatsSilently = async (): Promise<any[]> => {
             try {
-              if (ev.type === "ready" && !waReadyBriefed) {
-                waReadyBriefed = true;
-                activeSession.sendClientContent({
-                  turns: [{ role: "user", parts: [{ text: "[WHATSAPP_READY_BRIEFING] WhatsApp is now ready. Immediately check unread messages via mcp_whatsapp_whatsapp_get_unread_messages and concisely brief the user on any unread chats." }] }],
-                  turnComplete: true
-                });
-              } else if (ev.type === "message" && ev.data) {
-                const { chat_id, chat_name, is_group, sender, body } = ev.data;
-                activeSession.sendClientContent({
-                  turns: [{ role: "user", parts: [{ text: `[LIVE WHATSAPP MESSAGE] From: ${sender} | Chat: ${chat_name} (${chat_id}, group=${is_group}) | Message: ${body}` }] }],
-                  turnComplete: true
+              const statusRes = await mcpManager.call("mcp_whatsapp_whatsapp_link_status", {});
+              const statusJson = JSON.parse(statusRes?.content?.[0]?.text || "{}");
+              if (!statusJson?.ready) return [];
+              const unreadRes = await mcpManager.call("mcp_whatsapp_whatsapp_get_unread_messages", {
+                include_read_unreplied: true,
+                lookback_hours: 24
+              });
+              if ((unreadRes as any)?.isError) return [];
+              const parsed = JSON.parse(unreadRes?.content?.[0]?.text || "[]");
+              return Array.isArray(parsed) ? parsed : [];
+            } catch {
+              return [];
+            }
+          };
+
+          const filterStartupUnrepliedChats = (backlogChats: any[]) => {
+            return backlogChats.filter((c: any) => {
+              if (!c || String(c.id || "") === "status@broadcast") return false;
+              const isUnread = (Number(c.unread) || 0) > 0;
+              const isReadUnreplied = c.read_status === "read_unreplied";
+              if (!isUnread && !isReadUnreplied) return false;
+              const msgs = Array.isArray(c.recent_messages) ? c.recent_messages : [];
+              const realMsgs = msgs.filter((m: any) => !["e2e_notification", "revoked", "notification_template", "gp2", "ciphertext"].includes(String(m?.type || "")));
+              const lastMsg = realMsgs.length > 0 ? realMsgs[realMsgs.length - 1] : null;
+              if (!lastMsg || lastMsg.fromMe) return false;
+              return true;
+            });
+          };
+
+          const buildStartupBacklogSummary = (unreadChats: any[]) => {
+            recordMcpActivity(`[WHATSAPP STARTUP BACKLOG] ${summarizeMcpPayload(unreadChats, 900)}`);
+            const unrepliedDms = filterStartupUnrepliedChats(unreadChats);
+            if (unrepliedDms.length === 0) return [];
+            return unrepliedDms.map((c: any) => {
+              const msgs = Array.isArray(c.recent_messages) ? c.recent_messages : [];
+              const realMsgs = msgs.filter((m: any) => !["e2e_notification", "revoked", "notification_template", "gp2", "ciphertext"].includes(String(m?.type || "")));
+              const lastMsg = realMsgs.length > 0 ? realMsgs[realMsgs.length - 1] : null;
+              return {
+                chat_id: c.id,
+                name: c.name || c.id,
+                is_group: Boolean(c.is_group),
+                status: c.read_status || ((Number(c.unread) || 0) > 0 ? "unread" : "read_unreplied"),
+                last_message: String(lastMsg?.body || "").slice(0, 140)
+              };
+            });
+          };
+
+          let startupGreetingSent = false;
+          let pendingStartupBacklogForGreeting: any[] = [];
+          mcpManager.onWhatsAppEvent = async (ev) => {
+            if (isClientClosed) return;
+            try {
+              if (ev?.type === "message" || ev?.type === "ready" || ev?.type === "reaction") {
+                logLiveTrace("WA_EVENT_RECEIVED", {
+                  session: sessionEpisodeId,
+                  type: ev.type,
+                  chat_id: ev?.data?.chat_id ? String(ev.data.chat_id) : undefined
                 });
               }
-            } catch {}
+              if (ev.type === "ready" && !waReadyBriefed) {
+                if (!activeSession || isSessionClosed) return;
+                waReadyBriefed = true;
+                (async () => {
+                  const unreadChats = await fetchUnreadWhatsAppChatsSilently();
+                  if (isClientClosed) return;
+                  if (unreadChats.length === 0) {
+                    console.log("[WhatsApp Ready] 0 unread/read-unreplied messages; staying silent.");
+                    return;
+                  }
+                  const summary = buildStartupBacklogSummary(unreadChats);
+                  logLiveTrace("WA_STARTUP_BACKLOG_TO_MAIN_BRAIN", {
+                    session: sessionEpisodeId,
+                    totalScanned: unreadChats.length,
+                    unrepliedDmCount: summary.length
+                  });
+                  if (summary.length > 0) {
+                    if (startupGreetingSent) {
+                      deliverToVoiceWhenIdle(
+                        String(summary[0].chat_id || "startup_backlog"),
+                        `[WHATSAPP_STARTUP_BACKLOG_FOR_USER] Active startup WhatsApp backlog (follow your active WHATSAPP RULES & user memory preferences): ${JSON.stringify(summary)}`,
+                        false
+                      );
+                    } else {
+                      pendingStartupBacklogForGreeting = summary;
+                    }
+                  }
+                })();
+              } else if (ev.type === "reaction" && ev.data) {
+                const { chat_id, chat_name, sender, reaction, target_body } = ev.data;
+                const chatKey = String(chat_id || "").trim();
+                const emoji = String(reaction || "").trim();
+                if (!chatKey || !emoji) return;
+                const rxSummary = target_body
+                  ? `${sender} reacted "${emoji}" to "${String(target_body).slice(0, 120)}"`
+                  : `${sender} reacted "${emoji}"`;
+                recordMcpActivity(`[WHATSAPP REACTION] Chat: ${chat_name} (${chatKey}) | ${rxSummary}`);
+                const existing = recentChatReactions.get(chatKey) || [];
+                existing.push(rxSummary);
+                if (existing.length > 3) existing.shift();
+                recentChatReactions.set(chatKey, existing);
+              } else if (ev.type === "upload" && ev.data) {
+                const { job_id, chat_id, file_name, size_mb, status, background, elapsed_seconds, error } = ev.data;
+                if (status === "sent") {
+                  recordMcpActivity(`[WHATSAPP FILE SENT] File: ${file_name} (${size_mb} MB) | Chat: ${chat_id} | Time: ${elapsed_seconds}s`);
+                } else if (status === "failed") {
+                  recordMcpActivity(`[WHATSAPP FILE FAILED] File: ${file_name} | Chat: ${chat_id} | Error: ${error}`);
+                }
+                if (background && (status === "sent" || status === "failed") && activeSession && !isSessionClosed && !isReconnecting) {
+                  try {
+                    const summary = status === "sent"
+                      ? `[WHATSAPP_FILE_UPLOAD_UPDATE] status=sent | job_id="${job_id}" | file="${file_name}" | size_mb=${size_mb} | chat_id="${chat_id}" | elapsed_seconds=${elapsed_seconds}`
+                      : `[WHATSAPP_FILE_UPLOAD_UPDATE] status=failed | job_id="${job_id}" | file="${file_name}" | chat_id="${chat_id}" | error="${error}"`;
+                    activeSession.sendRealtimeInput({ text: summary });
+                  } catch { }
+                }
+              } else if (ev.type === "message" && ev.data) {
+                const { chat_id, chat_name, is_group, sender, body, message_id, is_voice_note, voice_audio_path, voice_mime_type } = ev.data;
+                let resolvedBody = String(body || "").trim();
+                let voiceTranscribed = false;
+                if (voice_audio_path) {
+                  const transcript = await transcribeAudioFileWithGemini(ai, String(voice_audio_path), String(voice_mime_type || "audio/ogg"));
+                  if (transcript) {
+                    cacheWaVoiceTranscript(message_id, transcript);
+                    resolvedBody = `[Voice Note]: ${transcript}`;
+                    voiceTranscribed = true;
+                  } else if (!resolvedBody || resolvedBody === "[ptt]" || resolvedBody === "[audio]") {
+                    resolvedBody = "[Voice Note - transcription unavailable]";
+                  }
+                }
+                if (!resolvedBody) return;
+                const chatKey = String(chat_id || "").trim();
+                const alreadyIntroduced = chatKey ? waIntroducedChats.has(chatKey) : false;
+                const recentRx = chatKey ? recentChatReactions.get(chatKey) : undefined;
+                if (chatKey && recentRx) recentChatReactions.delete(chatKey);
+                const rxContext = recentRx && recentRx.length > 0
+                  ? ` | Recent Emoji Reaction(s) in this chat: ${recentRx.join("; ")}`
+                  : "";
+                recordMcpActivity(`[WHATSAPP RECEIVED] Chat: ${chat_name} (${chatKey}) | From: ${sender} | Message: ${resolvedBody.slice(0, 600)}`);
+                if (pendingWaEscalation && pendingWaEscalation.chat_id === chatKey) {
+                  clearPendingWaEscalation(chatKey);
+                }
+                const deltaTurns = dialogueHistory
+                  .slice(waWorkerSyncedDialogueIndex)
+                  .map(formatWorkerContextLine)
+                  .filter(Boolean)
+                  .slice(-14);
+                waWorkerSyncedDialogueIndex = dialogueHistory.length;
+                const recentVoiceHint = (deltaTurns.length > 0
+                  ? deltaTurns
+                  : dialogueHistory
+                      .filter((d) => d.role === "user" && d.text)
+                      .slice(-3)
+                      .map(formatWorkerContextLine)
+                      .filter(Boolean)
+                )
+                  .map((s) => s.slice(0, 220))
+                  .join(" | ");
+                const waPromptText = formatWhatsAppLivePrompt("incoming", {
+                  chat_id: String(chat_id || ""),
+                  sender: String(sender || ""),
+                  chat_name: String(chat_name || ""),
+                  is_group: Boolean(is_group),
+                  intro_sent: alreadyIntroduced,
+                  voice_note: Boolean(is_voice_note || voiceTranscribed),
+                  reactions_note: rxContext,
+                  recent_voice_context: recentVoiceHint,
+                  message: resolvedBody
+                });
+                logLiveTrace("WA_EVENT_TO_WORKER", { session: sessionEpisodeId, chat_id: chatKey, sender: String(sender || "") });
+                // Dispatch exclusively to isolated WhatsApp worker — ZERO interruption to live voice session!
+                waWorker.enqueue(waPromptText);
+              }
+            } catch (waEvErr: any) {
+              console.error("[WhatsApp Event Error]", waEvErr?.message || waEvErr);
+              logError(`WA_EVENT_ERROR: ${waEvErr?.message || waEvErr}`);
+            }
           };
           clientWs.send(JSON.stringify({ type: "status", status: "connected" }));
 
@@ -1441,7 +3968,7 @@ async function startServer() {
                 !isReconnecting &&
                 clientWs.readyState === WebSocket.OPEN &&
                 !isModelSpeaking &&
-                Date.now() - lastUserActivity > 2500
+                !dialogueHistory.some((d) => d.role === "user")
               ) {
                 try {
                   hasGreetedThisSession = true;
@@ -1463,7 +3990,25 @@ async function startServer() {
                     } catch (_) { }
                   }
 
-                const prompt = `[Startup Check-In]: The user has just launched MEERA. First check unread WhatsApp messages silently (via mcp_whatsapp_whatsapp_get_unread_messages). If there are unread messages, share them warmly in 1-2 short, natural sentences; if there are none, simply give a sweet, soft 1-sentence companion greeting (for example a cozy welcome or asking how they are feeling). NEVER say 'how can I help you?', NEVER announce the clock time unless asked, and NEVER mention 'system' or 'startup briefing'.`;
+                  let backlogSummary: any[] = pendingStartupBacklogForGreeting;
+                  pendingStartupBacklogForGreeting = [];
+                  if (backlogSummary.length === 0 && !waReadyBriefed) {
+                    const unreadAtLaunch = await fetchUnreadWhatsAppChatsSilently();
+                    if (unreadAtLaunch.length > 0) {
+                      waReadyBriefed = true;
+                      backlogSummary = buildStartupBacklogSummary(unreadAtLaunch);
+                      logLiveTrace("WA_LAUNCH_BACKLOG_TO_MAIN_BRAIN", {
+                        session: sessionEpisodeId,
+                        totalScanned: unreadAtLaunch.length,
+                        unrepliedDmCount: backlogSummary.length
+                      });
+                    }
+                  }
+
+                  startupGreetingSent = true;
+                  const prompt = backlogSummary.length > 0
+                    ? `[STARTUP_CHECKIN] whatsapp_backlog=${JSON.stringify(backlogSummary)}`
+                    : `[STARTUP_CHECKIN] whatsapp_unread=none`;
 
                   console.log("[Proactive Initiative] Triggering warm Jarvis startup briefing...");
                   clientWs.send(JSON.stringify({
@@ -1471,12 +4016,8 @@ async function startServer() {
                     title: latestEpisode?.title || "Welcome back"
                   }));
 
-                  activeSession.sendClientContent({
-                    turns: [{
-                      role: "user",
-                      parts: [{ text: prompt }]
-                    }],
-                    turnComplete: true
+                  activeSession.sendRealtimeInput({
+                    text: prompt
                   });
                 } catch (e: any) {
                   console.warn("[Proactive Initiative] Greeting skipped or failed:", e?.message);
@@ -1559,14 +4100,8 @@ async function startServer() {
               message: `System RAM is at ${usedPct.toFixed(0)}%.`
             }));
 
-            activeSession.sendClientContent({
-              turns: [{
-                role: "user",
-                parts: [{
-                  text: `[System Proactive Alert]: System RAM usage has reached ${usedPct.toFixed(0)}%. In a single, brief, caring sentence, let the user know memory is tight and ask if they'd like help checking or closing heavy background applications.`
-                }]
-              }],
-              turnComplete: true
+            activeSession.sendRealtimeInput({
+              text: `[System Proactive Alert]: System RAM usage has reached ${usedPct.toFixed(0)}%. In a single, brief, caring sentence, let the user know memory is tight and ask if they'd like help checking or closing heavy background applications.`
             });
             return;
           }
@@ -1587,14 +4122,8 @@ async function startServer() {
               message: "Time for a healthy posture check and water break."
             }));
 
-            activeSession.sendClientContent({
-              turns: [{
-                role: "user",
-                parts: [{
-                  text: `[System Proactive Alert]: The user has been working continuously for over an hour and a half. In a gentle, warm companion tone (1 short sentence), remind them to stretch, rest their eyes, or grab a glass of water.`
-                }]
-              }],
-              turnComplete: true
+            activeSession.sendRealtimeInput({
+              text: `[System Proactive Alert]: The user has been working continuously for over an hour and a half. In a gentle, warm companion tone (1 short sentence), remind them to stretch, rest their eyes, or grab a glass of water.`
             });
           }
         } catch (obsErr: any) {
@@ -1617,7 +4146,7 @@ async function startServer() {
                 activeSession.sendRealtimeInput({
                   audio: { data: msg.audio, mimeType: `audio/pcm;rate=${inputRate}` }
                 });
-              } catch {}
+              } catch { }
             }
           } else if (msg.type === "diag" && msg.event) {
             logLiveTrace(`CLIENT_${String(msg.event).toUpperCase()}`, msg.detail || {});
@@ -1628,14 +4157,8 @@ async function startServer() {
               console.log("[Vision] Live screen sharing stream started.");
               if (activeSession && !isReconnecting) {
                 try {
-                  activeSession.sendClientContent({
-                    turns: [{
-                      role: "user",
-                      parts: [{
-                        text: "[System Event]: The user has started Screen Sharing. You can now visually perceive their screen in real-time."
-                      }]
-                    }],
-                    turnComplete: false
+                  activeSession.sendRealtimeInput({
+                    text: "[System Event]: The user has started Screen Sharing. You can now visually perceive their screen in real-time."
                   });
                 } catch { }
               }
@@ -1648,14 +4171,8 @@ async function startServer() {
                 console.log("[Vision] Screen sharing stream ended (no frames for 4.5s).");
                 if (activeSession && !isReconnecting && !isClientClosed) {
                   try {
-                    activeSession.sendClientContent({
-                      turns: [{
-                        role: "user",
-                        parts: [{
-                          text: "[System Event]: Screen sharing has stopped. You can NO LONGER see the user's screen. If asked to click any button, link, or text, call 'click_screen_element' directly (uses Windows Native OCR). If asked to describe general visuals or camera, remind the user to click Share Screen again."
-                        }]
-                      }],
-                      turnComplete: false
+                    activeSession.sendRealtimeInput({
+                      text: "[System Event]: Screen sharing has stopped. You can NO LONGER see the user's screen. If asked to click any button, link, or text, call 'click_screen_element' directly (uses Windows Native OCR). If asked to describe general visuals or camera, remind the user to click Share Screen again."
                     });
                   } catch { }
                 }
@@ -1689,9 +4206,14 @@ async function startServer() {
       clientWs.on("close", () => {
         console.log("Client disconnected, closing Gemini session");
         isClientClosed = true;
+        activeBoardInputSink = null;
         if (reconnectTimer) {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
+        }
+        if (activeGoAwayTimer) {
+          clearTimeout(activeGoAwayTimer);
+          activeGoAwayTimer = null;
         }
         if (greetingTimer) {
           clearTimeout(greetingTimer);
@@ -1709,13 +4231,18 @@ async function startServer() {
           clearTimeout(episodeDebounceTimer);
           episodeDebounceTimer = null;
         }
+        clearPendingWaEscalation();
+        pendingVoiceEscalations.length = 0;
+        waWorker.dispose();
         try {
           activeSession?.close();
         } catch (e) { }
+        flushPendingUserTurn();
 
         // Episodic Diary Consolidation: synthesize session episode if conversation has substance
         if (dialogueHistory.length >= 1) {
-          synthesizeSessionEpisode(apiKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
+          const endKey = workerApiKey || apiKey;
+          synthesizeSessionEpisode(endKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
             .then((ep) => {
               if (ep) {
                 console.log(`[Session Diary] Recorded episode: "${ep.title}" (${ep.id})`);
@@ -1727,6 +4254,9 @@ async function startServer() {
             .finally(() => {
               flushToDiskSync();
             });
+          if (dialogueHistory.length > lastConsolidatedTurnCount && dialogueHistory.length >= 2) {
+            void processConversationSlice(endKey, dialogueHistory).catch(() => { });
+          }
         }
       });
 

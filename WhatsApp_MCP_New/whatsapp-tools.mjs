@@ -2,7 +2,158 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
+
+const execFileAsync = promisify(execFile);
+const require = createRequire(import.meta.url);
+let mimeLookup = null;
+try { mimeLookup = require("mime"); } catch {
+  try { mimeLookup = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/mime")); } catch {}
+}
+let ffmpegBinary = null;
+try { ffmpegBinary = require("ffmpeg-static"); } catch {
+  try { ffmpegBinary = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/ffmpeg-static")); } catch {}
+}
+
+const FALLBACK_MIME = {
+  ".pdf": "application/pdf",
+  ".txt": "text/plain",
+  ".csv": "text/csv",
+  ".json": "application/json",
+  ".zip": "application/zip",
+  ".rar": "application/vnd.rar",
+  ".7z": "application/x-7z-compressed",
+  ".doc": "application/msword",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".xls": "application/vnd.ms-excel",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".ppt": "application/vnd.ms-powerpoint",
+  ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+  ".mp4": "video/mp4",
+  ".mkv": "video/x-matroska",
+  ".mov": "video/quicktime"
+};
+
+const detectMimeType = (filePath) => {
+  try {
+    const t = mimeLookup?.getType?.(filePath);
+    if (t) return t;
+  } catch {}
+  return FALLBACK_MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream";
+};
+
+const isBrowserCrashError = (err) =>
+  /Target closed|detached Frame|Session closed|Execution context was destroyed|Protocol error.*(?:Target|Session)/i.test(err?.message || String(err || ""));
+
+const sendLargeFileChunked = async (client, targetId, resolvedPath, fileSize, caption, job, emitUploadEvent) => {
+  const page = client?.pupPage;
+  if (!page || page.isClosed?.()) {
+    throw new Error("WhatsApp browser page is unavailable.");
+  }
+  const fileName = path.basename(resolvedPath);
+  const mimeType = detectMimeType(resolvedPath);
+  const uploadId = job.job_id;
+  const CHUNK_SIZE = 2 * 1024 * 1024; // 2 MB raw -> ~2.67 MB base64 per small CDP call
+
+  job.status = "uploading";
+  job.stage = "streaming_to_browser";
+  job.progress_pct = 0;
+  emitUploadEvent(job);
+
+  await page.evaluate((id) => {
+    window.__meeraChunkBuffers = window.__meeraChunkBuffers || {};
+    window.__meeraPrebuiltFiles = window.__meeraPrebuiltFiles || {};
+    window.__meeraChunkBuffers[id] = [];
+  }, uploadId);
+
+  const fh = await fs.open(resolvedPath, "r");
+  let offset = 0;
+  try {
+    const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+    while (offset < fileSize) {
+      const toRead = Math.min(CHUNK_SIZE, fileSize - offset);
+      const { bytesRead } = await fh.read(buf, 0, toRead, offset);
+      if (bytesRead <= 0) break;
+      const chunkB64 = buf.subarray(0, bytesRead).toString("base64");
+      await withTimeout(
+        page.evaluate((id, b64) => {
+          const bin = window.atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          window.__meeraChunkBuffers[id].push(bytes);
+        }, uploadId, chunkB64),
+        30000,
+        "stream_chunk"
+      );
+      offset += bytesRead;
+      job.bytes_transferred = offset;
+      job.progress_pct = Math.min(90, Math.round((offset / Math.max(fileSize, 1)) * 90));
+      job.stage = `streaming_to_browser (${job.progress_pct}%)`;
+    }
+  } catch (streamErr) {
+    await page.evaluate((id) => {
+      try { delete window.__meeraChunkBuffers?.[id]; } catch {}
+      try { delete window.__meeraPrebuiltFiles?.[id]; } catch {}
+    }, uploadId).catch(() => {});
+    throw streamErr;
+  } finally {
+    await fh.close().catch(() => {});
+  }
+
+  job.stage = "sending_to_whatsapp_servers";
+  job.progress_pct = 92;
+  emitUploadEvent(job);
+
+  const sendAsDoc = fileSize > 12 * 1024 * 1024 || mimeType === "application/pdf";
+  await withTimeout(
+    page.evaluate(async (chatId, id, fName, mType, cap, asDoc) => {
+      try {
+        const parts = window.__meeraChunkBuffers?.[id] || [];
+        const fileObj = new File(parts, fName, { type: mType });
+        if (window.__meeraChunkBuffers) delete window.__meeraChunkBuffers[id];
+        window.__meeraPrebuiltFiles[id] = fileObj;
+
+        if (!window.WWebJS.__meeraWrappedMediaToFile) {
+          const origMediaInfoToFile = window.WWebJS.mediaInfoToFile;
+          window.WWebJS.mediaInfoToFile = (mediaInfo) => {
+            if (mediaInfo && mediaInfo.__meeraUploadId && window.__meeraPrebuiltFiles?.[mediaInfo.__meeraUploadId]) {
+              const f = window.__meeraPrebuiltFiles[mediaInfo.__meeraUploadId];
+              delete window.__meeraPrebuiltFiles[mediaInfo.__meeraUploadId];
+              return f;
+            }
+            return origMediaInfoToFile(mediaInfo);
+          };
+          window.WWebJS.__meeraWrappedMediaToFile = true;
+        }
+
+        const targetChat = await window.WWebJS.getChat(chatId, { getAsModel: false });
+        if (!targetChat) throw new Error(`Chat not found: ${chatId}`);
+        await window.WWebJS.sendSeen(chatId).catch(() => {});
+        await window.WWebJS.sendMessage(targetChat, "", {
+          caption: cap || undefined,
+          sendMediaAsDocument: !!asDoc,
+          media: { __meeraUploadId: id, mimetype: mType, filename: fName }
+        });
+      } finally {
+        if (window.__meeraChunkBuffers) delete window.__meeraChunkBuffers[id];
+        if (window.__meeraPrebuiltFiles) delete window.__meeraPrebuiltFiles[id];
+      }
+    }, targetId, uploadId, fileName, mimeType, String(caption || ""), sendAsDoc),
+    600000,
+    "whatsapp_send_file_chunked"
+  );
+};
 
 const empty = { type: "object", properties: {} };
 const appDir = path.dirname(fileURLToPath(import.meta.url));
@@ -14,24 +165,29 @@ export const TOOL_DEFINITIONS = [
   ["whatsapp_link_status", "Check whether WhatsApp is linked and ready.", empty],
   ["whatsapp_delink", "Log out and remove the saved WhatsApp session.", empty],
   ["whatsapp_list_chats", "List WhatsApp chats.", empty],
-  ["whatsapp_get_chat_messages", "Get recent messages from a chat.", required({ chat_id: { type: "string" }, limit: { type: "integer" } }, ["chat_id"])],
+  ["whatsapp_get_chat_messages", "Get messages from a WhatsApp chat (including older server-synced history). Pass limit up to 1000 or fetch_all: true for full history; returns message id for reacting/editing/deleting.", required({ chat_id: { type: "string" }, limit: { type: "integer" }, fetch_all: { type: "boolean" } }, ["chat_id"])],
   ["whatsapp_search_contacts", "Search WhatsApp contacts by name or number.", required({ query: { type: "string" } }, ["query"])],
   ["whatsapp_get_contact", "Get contact details.", required({ contact_id: { type: "string" } }, ["contact_id"])],
   ["whatsapp_send_message", "Send a WhatsApp text message.", required({ chat_id: { type: "string" }, message: { type: "string" } }, ["chat_id", "message"])],
-  ["whatsapp_send_file", "Send a local file to a WhatsApp chat.", required({ chat_id: { type: "string" }, file_path: { type: "string" }, caption: { type: "string" } }, ["chat_id", "file_path"])],
+  ["whatsapp_send_voice_note", "Send a WhatsApp voice note (green-mic PTT with waveform) spoken in Meera's voice. Pass chat_id and text (or audio_path).", required({ chat_id: { type: "string" }, text: { type: "string" }, audio_path: { type: "string" } }, ["chat_id"])],
+  ["whatsapp_transcribe_voice", "Download and listen/transcribe a voice note (PTT) or audio message in a WhatsApp chat. Omit message_id to listen to the latest incoming voice note.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, from_me: { type: "boolean" } }, ["chat_id"])],
+  ["whatsapp_send_file", "Send a local file to a WhatsApp chat. Large files upload asynchronously in the background and return status='uploading' with job_id.", required({ chat_id: { type: "string" }, file_path: { type: "string" }, caption: { type: "string" } }, ["chat_id", "file_path"])],
+  ["whatsapp_upload_status", "Check real-time progress and status of active or recent WhatsApp file uploads (pass job_id, or omit to list recent uploads).", { type: "object", properties: { job_id: { type: "string" } } }],
   ["whatsapp_send_location", "Send a location pin.", required({ chat_id: { type: "string" }, latitude: { type: "number" }, longitude: { type: "number" }, description: { type: "string" } }, ["chat_id", "latitude", "longitude"])],
   ["whatsapp_mark_chat_read", "Mark a chat as read.", required({ chat_id: { type: "string" } }, ["chat_id"])],
   ["whatsapp_archive_chat", "Archive or unarchive a chat.", required({ chat_id: { type: "string" }, archive: { type: "boolean" } }, ["chat_id", "archive"])],
   ["whatsapp_mute_chat", "Mute or unmute a chat.", required({ chat_id: { type: "string" }, duration: { type: "string" } }, ["chat_id", "duration"])],
-  ["whatsapp_get_unread_messages", "List chats with unread messages.", empty],
+  ["whatsapp_get_unread_messages", "List chats with unread messages (pass include_read_unreplied=true to also include recent 24h read-but-unreplied 1-on-1 chats).", { type: "object", properties: { include_read_unreplied: { type: "boolean" }, lookback_hours: { type: "number" } } }],
   ["whatsapp_get_group_info", "Get group metadata and participants.", required({ group_id: { type: "string" } }, ["group_id"])],
   ["whatsapp_add_group_member", "Add a participant to a group.", required({ group_id: { type: "string" }, contact_id: { type: "string" } }, ["group_id", "contact_id"])],
   ["whatsapp_remove_group_member", "Remove a participant from a group.", required({ group_id: { type: "string" }, contact_id: { type: "string" } }, ["group_id", "contact_id"])],
   ["whatsapp_leave_group", "Leave a WhatsApp group.", required({ group_id: { type: "string" } }, ["group_id"])],
   ["whatsapp_create_group", "Create a new WhatsApp group with a title and participant numbers or contact IDs.", required({ title: { type: "string" }, participants: { type: "array", items: { type: "string" } } }, ["title", "participants"])],
-  ["whatsapp_delete_message", "Delete a WhatsApp message (for me or for everyone). Omit message_id to delete the latest sent message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, for_everyone: { type: "boolean" } }, ["chat_id"])],
+  ["whatsapp_delete_message", "Delete one or many WhatsApp messages with full control over side ('me', 'them', or 'both'), mode (for_everyone=true vs for_everyone=false 'delete for me'), exact message_id/message_ids, count (up to 500) or all=true, time range (after_time / before_time e.g. '12:02 AM', '23:45', '30m ago'), and text anchors (since_text, until_text, target_text). Automatically chunks large deletes (80 per batch) and handles revoked placeholders cleanly when for_everyone=false.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, message_ids: { type: "array", items: { type: "string" } }, count: { type: "integer" }, all: { type: "boolean" }, side: { type: "string", enum: ["me", "them", "both"] }, from_me: { type: "boolean" }, for_everyone: { type: "boolean" }, after_time: { type: "string" }, before_time: { type: "string" }, since_text: { type: "string" }, until_text: { type: "string" }, target_text: { type: "string" } }, ["chat_id"])],
+  ["whatsapp_clear_chat", "LOCAL CLEAR ONLY (Delete for Me): Clears chat messages only on this device (NEVER deletes for everyone!). Do NOT use this when user asks 'delete for everyone' — use whatsapp_delete_message(for_everyone=true, count=..., from_me=true) first instead.", required({ chat_id: { type: "string" } }, ["chat_id"])],
+  ["whatsapp_delete_chat", "LOCAL DELETE ONLY (Delete for Me): Removes chat thread only from this device (NEVER deletes messages for everyone!).", required({ chat_id: { type: "string" } }, ["chat_id"])],
   ["whatsapp_edit_message", "Edit a previously sent WhatsApp message. Omit message_id to edit the latest sent message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, new_text: { type: "string" } }, ["chat_id", "new_text"])],
-  ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction). Omit message_id to react to the latest message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, emoji: { type: "string" } }, ["chat_id", "emoji"])],
+  ["whatsapp_react_message", "React to a WhatsApp message with an emoji (empty string removes reaction). Defaults to the latest message from the other person (from_me: false); pass message_id, target_text, or from_me: true to target a specific message.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, target_text: { type: "string" }, from_me: { type: "boolean" }, emoji: { type: "string" } }, ["chat_id", "emoji"])],
   ["whatsapp_pin_chat", "Pin or unpin a WhatsApp chat.", required({ chat_id: { type: "string" }, pin: { type: "boolean" } }, ["chat_id"])],
   ["whatsapp_pin_message", "Pin or unpin a specific message inside a WhatsApp chat (omit message_id to target the latest message).", required({ chat_id: { type: "string" }, message_id: { type: "string" }, pin: { type: "boolean" }, duration_seconds: { type: "integer" } }, ["chat_id"])],
   ["whatsapp_set_group_subject", "Change the title/subject of a WhatsApp group.", required({ group_id: { type: "string" }, subject: { type: "string" } }, ["group_id", "subject"])],
@@ -39,11 +195,214 @@ export const TOOL_DEFINITIONS = [
 ].map(([name, description, inputSchema]) => ({ name, description, inputSchema }));
 
 const id = (value) => String(value || "").includes("@") ? String(value) : `${String(value || "").replace(/\D/g, "")}@c.us`;
-const withTimeout = (promise, ms, label) =>
-  Promise.race([
-    promise,
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms))
+const withTimeout = (promise, ms, label) => {
+  let timer;
+  return Promise.race([
+    Promise.resolve(promise).finally(() => clearTimeout(timer)),
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    })
   ]);
+};
+
+const uploadJobs = new Map();
+
+const emitUploadEvent = (job) => {
+  try {
+    const payload = {
+      job_id: job.job_id,
+      chat_id: job.chat_id,
+      file_name: job.file_name,
+      size_mb: job.size_mb,
+      status: job.status,
+      stage: job.stage,
+      background: !!job.background,
+      elapsed_seconds: Math.max(0, Math.round((Date.now() - job.started_at_ms) / 1000)),
+      ...(job.error ? { error: job.error } : {})
+    };
+    process.stderr.write(`__MEERA_WA_UPLOAD__:${JSON.stringify(payload)}\n`);
+  } catch {}
+};
+
+const formatUploadSnapshot = (job) => ({
+  job_id: job.job_id,
+  chat_id: job.chat_id,
+  file_name: job.file_name,
+  size_mb: job.size_mb,
+  status: job.status,
+  stage: job.stage,
+  ...(typeof job.progress_pct === "number" ? { progress_pct: job.progress_pct } : {}),
+  elapsed_seconds: Math.max(0, Math.round(((job.finished_at_ms || Date.now()) - job.started_at_ms) / 1000)),
+  ...(job.error ? { error: job.error } : {})
+});
+
+const pruneUploadJobs = () => {
+  while (uploadJobs.size > 25) {
+    const oldestKey = uploadJobs.keys().next().value;
+    if (!oldestKey) break;
+    uploadJobs.delete(oldestKey);
+  }
+};
+
+const serializeMessage = async (m) => {
+  let reactions;
+  if (m?.hasReaction && typeof m.getReactions === "function") {
+    try {
+      const rxList = await withTimeout(m.getReactions(), 1500, "getReactions");
+      if (Array.isArray(rxList) && rxList.length > 0) {
+        reactions = rxList.map((r) => r.aggregateEmoji || r.id).filter(Boolean);
+      }
+    } catch {}
+  }
+  const tsIso = m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined;
+  const tsLocal = m.timestamp ? new Date(m.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) : undefined;
+  return {
+    id: m.id?._serialized || undefined,
+    chat_id: m.id?.remote || undefined,
+    fromMe: !!m.fromMe,
+    author: m.author || undefined,
+    body: m.body || (m.hasMedia ? `[${m.type || "media"}]` : ""),
+    type: m.type || "chat",
+    ...(m.hasMedia ? { hasMedia: true } : {}),
+    ...(reactions && reactions.length > 0 ? { reactions } : {}),
+    timestamp: tsIso,
+    ...(tsLocal ? { timestamp_local: tsLocal } : {})
+  };
+};
+
+const isSystemPlaceholderMsg = (m) => ["e2e_notification", "notification_template", "gp2"].includes(String(m?.type || ""));
+const isRealWhatsAppMsg = (m) => !isSystemPlaceholderMsg(m) && m?.type !== "revoked" && (Boolean(String(m?.body || "").trim()) || Boolean(m?.hasMedia));
+
+export const parseFlexibleTimeToEpochSec = (raw, nowMs = Date.now()) => {
+  if (raw === undefined || raw === null) return null;
+  const clean = String(raw).trim();
+  if (!clean) return null;
+  if (/^\d{10,13}$/.test(clean)) {
+    const n = Number(clean);
+    return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+  }
+  const nowSec = Math.floor(nowMs / 1000);
+  const relMatch = /^(\d+(?:\.\d+)?)\s*(m|min|mins|minute|minutes|h|hr|hrs|hour|hours)\s*(?:ago)?$/i.exec(clean);
+  if (relMatch) {
+    const qty = Number(relMatch[1]);
+    const scale = /^h/i.test(relMatch[2]) ? 3600 : 60;
+    return Math.floor(nowSec - qty * scale);
+  }
+  const clockMatch = /^(\d{1,2})(?::(\d{2}))?(?::(\d{2}))?\s*(am|pm)?$/i.exec(clean);
+  if (clockMatch) {
+    const hRaw = Number(clockMatch[1]);
+    const min = Number(clockMatch[2] || 0);
+    const sec = Number(clockMatch[3] || 0);
+    const ampm = clockMatch[4] ? clockMatch[4].toLowerCase() : "";
+    if (min > 59 || sec > 59 || hRaw > 23) return null;
+    const base = new Date(nowMs);
+    const makeLocalTs = (hour24, dayOffset) => {
+      const d = new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, hour24, min, sec, 0);
+      return Math.floor(d.getTime() / 1000);
+    };
+    if (ampm) {
+      if (hRaw < 1 || hRaw > 12) return null;
+      const h24 = ampm === "am" ? (hRaw === 12 ? 0 : hRaw) : (hRaw === 12 ? 12 : hRaw + 12);
+      const todayTs = makeLocalTs(h24, 0);
+      return todayTs <= nowSec + 300 ? todayTs : makeLocalTs(h24, -1);
+    }
+    if (hRaw === 0 || hRaw > 12) {
+      const todayTs = makeLocalTs(hRaw, 0);
+      return todayTs <= nowSec + 300 ? todayTs : makeLocalTs(hRaw, -1);
+    }
+    // Ambiguous 1..12 without AM/PM (e.g. "12:02"): pick closest past occurrence <= now + 5m.
+    const amH = hRaw === 12 ? 0 : hRaw;
+    const pmH = hRaw === 12 ? 12 : hRaw + 12;
+    const candidates = [makeLocalTs(amH, 0), makeLocalTs(amH, -1), makeLocalTs(pmH, 0), makeLocalTs(pmH, -1)]
+      .filter((ts) => ts <= nowSec + 300);
+    return candidates.length > 0 ? Math.max(...candidates) : makeLocalTs(amH, -1);
+  }
+  const parsed = Date.parse(clean);
+  return Number.isFinite(parsed) ? Math.floor(parsed / 1000) : null;
+};
+
+const mergeDedupeMsgs = (lists) => {
+  const map = new Map();
+  for (const list of lists) {
+    for (const m of (list || [])) {
+      const key = m?.id?._serialized || `${m?.timestamp || 0}_${m?.fromMe}_${m?.body || ""}`;
+      if (!map.has(key)) map.set(key, m);
+    }
+  }
+  return Array.from(map.values()).sort((a, b) => (a?.timestamp || 0) - (b?.timestamp || 0));
+};
+
+const loadChatMessagesWithFallback = async (client, rawChatId, { limit = 50, fetchAll = false } = {}) => {
+  const primaryChat = await chat(client, rawChatId);
+  const fetchLimit = fetchAll ? 5000 : Math.min(Math.max(Number(limit) || 50, 1), 1000);
+  const rpcTimeout = (fetchAll || fetchLimit > 100) ? 30000 : 12000;
+
+  const fetchFromChat = async (c) => {
+    let msgs = await withTimeout(c.fetchMessages({ limit: fetchLimit }), rpcTimeout, "fetchMessages");
+    const realCount = msgs.filter(isRealWhatsAppMsg).length;
+    if ((fetchAll || realCount < Math.min(fetchLimit, 10)) && typeof c.syncHistory === "function") {
+      try {
+        const synced = await withTimeout(c.syncHistory(), 4000, "syncHistory");
+        if (synced) {
+          for (let waitIdx = 0; waitIdx < 3; waitIdx++) {
+            await new Promise((r) => setTimeout(r, 450));
+            msgs = await withTimeout(c.fetchMessages({ limit: fetchLimit }), rpcTimeout, "fetchMessagesAfterSync");
+            if (msgs.filter(isRealWhatsAppMsg).length > realCount) break;
+          }
+        }
+      } catch {}
+    }
+    return msgs;
+  };
+
+  let primaryMsgs = await fetchFromChat(primaryChat);
+  let activeChat = primaryChat;
+  let allMsgs = primaryMsgs;
+
+  const primaryReal = primaryMsgs.filter(isRealWhatsAppMsg);
+  if (primaryReal.length === 0 || fetchAll) {
+    const altIds = new Set();
+    const primaryId = primaryChat?.id?._serialized;
+    if (typeof client.getContactLidAndPhone === "function" && primaryId) {
+      try {
+        const mappings = await withTimeout(client.getContactLidAndPhone([primaryId]), 4000, "getContactLidAndPhone");
+        const info = Array.isArray(mappings) ? mappings[0] : null;
+        if (info?.lid && info.lid !== primaryId) altIds.add(info.lid);
+        if (info?.pn && info.pn !== primaryId) altIds.add(info.pn.includes("@") ? info.pn : `${String(info.pn).replace(/\D/g, "")}@c.us`);
+      } catch {}
+    }
+    if (primaryReal.length === 0) {
+      try {
+        const primaryName = String(primaryChat?.name || "").trim().toLowerCase();
+        const primaryDigits = String(primaryChat?.id?.user || "").replace(/\D/g, "");
+        const allChats = await withTimeout(client.getChats(), 6000, "getChatsForFallback");
+        for (const ch of allChats) {
+          const cid = ch?.id?._serialized;
+          if (!cid || cid === primaryId) continue;
+          const chName = String(ch?.name || "").trim().toLowerCase();
+          const chDigits = String(ch?.id?.user || "").replace(/\D/g, "");
+          const sameName = primaryName && primaryName.length >= 3 && chName === primaryName;
+          const sameDigits = primaryDigits.length >= 8 && chDigits.length >= 8 && (chDigits.endsWith(primaryDigits.slice(-10)) || primaryDigits.endsWith(chDigits.slice(-10)));
+          if (sameName || sameDigits) altIds.add(cid);
+        }
+      } catch {}
+    }
+    for (const altId of altIds) {
+      try {
+        const altChat = await withTimeout(client.getChatById(altId), 5000, `getChatById(${altId})`);
+        const altMsgs = await fetchFromChat(altChat);
+        if (altMsgs.length > 0) {
+          allMsgs = mergeDedupeMsgs([allMsgs, altMsgs]);
+          if (allMsgs.filter(isRealWhatsAppMsg).length > primaryReal.length && altMsgs.filter(isRealWhatsAppMsg).length > 0) {
+            activeChat = altChat;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  return { primaryChat, activeChat, msgs: allMsgs };
+};
 
 const chat = async (client, value) => {
   const raw = String(value || "").trim();
@@ -70,28 +429,113 @@ const chat = async (client, value) => {
   throw new Error(`Chat not found for "${raw}". Use whatsapp_list_chats or whatsapp_search_contacts to get the exact chat_id.`);
 };
 
-export async function executeWhatsAppTool(name, args = {}, client, state) {
+const WA_VOICE_TMP_DIR = path.join(os.tmpdir(), "meera-wa-voice");
+
+const extFromAudioMime = (mime) => {
+  const base = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (base === "audio/ogg" || base === "application/ogg") return ".ogg";
+  if (base === "audio/mpeg" || base === "audio/mp3") return ".mp3";
+  if (base === "audio/mp4" || base === "audio/aac" || base === "audio/m4a") return ".m4a";
+  if (base === "audio/wav" || base === "audio/x-wav" || base === "audio/wave") return ".wav";
+  if (base === "audio/webm") return ".webm";
+  return ".ogg";
+};
+
+const pruneVoiceTmpDir = async () => {
+  try {
+    const entries = await fs.readdir(WA_VOICE_TMP_DIR);
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const entry of entries) {
+      const p = path.join(WA_VOICE_TMP_DIR, entry);
+      try {
+        const st = await fs.stat(p);
+        if (st.mtimeMs < cutoff) await fs.unlink(p);
+      } catch {}
+    }
+  } catch {}
+};
+
+export async function saveWhatsAppMediaToTemp(msg, prefix = "wa_voice") {
+  if (!msg?.hasMedia || typeof msg.downloadMedia !== "function") return null;
+  let media = await withTimeout(msg.downloadMedia(), 15000, "downloadMedia").catch(() => null);
+  if (!media?.data) {
+    await new Promise((r) => setTimeout(r, 900));
+    media = await withTimeout(msg.downloadMedia(), 15000, "downloadMediaRetry").catch(() => null);
+  }
+  if (!media?.data) return null;
+  await fs.mkdir(WA_VOICE_TMP_DIR, { recursive: true });
+  void pruneVoiceTmpDir();
+  const mimeType = String(media.mimetype || "audio/ogg; codecs=opus");
+  const ext = extFromAudioMime(mimeType);
+  const filePath = path.join(WA_VOICE_TMP_DIR, `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
+  await fs.writeFile(filePath, Buffer.from(media.data, "base64"));
+  return { filePath, mimeType };
+}
+
+const convertAudioToOpusOgg = async (inputPath, outputOggPath) => {
+  const bin = (ffmpegBinary && fsSync.existsSync(ffmpegBinary)) ? ffmpegBinary : "ffmpeg";
+  await execFileAsync(bin, [
+    "-y",
+    "-i", inputPath,
+    "-c:a", "libopus",
+    "-b:a", "32k",
+    "-ar", "48000",
+    "-ac", "1",
+    "-application", "voip",
+    "-f", "ogg",
+    outputOggPath
+  ], { windowsHide: true, timeout: 25000 });
+};
+
+export async function executeWhatsAppTool(name, args = {}, client, state, hooks = {}) {
   try {
     const status = JSON.parse(fsSync.readFileSync(path.join(appDir, ".mcp-status.json"), "utf8"));
     if (status.state) state = status.state;
   } catch {}
-  if (name === "whatsapp_status" || name === "whatsapp_link_status") return text({ state, ready: state === "ready", qr_required: state === "qr_required" });
+  if (name === "whatsapp_status" || name === "whatsapp_link_status") {
+    if (state === "ready" && client?.pupPage?.isClosed?.()) {
+      void hooks?.triggerRecover?.("pupPage already closed");
+      return text({ state: "reconnecting", ready: false, qr_required: false });
+    }
+    return text({ state, ready: state === "ready", qr_required: state === "qr_required" });
+  }
   if (name === "whatsapp_delink") {
     try { await Promise.race([client?.destroy(), new Promise((resolve) => setTimeout(resolve, 5000))]); } catch {}
     try { await fs.rm(path.join(appDir, ".wwebjs_auth"), { recursive: true, force: true }); } catch {}
     return text("WhatsApp was delinked. Start the server to create a new QR code.");
   }
   if (state !== "ready") return text(`WhatsApp is not ready. Current state: ${state}`);
-  if (name === "whatsapp_list_chats") return text((await client.getChats()).slice(0, 100).map(c => ({ id: c.id._serialized, name: c.name, is_group: c.isGroup, unread: c.unreadCount })));
-  if (name === "whatsapp_get_chat_messages") {
-    const msgs = await withTimeout((await chat(client, args.chat_id)).fetchMessages({ limit: Math.min(Math.max(Number(args.limit) || 15, 1), 50) }), 6000, "fetchMessages");
-    return text(msgs.map((m) => ({
-      fromMe: !!m.fromMe,
-      author: m.author || undefined,
-      body: m.body || "",
-      type: m.type || "chat",
-      timestamp: m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined
+  if (client?.pupPage?.isClosed?.()) {
+    void hooks?.triggerRecover?.("pupPage closed before tool call");
+    return text("WhatsApp browser tab disconnected and is automatically reconnecting now. Retry in 5-10 seconds.");
+  }
+  if (name === "whatsapp_list_chats") {
+    const chats = await withTimeout(client.getChats(), 8000, "getChats");
+    return text(chats.slice(0, 100).map((c) => ({
+      id: c.id._serialized,
+      name: c.name,
+      is_group: c.isGroup,
+      unread: c.unreadCount,
+      ...(c.lastMessage?.body ? { last_message: String(c.lastMessage.body).slice(0, 80) } : {}),
+      ...(c.lastMessage?.timestamp ? { last_timestamp_local: new Date(c.lastMessage.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) } : {})
     })));
+  }
+  if (name === "whatsapp_get_chat_messages") {
+    const fetchAll = Boolean(args.fetch_all) || (typeof args.limit === "number" && args.limit <= 0);
+    const desiredLimit = fetchAll ? 5000 : Math.min(Math.max(Number(args.limit) || 50, 1), 1000);
+    const { activeChat, msgs } = await loadChatMessagesWithFallback(client, args.chat_id, { limit: desiredLimit, fetchAll });
+    const nonSystem = msgs.filter((m) => !isSystemPlaceholderMsg(m));
+    if (nonSystem.length === 0) {
+      return text({
+        chat_id: activeChat?.id?._serialized || args.chat_id,
+        chat_name: activeChat?.name || undefined,
+        messages: [],
+        only_system_notifications: true,
+        note: `No real text or media messages exist in "${activeChat?.name || args.chat_id}" (only system encryption notice). Search recallMemory/memories for this person's WhatsApp display name or nickname (e.g. a saved alias) and call whatsapp_list_chats to locate their active chat.`
+      });
+    }
+    const sliced = fetchAll ? nonSystem : nonSystem.slice(-desiredLimit);
+    return text(await Promise.all(sliced.map(serializeMessage)));
   }
   if (name === "whatsapp_search_contacts") {
     const rawQuery = String(args.query || "").trim().toLowerCase();
@@ -118,7 +562,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       const hWords = h.split(/[^a-z0-9]+/).filter(Boolean);
       return tokens.every((t) => h.includes(t) || (t.length >= 5 && hWords.some((w) => editDist1(t, w))));
     };
-    const contacts = await withTimeout(client.getContacts(), 6000, "getContacts");
+    const contacts = await withTimeout(client.getContacts(), 15000, "getContacts");
     const seen = new Set();
     const results = [];
     for (const c of contacts) {
@@ -161,6 +605,101 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     await withTimeout(client.sendMessage(targetId, args.message), 6000, "whatsapp_send_message");
     return text("Message sent.");
   }
+  if (name === "whatsapp_transcribe_voice") {
+    let targetMsg = null;
+    if (args.message_id && typeof client.getMessageById === "function") {
+      try {
+        const direct = await withTimeout(client.getMessageById(String(args.message_id)), 3500, "getMessageById").catch(() => null);
+        if (direct && (direct.type === "ptt" || direct.type === "audio" || /^audio\//i.test(String(direct?.mimetype || direct?._data?.mimetype || "")))) {
+          targetMsg = direct;
+        }
+      } catch {}
+    }
+    if (!targetMsg) {
+      const { msgs } = await loadChatMessagesWithFallback(client, args.chat_id, { limit: args.message_id ? 60 : 20, fetchAll: false });
+      const voiceMsgs = msgs.filter((m) =>
+        m && (m.type === "ptt" || m.type === "audio" || /^audio\//i.test(String(m?.mimetype || m?._data?.mimetype || "")))
+      );
+      targetMsg = args.message_id
+        ? voiceMsgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id || (m.id?.id && String(args.message_id).endsWith(m.id.id)))
+        : null;
+      if (!targetMsg && !args.message_id) {
+        if (args.from_me === true) {
+          targetMsg = [...voiceMsgs].reverse().find((m) => m.fromMe);
+        } else if (args.from_me === false) {
+          targetMsg = [...voiceMsgs].reverse().find((m) => !m.fromMe);
+        } else {
+          targetMsg = [...voiceMsgs].reverse().find((m) => !m.fromMe) || voiceMsgs[voiceMsgs.length - 1];
+        }
+      }
+    }
+    if (!targetMsg) {
+      return text(JSON.stringify({ ok: false, not_found: true, chat_id: args.chat_id, reason: "No voice note or audio message found in this chat." }));
+    }
+    const saved = await saveWhatsAppMediaToTemp(targetMsg, "wa_listen");
+    if (!saved) {
+      return text(JSON.stringify({ ok: false, chat_id: args.chat_id, message_id: targetMsg.id?._serialized, reason: "Could not download voice note audio." }));
+    }
+    return text(JSON.stringify({
+      ok: true,
+      action: "transcribe_voice",
+      chat_id: args.chat_id,
+      message_id: targetMsg.id?._serialized,
+      fromMe: Boolean(targetMsg.fromMe),
+      timestamp_local: targetMsg.timestamp ? new Date(targetMsg.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) : undefined,
+      audio_path: saved.filePath,
+      mime_type: saved.mimeType
+    }));
+  }
+  if (name === "whatsapp_send_voice_note") {
+    const targetId = await resolveTargetChatId(args.chat_id);
+    const inputAudioPath = String(args.audio_path || "").trim();
+    if (!inputAudioPath) {
+      throw new Error("Voice synthesis audio_path was not prepared. Call this tool with chat_id and text through MEERA server.");
+    }
+    if (!fsSync.existsSync(inputAudioPath)) {
+      throw new Error(`Voice audio file not found: ${inputAudioPath}`);
+    }
+    const whatsappWeb = (await import("../node_modules/whatsapp-web.js/index.js")).default;
+    const MessageMedia = whatsappWeb?.MessageMedia;
+    if (!MessageMedia) throw new Error("WhatsApp MessageMedia is unavailable.");
+
+    await fs.mkdir(WA_VOICE_TMP_DIR, { recursive: true });
+    const tempOggPath = path.join(WA_VOICE_TMP_DIR, `wa_ptt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.ogg`);
+    try {
+      const ext = path.extname(inputAudioPath).toLowerCase();
+      let sendPath = inputAudioPath;
+      if (ext !== ".ogg") {
+        await convertAudioToOpusOgg(inputAudioPath, tempOggPath);
+        sendPath = tempOggPath;
+      }
+      const oggBuf = await fs.readFile(sendPath);
+      const media = new MessageMedia("audio/ogg; codecs=opus", oggBuf.toString("base64"), "voice.ogg");
+      await withTimeout(
+        client.sendMessage(targetId, media, { sendAudioAsVoice: true }),
+        30000,
+        "whatsapp_send_voice_note"
+      );
+      return text(JSON.stringify({
+        ok: true,
+        action: "send_voice_note",
+        chat_id: targetId,
+        spoken_text: String(args.text || ""),
+        bytes: oggBuf.length
+      }));
+    } finally {
+      await fs.unlink(tempOggPath).catch(() => {});
+    }
+  }
+  if (name === "whatsapp_upload_status") {
+    const requestedId = String(args.job_id || "").trim();
+    if (requestedId) {
+      const job = uploadJobs.get(requestedId);
+      return text(job ? formatUploadSnapshot(job) : { error: `No upload job found for job_id="${requestedId}".` });
+    }
+    const list = Array.from(uploadJobs.values()).reverse().slice(0, 10).map(formatUploadSnapshot);
+    return text(list);
+  }
   if (name === "whatsapp_send_file") {
     let rawFilePath = String(args.file_path || "").trim();
     if (!rawFilePath) return text("File path is required.");
@@ -183,17 +722,101 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     let fileInfo;
     try { fileInfo = await fs.stat(resolvedPath); } catch { return text(`File not found: ${resolvedPath}`); }
     if (!fileInfo.isFile()) return text(`Not a regular file: ${resolvedPath}`);
-    try {
-      const whatsappWeb = (await import("../node_modules/whatsapp-web.js/index.js")).default;
-      const MessageMedia = whatsappWeb?.MessageMedia;
-      if (!MessageMedia?.fromFilePath) return text("File send failed: WhatsApp media support is unavailable.");
-      const media = MessageMedia.fromFilePath(resolvedPath);
-      const targetId = await resolveTargetChatId(args.chat_id);
-      await withTimeout(client.sendMessage(targetId, media, { caption: String(args.caption || "") }), 12000, "whatsapp_send_file");
-      return text(`File sent: ${path.basename(resolvedPath)}`);
-    } catch (error) {
-      return text(`File send failed: ${error?.message || String(error)}`);
+
+    const targetId = await resolveTargetChatId(args.chat_id);
+    const existingActive = Array.from(uploadJobs.values()).find(
+      (j) => j.chat_id === targetId && j.file_path === resolvedPath && (j.status === "preparing" || j.status === "uploading")
+    );
+    if (existingActive) {
+      existingActive.background = true;
+      return text({
+        ok: true,
+        already_in_progress: true,
+        ...formatUploadSnapshot(existingActive),
+        message: "This file is already uploading to the same chat in the background. Tell the user it is still uploading."
+      });
     }
+
+    const jobId = `wa_up_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const sizeMb = Number((fileInfo.size / (1024 * 1024)).toFixed(2));
+    const job = {
+      job_id: jobId,
+      chat_id: targetId,
+      file_path: resolvedPath,
+      file_name: path.basename(resolvedPath),
+      size_bytes: fileInfo.size,
+      size_mb: sizeMb,
+      status: "preparing",
+      stage: "reading_file",
+      background: false,
+      started_at_ms: Date.now(),
+      finished_at_ms: null,
+      error: null
+    };
+    uploadJobs.set(jobId, job);
+    pruneUploadJobs();
+
+    const uploadPromise = (async () => {
+      let heartbeat = null;
+      try {
+        await new Promise((resolve) => setImmediate(resolve));
+        heartbeat = setInterval(() => {
+          if (job.status === "uploading") emitUploadEvent(job);
+        }, 20000);
+        if (fileInfo.size > 4 * 1024 * 1024 && client?.pupPage) {
+          await sendLargeFileChunked(client, targetId, resolvedPath, fileInfo.size, args.caption, job, emitUploadEvent);
+        } else {
+          const whatsappWeb = (await import("../node_modules/whatsapp-web.js/index.js")).default;
+          const MessageMedia = whatsappWeb?.MessageMedia;
+          if (!MessageMedia?.fromFilePath) throw new Error("WhatsApp media support is unavailable.");
+          const media = MessageMedia.fromFilePath(resolvedPath);
+          job.status = "uploading";
+          job.stage = "sending_to_whatsapp";
+          emitUploadEvent(job);
+          await withTimeout(
+            client.sendMessage(targetId, media, { caption: String(args.caption || "") }),
+            600000,
+            "whatsapp_send_file"
+          );
+        }
+        clearInterval(heartbeat);
+        job.status = "sent";
+        job.stage = "delivered";
+        job.progress_pct = 100;
+        job.finished_at_ms = Date.now();
+        emitUploadEvent(job);
+        return { ok: true, result: `File sent: ${job.file_name} (${job.size_mb} MB)` };
+      } catch (error) {
+        if (heartbeat) clearInterval(heartbeat);
+        job.status = "failed";
+        job.stage = "error";
+        job.finished_at_ms = Date.now();
+        job.error = error?.message || String(error);
+        if (isBrowserCrashError(error)) {
+          job.error = "WhatsApp browser tab crashed during upload and is auto-reconnecting now. Retry once ready.";
+          void hooks?.triggerRecover?.(error?.message || String(error));
+        }
+        emitUploadEvent(job);
+        return { ok: false, error: `File send failed: ${job.error}` };
+      }
+    })();
+
+    const raceOutcome = await Promise.race([
+      uploadPromise,
+      new Promise((resolve) => setTimeout(() => resolve("still_uploading"), 3500))
+    ]);
+
+    if (raceOutcome === "still_uploading") {
+      job.background = true;
+      emitUploadEvent(job);
+      return text({
+        ok: true,
+        status: "uploading",
+        ...formatUploadSnapshot(job),
+        message: "Large file is actively uploading to WhatsApp in the background. Tell the user clearly that the file is uploading right now and you will inform them as soon as it finishes; you can check progress anytime via whatsapp_upload_status."
+      });
+    }
+    return text(raceOutcome.ok ? raceOutcome.result : raceOutcome.error);
   }
   if (name === "whatsapp_send_location") {
     let lat = Number(args.latitude);
@@ -287,25 +910,36 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
   }
   if (name === "whatsapp_get_unread_messages") {
     const chats = await withTimeout(client.getChats(), 6000, "getChats");
-    const unreadChats = chats.filter((c) => c.unreadCount > 0).slice(0, 10);
-    const enriched = await Promise.all(unreadChats.map(async (c) => {
+    const includeReadUnreplied = Boolean(args?.include_read_unreplied);
+    const lookbackSec = Math.max(1, Number(args?.lookback_hours || 24)) * 3600;
+    const cutoffEpoch = Math.floor(Date.now() / 1000) - lookbackSec;
+    const unreadChats = chats.filter((c) => c.unreadCount > 0 && c?.id?._serialized !== "status@broadcast").slice(0, 10);
+    const unreadIds = new Set(unreadChats.map((c) => c?.id?._serialized));
+    const readUnrepliedChats = includeReadUnreplied
+      ? chats.filter((c) => {
+          const cid = c?.id?._serialized;
+          if (!cid || cid === "status@broadcast" || unreadIds.has(cid)) return false;
+          if ((c.unreadCount || 0) > 0) return false;
+          const lm = c.lastMessage;
+          if (!lm || lm.fromMe || isSystemPlaceholderMsg(lm)) return false;
+          if ((lm.timestamp || 0) < cutoffEpoch) return false;
+          return true;
+        }).slice(0, 8)
+      : [];
+    const targetChats = [...unreadChats, ...readUnrepliedChats].slice(0, 12);
+    const enriched = await Promise.all(targetChats.map(async (c) => {
       const fetchLimit = Math.min(Math.max((c.unreadCount || 1) + 3, 6), 12);
       let recentMessages = [];
       try {
         const msgs = await withTimeout(c.fetchMessages({ limit: fetchLimit }), 4000, `fetchMessages(${c.id._serialized})`);
-        recentMessages = msgs.map((m) => ({
-          fromMe: !!m.fromMe,
-          author: m.author || undefined,
-          body: m.body || "",
-          type: m.type || "chat",
-          timestamp: m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined
-        }));
+        recentMessages = await Promise.all(msgs.map(serializeMessage));
       } catch { }
       return {
         id: c.id._serialized,
         name: c.name,
         is_group: !!c.isGroup,
         unread: c.unreadCount,
+        read_status: (c.unreadCount || 0) > 0 ? "unread" : "read_unreplied",
         recent_messages: recentMessages
       };
     }));
@@ -342,30 +976,332 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
     const created = await client.createGroup(args.title, participantIds);
     return text(created);
   }
-  if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message" || name === "whatsapp_pin_message") {
+  if (name === "whatsapp_clear_chat" || name === "whatsapp_delete_chat") {
     const targetChat = await chat(client, args.chat_id);
-    const msgs = await targetChat.fetchMessages({ limit: 50 });
-    let targetMsg = args.message_id
-      ? msgs.find((m) => m.id?._serialized === args.message_id || m.id?.id === args.message_id || (m.id?.id && String(args.message_id).endsWith(m.id.id)))
-      : null;
-    if (!targetMsg && args.message_id) {
-      const parsedTs = Date.parse(args.message_id);
+    const chatId = targetChat?.id?._serialized || args.chat_id;
+    const chatName = targetChat?.name || chatId;
+    if (name === "whatsapp_clear_chat") {
+      if (typeof targetChat?.clearMessages !== "function") {
+        throw new Error(`clearMessages is not supported on chat '${chatId}'.`);
+      }
+      await withTimeout(targetChat.clearMessages(), 15000, "clearMessages");
+      return text(JSON.stringify({
+        ok: true,
+        action: "clear_chat",
+        deleted_scope: "for_me_only",
+        for_everyone: false,
+        warning: "Cleared messages LOCALLY only (Delete for Me). Did NOT delete messages for the other person.",
+        chat_id: chatId,
+        name: chatName
+      }));
+    }
+    if (typeof targetChat?.delete !== "function") {
+      throw new Error(`delete is not supported on chat '${chatId}'.`);
+    }
+    await withTimeout(targetChat.delete(), 15000, "deleteChat");
+    return text(JSON.stringify({
+      ok: true,
+      action: "delete_chat",
+      deleted_scope: "for_me_only",
+      for_everyone: false,
+      warning: "Deleted chat LOCALLY only (Delete for Me). Did NOT unsend messages for the other person.",
+      chat_id: chatId,
+      name: chatName
+    }));
+  }
+
+  if (name === "whatsapp_delete_message" || name === "whatsapp_edit_message" || name === "whatsapp_react_message" || name === "whatsapp_pin_message") {
+    const isDeleteCall = name === "whatsapp_delete_message";
+    const forEveryone = isDeleteCall ? Boolean(args.for_everyone) : false;
+    const requestedIds = isDeleteCall && Array.isArray(args.message_ids)
+      ? Array.from(new Set(args.message_ids.map((x) => String(x || "").trim()).filter(Boolean)))
+      : [];
+    const requestedCount = isDeleteCall && args.count !== undefined && args.count !== null
+      ? Math.min(Math.max(Number(args.count) || 0, 0), 500)
+      : 0;
+    const afterSec = isDeleteCall ? parseFlexibleTimeToEpochSec(args.after_time) : null;
+    const beforeSec = isDeleteCall ? parseFlexibleTimeToEpochSec(args.before_time) : null;
+    const sinceText = isDeleteCall ? String(args.since_text || "").trim().toLowerCase() : "";
+    const untilText = isDeleteCall ? String(args.until_text || "").trim().toLowerCase() : "";
+    const deleteAll = isDeleteCall && Boolean(args.all);
+    const hasFilterQuery = Boolean(afterSec !== null || beforeSec !== null || sinceText || untilText || args.target_text || deleteAll);
+    const fetchAllNeeded = isDeleteCall && Boolean(deleteAll || beforeSec !== null || untilText);
+    const loadLimit = isDeleteCall
+      ? (fetchAllNeeded ? 500 : (hasFilterQuery || requestedCount > 0 ? Math.min(Math.max(requestedCount + 150, 300), 800) : 120))
+      : 100;
+
+    const { msgs } = await loadChatMessagesWithFallback(client, args.chat_id, { limit: loadLimit, fetchAll: fetchAllNeeded });
+    // For "Delete for Me" (!forEveryone), include 'revoked' placeholders so user's screen is wiped cleanly too.
+    const rawPool = isDeleteCall && !forEveryone
+      ? msgs.filter((m) => !isSystemPlaceholderMsg(m))
+      : msgs.filter((m) => !isSystemPlaceholderMsg(m) && m?.type !== "revoked");
+    const pool = rawPool.length > 0 ? rawPool : msgs;
+
+    const findById = (rawId) => {
+      if (!rawId) return null;
+      const sid = String(rawId);
+      const exact = pool.find((m) => m.id?._serialized === sid || m.id?.id === sid || (m.id?.id && sid.endsWith(m.id.id)))
+        || msgs.find((m) => m.id?._serialized === sid || m.id?.id === sid);
+      if (exact) return exact;
+      const parsedTs = Date.parse(sid);
       if (Number.isFinite(parsedTs)) {
         const targetSec = Math.floor(parsedTs / 1000);
-        targetMsg = msgs.find((m) => Math.abs((m.timestamp || 0) - targetSec) <= 2);
+        return pool.find((m) => Math.abs((m.timestamp || 0) - targetSec) <= 2) || null;
+      }
+      return null;
+    };
+
+    if (name === "whatsapp_delete_message") {
+      if (args.after_time && afterSec === null) {
+        return text(JSON.stringify({ ok: false, error: `Could not parse after_time='${args.after_time}'. Use e.g. '12:02 AM', '23:45', or '30m ago'.` }));
+      }
+      if (args.before_time && beforeSec === null) {
+        return text(JSON.stringify({ ok: false, error: `Could not parse before_time='${args.before_time}'. Use e.g. '12:02 AM', '23:45', or '30m ago'.` }));
+      }
+
+      const rawSide = String(args.side || "").trim().toLowerCase();
+      let effectiveFromMe;
+      if (rawSide === "both") {
+        effectiveFromMe = undefined;
+      } else if (rawSide === "me") {
+        effectiveFromMe = true;
+      } else if (rawSide === "them") {
+        effectiveFromMe = false;
+      } else if (args.from_me !== undefined && args.from_me !== null) {
+        effectiveFromMe = Boolean(args.from_me);
+      } else {
+        effectiveFromMe = forEveryone ? true : undefined;
+      }
+      const sideLabel = effectiveFromMe === true ? "me" : effectiveFromMe === false ? "them" : "both";
+
+      if (requestedIds.length > 0 || requestedCount > 0 || hasFilterQuery) {
+        let targets = [];
+        let totalMatched = 0;
+        const notFoundIds = [];
+        if (requestedIds.length > 0) {
+          for (const reqId of requestedIds) {
+            const match = findById(reqId);
+            if (match) targets.push(match);
+            else notFoundIds.push(reqId);
+          }
+          totalMatched = targets.length;
+        } else {
+          let scoped = [...pool].sort((a, b) => (a?.timestamp || 0) - (b?.timestamp || 0));
+          if (sinceText) {
+            let idx = -1;
+            for (let i = scoped.length - 1; i >= 0; i--) {
+              if (String(scoped[i]?.body || "").toLowerCase().includes(sinceText)) { idx = i; break; }
+            }
+            scoped = idx >= 0 ? scoped.slice(idx) : [];
+          }
+          if (untilText) {
+            let idx = -1;
+            for (let i = scoped.length - 1; i >= 0; i--) {
+              if (String(scoped[i]?.body || "").toLowerCase().includes(untilText)) { idx = i; break; }
+            }
+            scoped = idx >= 0 ? scoped.slice(0, idx + 1) : [];
+          }
+          const needle = String(args.target_text || "").trim().toLowerCase();
+          const filtered = scoped.filter((m) => {
+            if (effectiveFromMe === true && !m.fromMe) return false;
+            if (effectiveFromMe === false && m.fromMe) return false;
+            if (afterSec !== null && Number(m.timestamp || 0) < afterSec) return false;
+            if (beforeSec !== null && Number(m.timestamp || 0) > beforeSec) return false;
+            if (needle && !String(m.body || "").toLowerCase().includes(needle)) return false;
+            return true;
+          });
+          totalMatched = filtered.length;
+          if (requestedCount > 0 && !deleteAll) {
+            targets = filtered.slice(-requestedCount).reverse();
+          } else {
+            targets = [...filtered].reverse();
+          }
+        }
+
+        const seenObjs = new Set();
+        const uniqueTargets = [];
+        for (const msg of targets) {
+          const msgKey = msg.id?._serialized || msg;
+          if (seenObjs.has(msgKey)) continue;
+          seenObjs.add(msgKey);
+          uniqueTargets.push(msg);
+        }
+
+        const deletedIds = [];
+        const failed = [];
+        const targetIds = uniqueTargets.map((m) => m.id?._serialized).filter(Boolean);
+        const remainingMatching = Math.max(0, totalMatched - uniqueTargets.length);
+
+        const deleteSequentially = async (msgList, delayMs) => {
+          for (const msg of msgList) {
+            const msgKey = msg.id?._serialized || msg;
+            try {
+              await withTimeout(msg.delete(forEveryone), 8000, "deleteMessage");
+              deletedIds.push(msg.id?._serialized || String(msgKey));
+              if (msgList.length > 1 && delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
+            } catch (delErr) {
+              failed.push({ id: msg.id?._serialized || String(msgKey), error: delErr?.message || String(delErr) });
+            }
+          }
+        };
+
+        if (client?.pupPage?.evaluate && targetIds.length > 0) {
+          const CHUNK_SIZE = 80;
+          for (let offset = 0; offset < targetIds.length; offset += CHUNK_SIZE) {
+            const chunkIds = targetIds.slice(offset, offset + CHUNK_SIZE);
+            try {
+              const batchRes = await withTimeout(
+                client.pupPage.evaluate(async (ids, everyone) => {
+                  const collections = window.require("WAWebCollections");
+                  const capability = window.require("WAWebMsgActionCapability");
+                  const { Cmd } = window.require("WAWebCmd");
+                  const isNew = window.WWebJS.compareWwebVersions(window.Debug.VERSION, ">=", "2.3000.0");
+
+                  const resolved = [];
+                  for (const msgId of ids) {
+                    let m = collections.Msg.get(msgId);
+                    if (!m) {
+                      const fetched = await collections.Msg.getMessagesById([msgId]).catch(() => null);
+                      m = fetched?.messages?.[0];
+                    }
+                    if (m) resolved.push({ id: msgId, m });
+                  }
+
+                  const byChat = new Map();
+                  const localFailed = [];
+                  for (const { id: msgId, m } of resolved) {
+                    const remoteKey = m?.id?.remote?._serialized || String(m?.id?.remote || "");
+                    if (!remoteKey) {
+                      localFailed.push({ id: msgId, error: "Missing remote chat key" });
+                      continue;
+                    }
+                    if (!byChat.has(remoteKey)) byChat.set(remoteKey, []);
+                    byChat.get(remoteKey).push({ id: msgId, m });
+                  }
+
+                  const revokedOk = [];
+                  for (const [remoteKey, items] of byChat.entries()) {
+                    const chatObj = collections.Chat.get(remoteKey) || (await collections.Chat.find(remoteKey));
+                    if (!chatObj) {
+                      for (const it of items) localFailed.push({ id: it.id, error: `Chat not found: ${remoteKey}` });
+                      continue;
+                    }
+                    const toRevoke = [];
+                    const toLocalDelete = [];
+                    for (const it of items) {
+                      const canRevoke = capability.canSenderRevokeMsg(it.m) || capability.canAdminRevokeMsg(it.m);
+                      if (everyone && canRevoke) toRevoke.push(it);
+                      else if (!everyone) toLocalDelete.push(it);
+                      else localFailed.push({ id: it.id, error: "Message cannot be revoked for everyone" });
+                    }
+
+                    if (toRevoke.length > 0) {
+                      const msgModels = toRevoke.map((x) => x.m);
+                      if (isNew) {
+                        await Cmd.sendRevokeMsgs(chatObj, { list: msgModels, type: "message" }, { clearMedia: true });
+                      } else {
+                        const senderMsgs = msgModels.filter((x) => x.id.fromMe);
+                        const adminMsgs = msgModels.filter((x) => !x.id.fromMe);
+                        if (senderMsgs.length > 0) await Cmd.sendRevokeMsgs(chatObj, senderMsgs, { clearMedia: true, type: "Sender" });
+                        if (adminMsgs.length > 0) await Cmd.sendRevokeMsgs(chatObj, adminMsgs, { clearMedia: true, type: "Admin" });
+                      }
+                      revokedOk.push(...toRevoke.map((x) => x.id));
+                    }
+
+                    if (toLocalDelete.length > 0) {
+                      const msgModels = toLocalDelete.map((x) => x.m);
+                      if (isNew) {
+                        await Cmd.sendDeleteMsgs(chatObj, { list: msgModels, type: "message" }, true);
+                      } else {
+                        await Cmd.sendDeleteMsgs(chatObj, msgModels, true);
+                      }
+                      revokedOk.push(...toLocalDelete.map((x) => x.id));
+                    }
+                  }
+                  return { ok: true, deletedIds: revokedOk, failed: localFailed };
+                }, chunkIds, forEveryone),
+                25000,
+                `bulkDeleteMessages(${offset}-${offset + chunkIds.length})`
+              );
+
+              if (batchRes?.deletedIds) deletedIds.push(...batchRes.deletedIds);
+              if (Array.isArray(batchRes?.failed)) failed.push(...batchRes.failed);
+            } catch {
+              const chunkTargets = uniqueTargets.slice(offset, offset + CHUNK_SIZE);
+              await deleteSequentially(chunkTargets, 200);
+            }
+            if (offset + CHUNK_SIZE < targetIds.length) {
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          }
+        } else {
+          await deleteSequentially(uniqueTargets, 150);
+        }
+
+        const sampleIds = deletedIds.length > 15
+          ? [...deletedIds.slice(0, 10), "...", ...deletedIds.slice(-5)]
+          : deletedIds;
+
+        return text(JSON.stringify({
+          ok: deletedIds.length > 0 || (failed.length === 0 && notFoundIds.length === 0),
+          deleted_count: deletedIds.length,
+          total_matched: totalMatched,
+          remaining_matching_count: remainingMatching,
+          not_found_count: notFoundIds.length,
+          failed_count: failed.length,
+          for_everyone: forEveryone,
+          side: sideLabel,
+          ...(afterSec !== null ? { after_time_local: new Date(afterSec * 1000).toLocaleString("en-IN", { hour12: true }) } : {}),
+          ...(beforeSec !== null ? { before_time_local: new Date(beforeSec * 1000).toLocaleString("en-IN", { hour12: true }) } : {}),
+          deleted_ids_sample: sampleIds,
+          ...(notFoundIds.length > 0 ? { not_found_ids: notFoundIds } : {}),
+          ...(failed.length > 0 ? { failed: failed.slice(0, 10) } : {})
+        }));
       }
     }
+
+    let targetMsg = findById(args.message_id);
+
+    if (!targetMsg && args.target_text) {
+      const needle = String(args.target_text).trim().toLowerCase();
+      if (needle) {
+        targetMsg = [...pool].reverse().find((m) => {
+          if (args.from_me === true && !m.fromMe) return false;
+          if (args.from_me === false && m.fromMe) return false;
+          return String(m.body || "").toLowerCase().includes(needle);
+        });
+      }
+    }
+
     if (!targetMsg && (!args.message_id || Date.parse(args.message_id))) {
       if (name === "whatsapp_react_message") {
-        targetMsg = msgs[msgs.length - 1];
+        if (args.from_me === true) {
+          targetMsg = [...pool].reverse().find((m) => m.fromMe) || pool[pool.length - 1];
+        } else if (args.from_me === false) {
+          targetMsg = [...pool].reverse().find((m) => !m.fromMe) || pool[pool.length - 1];
+        } else {
+          targetMsg = [...pool].reverse().find((m) => !m.fromMe) || pool[pool.length - 1];
+        }
+      } else if (name === "whatsapp_pin_message") {
+        targetMsg = pool[pool.length - 1];
       } else {
-        targetMsg = [...msgs].reverse().find((m) => m.fromMe) || msgs[msgs.length - 1];
+        targetMsg = [...pool].reverse().find((m) => m.fromMe) || pool[pool.length - 1];
       }
     }
-    if (!targetMsg) throw new Error(`Message '${args.message_id || "latest"}' not found in recent 50 messages of '${args.chat_id}'.`);
+    if (!targetMsg) {
+      if (name === "whatsapp_delete_message") {
+        return text(JSON.stringify({
+          ok: false,
+          not_found: true,
+          chat_id: args.chat_id,
+          reason: `Message '${args.message_id || args.target_text || "latest"}' not found or already deleted.`
+        }));
+      }
+      throw new Error(`Message '${args.message_id || args.target_text || "latest"}' not found in recent messages of '${args.chat_id}'.`);
+    }
     if (name === "whatsapp_delete_message") {
-      await targetMsg.delete(Boolean(args.for_everyone));
-      return text(`Message deleted (${args.for_everyone ? "for everyone" : "for me"}).`);
+      await withTimeout(targetMsg.delete(Boolean(args.for_everyone)), 8000, "deleteMessage");
+      return text(JSON.stringify({ ok: true, id: targetMsg.id?._serialized, for_everyone: Boolean(args.for_everyone) }));
     }
     if (name === "whatsapp_edit_message") {
       await targetMsg.edit(args.new_text);
@@ -380,8 +1316,14 @@ export async function executeWhatsAppTool(name, args = {}, client, state) {
       await targetMsg.unpin();
       return text("Message unpinned in chat.");
     }
-    await targetMsg.react(String(args.emoji ?? ""));
-    return text(args.emoji ? `Reacted with ${args.emoji}.` : "Reaction removed.");
+    await withTimeout(targetMsg.react(String(args.emoji ?? "")), 8000, "whatsapp_react_message");
+    return text(JSON.stringify({
+      ok: true,
+      action: args.emoji ? `Reacted with ${args.emoji}` : "Reaction removed",
+      target_from_me: !!targetMsg.fromMe,
+      target_message_id: targetMsg.id?._serialized || undefined,
+      target_body: String(targetMsg.body || "").slice(0, 120)
+    }));
   }
   if (name === "whatsapp_pin_chat") {
     const c = await chat(client, args.chat_id);

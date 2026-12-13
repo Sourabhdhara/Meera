@@ -10,7 +10,10 @@ async function request(route, options) {
     signal: AbortSignal.timeout(8000),
     ...options,
   });
-  if (!response.ok) throw new Error(`Request failed (${response.status})`);
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null);
+    throw new Error(errBody?.error || `Request failed (${response.status})`);
+  }
   return response.json();
 }
 
@@ -82,7 +85,14 @@ for (const tab of tabs) {
       document.getElementById(button.dataset.tab).hidden = !active;
     }
     document.querySelector('#content').scrollTop = 0;
-    if (selected === 'system') void loadHealth();
+    if (selected === 'system') {
+      void loadHealth();
+      void loadLogs();
+      void loadSlot3State();
+      syncLogAutoRefresh();
+    } else {
+      stopLogAutoRefresh();
+    }
   });
 }
 
@@ -108,25 +118,313 @@ for (const control of controls) {
   });
 }
 
+async function refreshKeySummary() {
+  const summaryEl = document.querySelector('#key-slots-summary');
+  const slotsBox = document.querySelector('#vault-slots-list');
+  if (!summaryEl) return;
+  try {
+    const info = await request('/api/config/apikey');
+    if (!info.hasApiKey) {
+      summaryEl.textContent = 'No API key saved yet.';
+      if (slotsBox) slotsBox.hidden = true;
+      return;
+    }
+    const count = Number(info.keyCount || 1);
+    summaryEl.textContent = count > 1
+      ? `Active: ${count} keys (${info.slots.map((s) => `Slot ${s.index}: ${s.mask}`).join(' · ')})`
+      : `Active: 1 shared key (${info.slots?.[0]?.mask || 'configured'})`;
+    renderSlotList(info.slots || []);
+  } catch {
+    summaryEl.textContent = 'Could not read key slot status.';
+  }
+}
+
+function renderSlotList(slots) {
+  const slotsBox = document.querySelector('#vault-slots-list');
+  if (!slotsBox) return;
+  if (!Array.isArray(slots) || slots.length === 0) {
+    slotsBox.hidden = true;
+    slotsBox.textContent = '';
+    return;
+  }
+  slotsBox.textContent = slots.map((s) => `Slot ${s.index} (${s.mask}) → ${s.role}`).join('\n');
+  slotsBox.style.whiteSpace = 'pre-line';
+  slotsBox.hidden = false;
+}
+
 document.querySelector('#api-key-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const input = document.querySelector('#key');
+  const passInput = document.querySelector('#vault-passphrase');
   const saveButton = form.querySelector('button');
   const apiKey = input.value.trim();
+  const passphrase = passInput ? passInput.value : '';
   if (!apiKey) return;
 
   input.disabled = saveButton.disabled = true;
   try {
-    await request('/api/config/apikey', post({ apiKey }));
+    const res = await request('/api/config/apikey', post({ apiKey, passphrase }));
     input.value = '';
-    showFeedback('Gemini API key saved.');
-  } catch {
-    showFeedback('Could not save the Gemini API key.', true);
+    if (res.masterKey) {
+      const outEl = document.querySelector('#vault-master-output');
+      if (outEl) outEl.value = res.masterKey;
+    }
+    showFeedback(
+      res.keyCount > 1
+        ? `Master Key active (${res.keyCount} keys assigned cleanly).`
+        : 'Gemini API key saved.'
+    );
+    await refreshKeySummary();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not save the Gemini API key.', true);
   } finally {
     input.disabled = saveButton.disabled = false;
   }
 });
 
-document.querySelector('#close').addEventListener('click', () => window.close());
+document.querySelector('#btn-vault-encrypt')?.addEventListener('click', async () => {
+  const keysEl = document.querySelector('#vault-keys-input');
+  const passEl = document.querySelector('#vault-passphrase');
+  const outEl = document.querySelector('#vault-master-output');
+  const keys = (keysEl?.value || '').trim();
+  if (!keys) {
+    showFeedback('Paste 1 or more API keys first.', true);
+    return;
+  }
+  try {
+    const res = await request('/api/config/key-bundle/encrypt', post({
+      keys,
+      passphrase: passEl?.value || ''
+    }));
+    if (outEl) outEl.value = res.masterKey;
+    renderSlotList(res.slots || []);
+    showFeedback(`Encrypted ${res.keyCount} key(s) into one Master Key.`);
+  } catch (err) {
+    showFeedback(err?.message || 'Failed to encrypt keys.', true);
+  }
+});
+
+document.querySelector('#btn-vault-activate')?.addEventListener('click', async () => {
+  const keysEl = document.querySelector('#vault-keys-input');
+  const passEl = document.querySelector('#vault-passphrase');
+  const outEl = document.querySelector('#vault-master-output');
+  const rawKeys = (keysEl?.value || '').trim() || (outEl?.value || '').trim();
+  if (!rawKeys) {
+    showFeedback('Paste API keys or a Master Key first.', true);
+    return;
+  }
+  try {
+    const res = await request('/api/config/apikey', post({
+      apiKey: rawKeys,
+      passphrase: passEl?.value || ''
+    }));
+    if (outEl && res.masterKey) outEl.value = res.masterKey;
+    renderSlotList(res.slots || []);
+    showFeedback(`Activated ${res.keyCount} key(s) for MEERA.`);
+    await refreshKeySummary();
+  } catch (err) {
+    showFeedback(err?.message || 'Failed to activate keys.', true);
+  }
+});
+
+document.querySelector('#btn-vault-decrypt')?.addEventListener('click', async () => {
+  const keysEl = document.querySelector('#vault-keys-input');
+  const passEl = document.querySelector('#vault-passphrase');
+  const outEl = document.querySelector('#vault-master-output');
+  const keyInput = document.querySelector('#key');
+  const masterKey = (outEl?.value || '').trim() || (keyInput?.value || '').trim();
+  if (!masterKey) {
+    showFeedback('Paste a Master Key into the Encrypted Master Key field first.', true);
+    return;
+  }
+  try {
+    const res = await request('/api/config/key-bundle/decrypt', post({
+      masterKey,
+      passphrase: passEl?.value || ''
+    }));
+    if (keysEl) keysEl.value = (res.keys || []).join('\n');
+    renderSlotList(res.slots || []);
+    showFeedback(`Decrypted ${res.keyCount} separate key(s) back into the list.`);
+  } catch (err) {
+    showFeedback(err?.message || 'Failed to decrypt Master Key.', true);
+  }
+});
+
+document.querySelector('#btn-vault-copy')?.addEventListener('click', async () => {
+  const outEl = document.querySelector('#vault-master-output');
+  const val = (outEl?.value || '').trim();
+  if (!val) {
+    showFeedback('No Master Key to copy yet.', true);
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(val);
+    showFeedback('Master Key copied to clipboard.');
+  } catch {
+    outEl.select();
+    showFeedback('Select & Ctrl+C to copy the Master Key.');
+  }
+});
+
+let logRefreshTimer = null;
+
+function stopLogAutoRefresh() {
+  if (logRefreshTimer) {
+    clearInterval(logRefreshTimer);
+    logRefreshTimer = null;
+  }
+}
+
+async function loadLogs() {
+  const selectEl = document.querySelector('#log-file-select');
+  const waOnlyEl = document.querySelector('#log-wa-only');
+  const viewEl = document.querySelector('#system-log-view');
+  if (!viewEl || !selectEl) return;
+  const file = selectEl.value || 'live_trace';
+  try {
+    const res = await request(`/api/logs/${encodeURIComponent(file)}?limit=250`);
+    let lines = Array.isArray(res.lines) ? res.lines : [];
+    if (waOnlyEl?.checked) {
+      const waRe = /WA_|WHATSAPP|mcp_whatsapp|APIKEY|KeyVault|SLOT3/i;
+      lines = lines.filter((line) => waRe.test(line));
+    }
+    const recent = lines.slice(-100);
+    viewEl.textContent = recent.length > 0
+      ? recent.join('\n')
+      : `No matching entries in ${file}.log yet.`;
+    viewEl.scrollTop = viewEl.scrollHeight;
+  } catch (err) {
+    viewEl.textContent = `Could not load ${file}.log (${err?.message || 'offline'}).`;
+  }
+}
+
+function syncLogAutoRefresh() {
+  stopLogAutoRefresh();
+  const autoEl = document.querySelector('#log-auto-refresh');
+  const systemSection = document.querySelector('#system');
+  if (autoEl?.checked && systemSection && !systemSection.hidden) {
+    logRefreshTimer = setInterval(() => {
+      void loadLogs();
+      void loadSlot3State();
+    }, 3000);
+  }
+}
+
+async function loadSlot3State() {
+  const proposalsBox = document.querySelector('#slot3-proposals-list');
+  const learningsView = document.querySelector('#slot3-learnings-view');
+  if (!proposalsBox || !learningsView) return;
+  try {
+    const state = await request('/api/slot3/state');
+    const proposals = Array.isArray(state.proposals) ? state.proposals : [];
+    const pending = proposals.filter((p) => p.status === 'pending_approval');
+
+    proposalsBox.textContent = '';
+    if (pending.length === 0) {
+      proposalsBox.textContent = 'No pending MEERA update proposals.';
+    } else {
+      for (const prop of pending) {
+        const card = document.createElement('div');
+        card.className = 'slot3-proposal';
+        const titleEl = document.createElement('strong');
+        titleEl.textContent = `${prop.title} (${prop.id})`;
+        card.appendChild(titleEl);
+
+        const whyEl = document.createElement('small');
+        whyEl.textContent = `Why: ${prop.why}`;
+        card.appendChild(whyEl);
+
+        const planEl = document.createElement('small');
+        planEl.textContent = `Plan: ${prop.plan}`;
+        card.appendChild(planEl);
+
+        try {
+          const edits = JSON.parse(prop.edits_json || '[]');
+          const filesEl = document.createElement('small');
+          filesEl.textContent = `Files: ${edits.map((e) => e.path).join(', ')}`;
+          card.appendChild(filesEl);
+        } catch {}
+
+        const actions = document.createElement('div');
+        actions.className = 'vault-actions';
+
+        const approveBtn = document.createElement('button');
+        approveBtn.type = 'button';
+        approveBtn.className = 'action';
+        approveBtn.textContent = 'Approve & Apply';
+        approveBtn.addEventListener('click', async () => {
+          approveBtn.disabled = true;
+          try {
+            const res = await request(`/api/slot3/proposals/${encodeURIComponent(prop.id)}/approve`, post({}));
+            showFeedback(`Applied & committed (${res.commitHash || 'ok'}). Restart MEERA to load updated server.`);
+            await loadSlot3State();
+          } catch (err) {
+            showFeedback(err?.message || 'Apply failed & rolled back.', true);
+            await loadSlot3State();
+          }
+        });
+
+        const rejectBtn = document.createElement('button');
+        rejectBtn.type = 'button';
+        rejectBtn.className = 'action vault-secondary';
+        rejectBtn.textContent = 'Reject';
+        rejectBtn.addEventListener('click', async () => {
+          rejectBtn.disabled = true;
+          try {
+            await request(`/api/slot3/proposals/${encodeURIComponent(prop.id)}/reject`, post({}));
+            showFeedback(`Proposal ${prop.id} rejected.`);
+            await loadSlot3State();
+          } catch (err) {
+            showFeedback(err?.message || 'Reject failed.', true);
+          }
+        });
+
+        actions.appendChild(approveBtn);
+        actions.appendChild(rejectBtn);
+        card.appendChild(actions);
+        proposalsBox.appendChild(card);
+      }
+    }
+
+    const jobs = Array.isArray(state.jobs) ? state.jobs : [];
+    const learnings = Array.isArray(state.learnings) ? state.learnings : [];
+    const lines = [];
+    for (const j of jobs.slice(0, 6)) {
+      lines.push(`[JOB ${j.status}] ${j.jobId}: ${j.goal}`);
+    }
+    for (const p of proposals.filter((x) => x.status !== 'pending_approval').slice(0, 5)) {
+      lines.push(`[UPDATE ${p.status}] ${p.title}${p.commit_hash ? ` (git:${p.commit_hash})` : ''}`);
+    }
+    for (const l of learnings.slice(0, 6)) {
+      lines.push(`[LEARN] ${l.topic}: ${l.solution_pattern}${l.commit_hash ? ` (git:${l.commit_hash})` : ''}`);
+    }
+    learningsView.textContent = lines.length > 0 ? lines.join('\n') : 'No Slot 3 tasks or learnings recorded yet.';
+  } catch (err) {
+    learningsView.textContent = `Could not load Slot 3 state (${err?.message || 'offline'}).`;
+  }
+}
+
+document.querySelector('#btn-slot3-refresh')?.addEventListener('click', () => {
+  void loadSlot3State();
+});
+
+document.querySelector('#log-file-select')?.addEventListener('change', () => {
+  void loadLogs();
+});
+document.querySelector('#log-wa-only')?.addEventListener('change', () => {
+  void loadLogs();
+});
+document.querySelector('#btn-log-refresh')?.addEventListener('click', () => {
+  void loadLogs();
+});
+document.querySelector('#log-auto-refresh')?.addEventListener('change', () => {
+  syncLogAutoRefresh();
+});
+
+document.querySelector('#close').addEventListener('click', () => {
+  stopLogAutoRefresh();
+  window.close();
+});
 void loadSettings();
+void refreshKeySummary();

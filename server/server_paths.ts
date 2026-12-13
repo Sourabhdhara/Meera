@@ -258,6 +258,8 @@ export function migrateLegacyMcpData(): void {
 // ---------------------------------------------------------------------------
 export {
   dbGetGeminiApiKey as getGeminiApiKey,
+  dbGetWorkerGeminiApiKey as getWorkerGeminiApiKey,
+  dbGetGeminiKeyPool as getGeminiKeyPool,
   dbSetGeminiApiKey as setGeminiApiKey,
   dbClearGeminiApiKey as clearGeminiApiKey,
   dbHasGeminiApiKey as hasGeminiApiKey,

@@ -204,6 +204,63 @@ function createWindow() {
 // --- Wizard Window & Management --------------------------------------------
 const wizardPages = new Set(['menu', 'settings', 'recall', 'share', 'mcp']);
 const WIZARD_SIZE = { width: 440, height: 420 };
+let studyBoardWin = null;
+let pendingStudyBoardPayload = null;
+
+function createOrFocusStudyBoardWindow({ focus = true, payload = null } = {}) {
+  if (payload) pendingStudyBoardPayload = payload;
+  if (studyBoardWin && !studyBoardWin.isDestroyed()) {
+    if (pendingStudyBoardPayload) {
+      try { studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload); } catch {}
+    }
+    if (studyBoardWin.isMinimized()) studyBoardWin.restore();
+    if (focus) {
+      studyBoardWin.show();
+      studyBoardWin.focus();
+    } else if (!studyBoardWin.isVisible()) {
+      studyBoardWin.showInactive();
+    }
+    return studyBoardWin;
+  }
+
+  const workArea = screen.getPrimaryDisplay().workArea;
+  const boardW = Math.min(980, Math.max(760, Math.round(workArea.width * 0.62)));
+  const boardH = Math.min(680, Math.max(540, Math.round(workArea.height * 0.72)));
+  const boardX = Math.round(workArea.x + Math.max(24, (workArea.width - boardW) / 2 - 40));
+  const boardY = Math.round(workArea.y + Math.max(20, (workArea.height - boardH) / 2));
+
+  studyBoardWin = new BrowserWindow({
+    x: boardX,
+    y: boardY,
+    width: boardW,
+    height: boardH,
+    minWidth: 620,
+    minHeight: 440,
+    title: 'MEERA Study Board',
+    autoHideMenuBar: true,
+    backgroundColor: '#0f1419',
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  studyBoardWin.loadFile(path.join(APP_ROOT, 'renderer', 'study-board.html'));
+  studyBoardWin.once('ready-to-show', () => {
+    if (!studyBoardWin || studyBoardWin.isDestroyed()) return;
+    if (focus) studyBoardWin.show();
+    else studyBoardWin.showInactive();
+    if (pendingStudyBoardPayload) {
+      try { studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload); } catch {}
+    }
+  });
+  studyBoardWin.on('closed', () => {
+    studyBoardWin = null;
+  });
+  return studyBoardWin;
+}
 
 function wizardFile(page) {
   return path.join(APP_ROOT, 'renderer', `${page}.html`);
@@ -264,8 +321,13 @@ function configureWizard(window) {
 
   contents.ipc.on('meera:wizard-page', (event, target) => {
     const frame = event.senderFrame;
-    if (!isPage(frame, page) || typeof target !== 'string'
-      || !wizardPages.has(target) || target === page) return;
+    if (!isPage(frame, page) || typeof target !== 'string') return;
+    if (target === 'board') {
+      createOrFocusStudyBoardWindow({ focus: true });
+      if (menuWin && !menuWin.isDestroyed()) menuWin.close();
+      return;
+    }
+    if (!wizardPages.has(target) || target === page) return;
     if (page !== 'menu' && target !== 'menu') return;
     void navigate(target).catch((error) => {
       if (!window.isDestroyed()) console.error('Could not open Wizard page:', error.message);
@@ -603,6 +665,17 @@ ipcMain.on('meera:resize', () => {
   // Legacy resize handler: companion window preserves user's last saved drag position
 });
 
+ipcMain.on('meera:open-study-board', (_event, payload) => {
+  createOrFocusStudyBoardWindow({ focus: false, payload });
+});
+
+ipcMain.on('meera:close-study-board', () => {
+  if (studyBoardWin && !studyBoardWin.isDestroyed()) {
+    studyBoardWin.close();
+    studyBoardWin = null;
+  }
+});
+
 // --- App Bootstrap ---------------------------------------------------------
 const gotSingleInstanceLock = app.requestSingleInstanceLock();
 if (!gotSingleInstanceLock) {
@@ -637,5 +710,8 @@ app.on('window-all-closed', (event) => event.preventDefault());
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (studyBoardWin && !studyBoardWin.isDestroyed()) {
+    try { studyBoardWin.destroy(); } catch (_) {}
+  }
   stopBackend();
 });

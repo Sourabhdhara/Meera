@@ -700,6 +700,7 @@ export function formatSystemInstructionsWithMemories(
     "Below are your persistent recollections of who the user is.\n" +
     "CRITICAL COGNITIVE PRINCIPLES:\n" +
     "- INTEGRATE MEMORIES INSTINCTIVELY: Always make conversational references feel completely smooth, natural, and human. NEVER say 'According to my database...', 'My record says...', or 'On date X...'. Instead, speak of these details casually and supportively as a true friend would.\n" +
+    "- VOICE USER vs EXTERNAL CHATS: Whoever is speaking to you on the live microphone is ALWAYS your primary companion user (Core Identity below). Messages tagged '[WHATSAPP_INCOMING]', '[WHATSAPP_UNREAD]', or '[ACTIVITY]: [WHATSAPP ...]' are from EXTERNAL third-party contacts — NEVER confuse a WhatsApp sender with the voice-call user, NEVER call an external WhatsApp sender 'बॉस'/'boss', and NEVER merge what a WhatsApp sender says about themselves onto the voice-call user.\n" +
     "- VECTOR RECALL: If the user asks about past conversations, projects, or details you don't immediately see here, you can use your 'recallMemory' tool to search your deep vector brain.\n\n" +
     "ACTIVE WORKING MEMORIES:\n";
 
@@ -730,43 +731,54 @@ export function formatSystemInstructionsWithMemories(
     memoryBlock += "=================================================\n";
   }
 
-  if (recentDialogueTurns && recentDialogueTurns.length > 0) {
-    const latestTurnTime = recentDialogueTurns[recentDialogueTurns.length - 1]?.createdAt;
-    const { timeLabel, diffMins } = formatEpisodeRelativeTime(latestTurnTime, nowMs);
+  const isToolLogTurn = (text: string) => /^\[(WHATSAPP|MCP)\b/i.test(String(text || "").trim());
+  const spokenRecapTurns = (recentDialogueTurns || []).filter((t) => !isToolLogTurn(t.text));
+  const bgToolTurns = (recentDialogueTurns || []).filter((t) => isToolLogTurn(t.text));
+  const anchorTurn = spokenRecapTurns[spokenRecapTurns.length - 1] || (recentDialogueTurns || [])[(recentDialogueTurns || []).length - 1];
+
+  if (anchorTurn) {
+    const { timeLabel, diffMins } = formatEpisodeRelativeTime(anchorTurn.createdAt, nowMs);
 
     let situationContext = "";
     if (diffMins < 2) {
-      situationContext = "CONTINUOUS CHAT (< 2 mins ago): You were speaking just a moment ago. Continue naturally as part of the exact same conversation.";
+      situationContext = "CONTINUOUS CHAT (< 2 mins ago): You were speaking just a moment ago. Continue casually like the exact same conversation.";
     } else if (diffMins < 30) {
-      situationContext = `RETURNING AFTER SHORT BREAK (${timeLabel}): Pick up smoothly where you left off.`;
-    } else if (diffMins < 12 * 60) {
-      situationContext = `SAME DAY RETURN (${timeLabel}): Reconnect warmly.`;
+      situationContext = `SHORT BREAK (${timeLabel}): Pick up smoothly right where you left off without a fresh formal greeting.`;
+    } else if (diffMins < 24 * 60) {
+      situationContext = `SAME DAY (${timeLabel}): You already talked earlier today. Reconnect casually like a close friend — NEVER say 'bade dino baad' or 'bahut dino baad'.`;
+    } else if (diffMins < 48 * 60) {
+      situationContext = `YESTERDAY (~1 day ago, ${timeLabel}): Reconnect warmly and naturally — NEVER exaggerate and say 'bahut dino baad'.`;
     } else {
-      situationContext = `RETURNING AFTER ABSENCE (${timeLabel}): Reconnect warmly like a caring companion happy to see them again.`;
+      situationContext = `AFTER A FEW DAYS (${timeLabel}): Genuine warm catch-up after multiple days apart.`;
     }
 
     memoryBlock +=
-      "\n=== RECENT CONVERSATION RECAP (VERBATIM TRANSCRIPT) ===\n" +
+      "\n=== RECENT CONVERSATION RECAP (SPOKEN VOICE CHAT) ===\n" +
       `Current State: ${situationContext}\n\n` +
       "CRITICAL SOURCE OF TRUTH & STYLE GUARD:\n" +
-      "Below are the EXACT exchanges from the last session. Use them ONLY as factual memory.\n" +
-      "- ALWAYS base your recall of 'what we were talking about' STRICTLY on these actual spoken words.\n" +
-      "- NEVER invent files, projects, or computer/system terms unless directly asked.\n" +
-      "- Do NOT repeat or re-answer past turns unprompted. Prioritize the user's new speech.\n" +
-      "- STYLE GUARD: Speak like a natural, relaxed close friend using warm 'तुम'; ignore any stiff formal honorifics, robotic service closers, clipped fillers, emojis, or spoken stage cues from older turns above.\n\n";
+      "Below are your ACTUAL recent spoken voice turns with the user. Use them to continue naturally and recall what you were discussing.\n" +
+      "- ALWAYS base recall of 'what we were talking about' STRICTLY on these actual words and Recent Session Summaries above.\n" +
+      "- NEVER invent files, projects, time gaps, or computer/system terms unless directly asked.\n" +
+      "- STYLE GUARD: Speak like a real, warm, relaxed close friend using 'तुम' — ignore stiff honorifics, robotic service closers, or emojis.\n\n";
 
-    for (const t of recentDialogueTurns) {
+    for (const t of spokenRecapTurns) {
       const speaker = t.role === "user" ? "USER" : "MEERA";
       memoryBlock += `[${speaker}]: "${t.text}"\n`;
+    }
+    if (bgToolTurns.length > 0) {
+      memoryBlock += "\n--- Recent Background WhatsApp/Tool Activity (Already handled/historical, NOT new unread messages) ---\n";
+      for (const t of bgToolTurns.slice(-6)) {
+        memoryBlock += `[ACTIVITY]: ${t.text}\n`;
+      }
     }
     memoryBlock += "=========================================================================\n";
 
     memoryBlock +=
-      "\nCONVERSATIONAL CONTINUITY RULES (REAL & GENUINE HUMAN BEHAVIOR):\n" +
-      "1. GROUNDING IN TRANSCRIPT ONLY: If the user asks 'hum kya kar rahe the?', 'kya baat chal rahi thi?', or references past talk, answer STRICTLY using the exact transcript lines above. If something is not in the transcript, say honestly that you don't recall it.\n" +
-      "2. DEEP HISTORIC RECALL ON-DEMAND: If the user explicitly asks about older sessions beyond the immediate transcript, call 'recallMemory' to search deep SQLite vector brain.\n" +
+      "\nCONVERSATIONAL CONTINUITY RULES (REAL HUMAN FRIEND BEHAVIOR):\n" +
+      "1. NATURAL FOLLOW-UP ON OPEN THREADS: If you and the user were working on something, discussing an issue, or left an open thread in the previous session/summary above, naturally check in on it ('Achha woh ... ho gaya kya?', 'Uske baad kya hua?', etc.) instead of generic small talk.\n" +
+      "2. GROUNDING IN TRANSCRIPT ONLY: If asked what you were talking about, answer strictly from the transcript/summaries above or call 'recallMemory' for older sessions.\n" +
       "3. TASK-FIRST PRIORITY: If the user's opening message is an urgent command or task, EXECUTE IT IMMEDIATELY without small-talk delay.\n" +
-      "4. HUMAN COMPANION RHYTHM: Speak naturally and warmly in 1-3 short everyday sentences (plain spoken text, no emojis or stage cues) like a real close friend using 'तुम' rather than formal customer-service phrasing, and rest comfortably once a thought finishes without appending closing prompts. If incoming audio sounds garbled, ask warmly to repeat instead of guessing.\n" +
+      "4. HUMAN COMPANION RHYTHM: Speak naturally in 1-2 relaxed everyday sentences (plain spoken words only, zero emojis/stage cues) and allow comfortable silence without 'how can I help?' closers.\n" +
       "======================================================\n";
   }
 
@@ -832,12 +844,20 @@ export async function processConversationSlice(
       httpOptions: { headers: { "User-Agent": "aistudio-build" } }
     });
 
+    const spokenTurns = dialogueHistory.filter(
+      (line) => (line.role === "user" || line.role === "model") && !/^\[(?:WHATSAPP|MCP)\b/i.test((line.text || "").trim())
+    );
+    if (spokenTurns.length < 2) {
+      isConsolidating = false;
+      return null;
+    }
+
     const currentMemories = await loadMemories(apiKey);
 
     const memoryContext = currentMemories
       .map(m => `ID: ${m.id} | Category: ${m.category} | Fact: ${m.text}`)
       .join("\n");
-    const dialogueContext = dialogueHistory
+    const dialogueContext = spokenTurns
       .map(line => `${line.role === "user" ? "User" : "Meera"}: ${line.text}`)
       .join("\n");
 
@@ -854,7 +874,8 @@ A statement is admitted to permanent storage IF AND ONLY IF it satisfies all thr
    - Is this information durable and relevant 30+ days from now (e.g. user's core identity, lifelong preferences, established recurring habits)?
    - If the information has a short half-life (immediate tasks, debugging sessions, algorithmic exercises, one-off script executions, syntax discussions, or momentary app tests), it fails this gate and MUST be ignored.
 3. USER-CENTRIC SIGNIFICANCE:
-   - Save only facts that fundamentally define WHO the user is, WHAT they consistently care about, or HOW they want Meera to behave across all future sessions.
+   - Save only facts that fundamentally define WHO the primary human User ('User:') is, WHAT they consistently care about, or HOW they want Meera to behave across all future sessions.
+   - STRICT SUBJECT GUARD: NEVER store Meera's own persona as user identity (NEVER write 'The user identifies as Meera...'), and NEVER promote playful teasing or external WhatsApp chat banter into permanent memories.
 
 If any criterion is not met, do NOT emit an ADD or UPDATE transaction.
 
@@ -941,6 +962,13 @@ ${dialogueContext}
     const timestamp = new Date().toISOString();
 
     for (const trx of transactions) {
+      if (
+        (trx.action === "ADD" || trx.action === "UPDATE") &&
+        (/\bthe user (?:identifies as|is) meera\b/i.test(trx.text || "") || /\bcat-like behaviors\b/i.test(trx.text || ""))
+      ) {
+        console.warn("[SQLite VectorMemory] Rejected inverted/banter memory:", trx.text);
+        continue;
+      }
       const imp = typeof trx.importance === "number" ? Math.max(1, Math.min(5, trx.importance)) : 3;
 
       if (trx.action === "ADD") {

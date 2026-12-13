@@ -3,6 +3,7 @@ import fs from "fs";
 import path from "path";
 import { dataFile } from "./server_paths";
 import { Memory, MemoryCategory, MemoryEpisode } from "./src/lib/memoryTypes";
+import { GeminiKeyPool, resolveGeminiKeyPool } from "./key_vault";
 
 export type DbRecoveryState = "NORMAL" | "RESTORED_FROM_BACKUP" | "FRESH_DB_CREATED";
 export let dbRecoveryState: DbRecoveryState = "NORMAL";
@@ -190,11 +191,60 @@ export async function getDb(): Promise<Database> {
       );
       CREATE INDEX IF NOT EXISTS idx_meera_transcripts_session ON meera_transcripts(session_id);
       CREATE INDEX IF NOT EXISTS idx_meera_transcripts_created ON meera_transcripts(created_at);
+
+      CREATE TABLE IF NOT EXISTS agent_learnings (
+        id TEXT PRIMARY KEY,
+        topic TEXT NOT NULL,
+        problem TEXT NOT NULL,
+        root_cause TEXT NOT NULL,
+        solution_pattern TEXT NOT NULL,
+        verified_cmd TEXT,
+        files_touched TEXT,
+        commit_hash TEXT,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_learnings_created ON agent_learnings(created_at);
+
+      CREATE TABLE IF NOT EXISTS agent_proposals (
+        id TEXT PRIMARY KEY,
+        job_id TEXT NOT NULL,
+        title TEXT NOT NULL,
+        why TEXT NOT NULL,
+        plan TEXT NOT NULL,
+        edits_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        verify_summary TEXT,
+        commit_hash TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_proposals_created ON agent_proposals(created_at);
     `);
 
     // Ensure importance column exists for legacy databases
     try {
       db.run("ALTER TABLE memories ADD COLUMN importance INTEGER DEFAULT 3;");
+    } catch {}
+
+    // Clean any inverted Meera-as-user identity records or poisoned WhatsApp schema-leak transcripts
+    try {
+      db.run("DELETE FROM memories WHERE LOWER(text) LIKE '%the user identifies as meera%' OR LOWER(text) LIKE '%the user is meera%';");
+      db.run(`
+        DELETE FROM meera_transcripts
+        WHERE (text LIKE '[WHATSAPP SENT]%' OR text LIKE '[WHATSAPP UNREAD STARTUP]%')
+          AND (
+            LOWER(text) LIKE '%description description%'
+            OR LOWER(text) LIKE '%hoon description%'
+            OR LOWER(text) LIKE '%hun description%'
+            OR LOWER(text) LIKE '%abhi description%'
+            OR LOWER(text) LIKE '%haan description%'
+            OR LOWER(text) LIKE '%sorry description%'
+            OR LOWER(text) LIKE '%diya description%'
+            OR LOWER(text) LIKE '%gaya hai description%'
+            OR LOWER(text) LIKE '%ga description%'
+          );
+      `);
     } catch {}
 
     // Auto-seed/sync core directives from default_directives.json
@@ -308,27 +358,49 @@ function migrateOldFiles(db: Database): void {
 }
 
 let cachedApiKey: string | undefined = undefined;
+let cachedKeyPool: GeminiKeyPool = resolveGeminiKeyPool(undefined);
 let isKeyInitialized = false;
+
+function refreshCachedPool(rawValue: string | undefined): void {
+  cachedApiKey = (rawValue || "").trim() || undefined;
+  try {
+    cachedKeyPool = resolveGeminiKeyPool(cachedApiKey);
+  } catch (e) {
+    console.warn("[KeyVault] Failed resolving stored Gemini key bundle:", (e as Error)?.message || e);
+    cachedKeyPool = resolveGeminiKeyPool(undefined);
+  }
+}
 
 function initSecrets(db: Database): void {
   try {
     const stmt = db.prepare("SELECT value FROM secrets WHERE key = 'geminiApiKey';");
     if (stmt.step()) {
       const row = stmt.getAsObject() as any;
-      cachedApiKey = (row.value || "").trim() || undefined;
+      refreshCachedPool(row.value);
     } else {
-      cachedApiKey = undefined;
+      refreshCachedPool(undefined);
     }
     stmt.free();
   } catch {
-    cachedApiKey = undefined;
+    refreshCachedPool(undefined);
   }
   isKeyInitialized = true;
 }
 
+export function dbGetGeminiKeyPool(): GeminiKeyPool {
+  return isKeyInitialized ? cachedKeyPool : resolveGeminiKeyPool(undefined);
+}
+
 export function dbGetGeminiApiKey(): string | undefined {
   if (isKeyInitialized) {
-    return cachedApiKey;
+    return cachedKeyPool.voiceKey;
+  }
+  return undefined;
+}
+
+export function dbGetWorkerGeminiApiKey(): string | undefined {
+  if (isKeyInitialized) {
+    return cachedKeyPool.workerKey;
   }
   return undefined;
 }
@@ -339,7 +411,7 @@ export function dbHasGeminiApiKey(): boolean {
 
 export async function dbSetGeminiApiKey(key: string): Promise<void> {
   const trimmed = (key || "").trim();
-  cachedApiKey = trimmed || undefined;
+  refreshCachedPool(trimmed);
   isKeyInitialized = true;
 
   const db = await getDb();
@@ -458,12 +530,24 @@ export async function dbInsertMeeraTranscript(sessionId: string, text: string): 
 export async function dbGetRecentDialogueTurns(limit: number = 20): Promise<Array<{ role: "user" | "meera"; text: string; createdAt: string }>> {
   const db = await getDb();
   const stmt = db.prepare(`
-    SELECT 'user' as role, text, created_at FROM user_transcripts
-    UNION ALL
-    SELECT 'meera' as role, text, created_at FROM meera_transcripts
+    SELECT role, text, created_at FROM (
+      SELECT * FROM (
+        SELECT 'user' as role, text, created_at FROM user_transcripts
+        UNION ALL
+        SELECT 'meera' as role, text, created_at FROM meera_transcripts
+        WHERE text NOT LIKE '[WHATSAPP %' AND text NOT LIKE '[MCP %'
+        ORDER BY created_at DESC LIMIT ?
+      )
+      UNION ALL
+      SELECT * FROM (
+        SELECT 'meera' as role, text, created_at FROM meera_transcripts
+        WHERE text LIKE '[WHATSAPP %' OR text LIKE '[MCP %'
+        ORDER BY created_at DESC LIMIT 8
+      )
+    )
     ORDER BY created_at DESC LIMIT ?;
   `);
-  stmt.bind([limit]);
+  stmt.bind([limit, limit + 8]);
   const turns: Array<{ role: "user" | "meera"; text: string; createdAt: string }> = [];
   while (stmt.step()) {
     const row = stmt.getAsObject() as any;
@@ -699,4 +783,140 @@ export async function dbGetCoreDirectives(maxPriority: number = 2): Promise<stri
   }
   stmt.free();
   return directives;
+}
+
+// ---------------------------------------------------------------------------
+// Brain 3 Self-Learning & Staged Code Proposals (SQLite)
+// ---------------------------------------------------------------------------
+
+export interface AgentLearningRecord {
+  id: string;
+  topic: string;
+  problem: string;
+  root_cause: string;
+  solution_pattern: string;
+  verified_cmd?: string;
+  files_touched?: string;
+  commit_hash?: string;
+  created_at: string;
+}
+
+export interface AgentProposalRecord {
+  id: string;
+  job_id: string;
+  title: string;
+  why: string;
+  plan: string;
+  edits_json: string;
+  status: "pending_approval" | "applied" | "rejected" | "failed";
+  verify_summary?: string;
+  commit_hash?: string;
+  error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export async function dbInsertAgentLearning(record: Omit<AgentLearningRecord, "id" | "created_at"> & { id?: string; created_at?: string }): Promise<AgentLearningRecord> {
+  const db = await getDb();
+  const full: AgentLearningRecord = {
+    id: record.id || `lrn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    topic: String(record.topic || "general").slice(0, 140),
+    problem: String(record.problem || "").slice(0, 600),
+    root_cause: String(record.root_cause || "").slice(0, 600),
+    solution_pattern: String(record.solution_pattern || "").slice(0, 900),
+    verified_cmd: record.verified_cmd ? String(record.verified_cmd).slice(0, 260) : "",
+    files_touched: record.files_touched ? String(record.files_touched).slice(0, 400) : "",
+    commit_hash: record.commit_hash ? String(record.commit_hash).slice(0, 64) : "",
+    created_at: record.created_at || new Date().toISOString()
+  };
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO agent_learnings (id, topic, problem, root_cause, solution_pattern, verified_cmd, files_touched, commit_hash, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+  `);
+  stmt.run([full.id, full.topic, full.problem, full.root_cause, full.solution_pattern, full.verified_cmd || "", full.files_touched || "", full.commit_hash || "", full.created_at]);
+  stmt.free();
+  scheduleSave();
+  return full;
+}
+
+export async function dbGetRecentAgentLearnings(limit: number = 25): Promise<AgentLearningRecord[]> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_learnings ORDER BY created_at DESC LIMIT ?;");
+  stmt.bind([Math.min(Math.max(1, Number(limit) || 25), 100)]);
+  const out: AgentLearningRecord[] = [];
+  while (stmt.step()) {
+    out.push(stmt.getAsObject() as unknown as AgentLearningRecord);
+  }
+  stmt.free();
+  return out;
+}
+
+export async function dbSearchAgentLearnings(query: string, limit: number = 8): Promise<AgentLearningRecord[]> {
+  const all = await dbGetRecentAgentLearnings(80);
+  const terms = String(query || "")
+    .toLowerCase()
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  if (terms.length === 0) return all.slice(0, limit);
+  const scored = all
+    .map((item) => {
+      const hay = `${item.topic} ${item.problem} ${item.root_cause} ${item.solution_pattern} ${item.files_touched || ""}`.toLowerCase();
+      let score = 0;
+      for (const term of terms) {
+        if (hay.includes(term)) score++;
+      }
+      return { item, score };
+    })
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((x) => x.item);
+}
+
+export async function dbUpsertAgentProposal(record: AgentProposalRecord): Promise<void> {
+  const db = await getDb();
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO agent_proposals (id, job_id, title, why, plan, edits_json, status, verify_summary, commit_hash, error, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  `);
+  stmt.run([
+    record.id,
+    record.job_id,
+    record.title,
+    record.why,
+    record.plan,
+    record.edits_json,
+    record.status,
+    record.verify_summary || "",
+    record.commit_hash || "",
+    record.error || "",
+    record.created_at,
+    record.updated_at
+  ]);
+  stmt.free();
+  scheduleSave();
+}
+
+export async function dbGetAgentProposal(id: string): Promise<AgentProposalRecord | null> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_proposals WHERE id = ? LIMIT 1;");
+  stmt.bind([String(id || "").trim()]);
+  let row: AgentProposalRecord | null = null;
+  if (stmt.step()) {
+    row = stmt.getAsObject() as unknown as AgentProposalRecord;
+  }
+  stmt.free();
+  return row;
+}
+
+export async function dbListAgentProposals(limit: number = 25): Promise<AgentProposalRecord[]> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_proposals ORDER BY created_at DESC LIMIT ?;");
+  stmt.bind([Math.min(Math.max(1, Number(limit) || 25), 100)]);
+  const out: AgentProposalRecord[] = [];
+  while (stmt.step()) {
+    out.push(stmt.getAsObject() as unknown as AgentProposalRecord);
+  }
+  stmt.free();
+  return out;
 }

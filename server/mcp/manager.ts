@@ -18,7 +18,7 @@ export class McpManager {
   private sequence = 0;
   private toolMapping = new Map<string, { server: string; original: string }>();
   private pendingAuthUrls = new Map<string, string>();
-  public onWhatsAppEvent?: (event: { type: "ready" | "message"; data?: any }) => void;
+  public onWhatsAppEvent?: (event: { type: "ready" | "message" | "reaction" | "upload"; data?: any }) => void;
 
   constructor(private root: string) {
     this.reload();
@@ -155,14 +155,38 @@ export class McpManager {
       stderrBuf = lines.pop() || "";
       for (const txt of lines) {
         if (txt.trim() === "__MEERA_WA_READY__") {
-          try { this.onWhatsAppEvent?.({ type: "ready" }); } catch {}
+          try {
+            this.onWhatsAppEvent?.({ type: "ready" });
+          } catch (evErr: any) {
+            console.warn(`[MCP:${config.id}] __MEERA_WA_READY__ handler error:`, evErr?.message || evErr);
+          }
           continue;
         }
         if (txt.startsWith("__MEERA_WA_MSG__:")) {
           try {
             const data = JSON.parse(txt.slice("__MEERA_WA_MSG__:".length));
             this.onWhatsAppEvent?.({ type: "message", data });
-          } catch {}
+          } catch (evErr: any) {
+            console.warn(`[MCP:${config.id}] __MEERA_WA_MSG__ parse/dispatch error:`, evErr?.message || evErr);
+          }
+          continue;
+        }
+        if (txt.startsWith("__MEERA_WA_REACTION__:")) {
+          try {
+            const data = JSON.parse(txt.slice("__MEERA_WA_REACTION__:".length));
+            this.onWhatsAppEvent?.({ type: "reaction", data });
+          } catch (evErr: any) {
+            console.warn(`[MCP:${config.id}] __MEERA_WA_REACTION__ parse/dispatch error:`, evErr?.message || evErr);
+          }
+          continue;
+        }
+        if (txt.startsWith("__MEERA_WA_UPLOAD__:")) {
+          try {
+            const data = JSON.parse(txt.slice("__MEERA_WA_UPLOAD__:".length));
+            this.onWhatsAppEvent?.({ type: "upload", data });
+          } catch (evErr: any) {
+            console.warn(`[MCP:${config.id}] __MEERA_WA_UPLOAD__ parse/dispatch error:`, evErr?.message || evErr);
+          }
           continue;
         }
         if (/authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(txt)) {
@@ -170,7 +194,12 @@ export class McpManager {
           continue;
         }
         const cleanUrl = extractOAuthUrl(txt);
-        if (!cleanUrl) continue;
+        if (!cleanUrl) {
+          if (txt.trim() && (config.id === "whatsapp" || /\[WhatsApp MCP\]|error|failed|crash|disconnect/i.test(txt))) {
+            console.warn(`[MCP:${config.id}] ${txt.trim()}`);
+          }
+          continue;
+        }
         this.pendingAuthUrls.set(config.id, cleanUrl);
         if (openedAuthUrls.has(cleanUrl)) continue;
         openedAuthUrls.add(cleanUrl);
@@ -403,7 +432,11 @@ export class McpManager {
     // Do not restart the MCP for a tool-level error. Invalid file paths,
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
-    const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload"))) ? 120000 : 22000;
+    const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload") || original.includes("delete_message")))
+      ? 120000
+      : (id === "whatsapp" && original.includes("get_chat_messages"))
+        ? 45000
+        : 22000;
     const executeRpc = async () => (
       this.remoteUrls.has(id)
         ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })

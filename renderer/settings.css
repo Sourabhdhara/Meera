@@ -243,3 +243,165 @@
 }
 
 #settings-feedback.error { color: #fda4af; }
+
+.vault-card {
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  border-radius: 13px;
+  background: rgba(15, 23, 42, 0.45);
+  margin-bottom: 10px;
+  padding: 12px 14px;
+}
+
+.vault-head strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.vault-head small,
+.vault-label {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.vault-label {
+  margin-top: 10px;
+  font-family: var(--mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.vault-textarea {
+  resize: vertical;
+  min-height: 68px;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+}
+
+.vault-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.vault-actions .action,
+.vault-output-row .action {
+  align-self: auto;
+}
+
+.action.vault-secondary {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: var(--line-strong);
+  box-shadow: none;
+}
+
+.vault-output-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-top: 6px;
+}
+
+.vault-output-row .field {
+  margin-top: 0;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+}
+
+.vault-slots {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.35);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  font-family: var(--mono);
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.log-controls {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.log-controls .field {
+  margin-top: 0;
+  flex: 1;
+}
+
+.log-controls .action {
+  align-self: auto;
+}
+
+.log-toggles {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  margin-top: 9px;
+}
+
+.log-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.log-viewer {
+  margin: 10px 0 0;
+  padding: 10px;
+  max-height: 240px;
+  overflow: auto;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: rgba(0, 0, 0, 0.55);
+  color: #e2e8f0;
+  font-family: Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.slot3-heading {
+  flex: 1;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.slot3-list {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.slot3-proposal {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(56, 189, 248, 0.25);
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--text);
+}
+
+.slot3-proposal small {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.slot3-compact {
+  max-height: 180px;
+}

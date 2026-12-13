@@ -11,4 +11,7 @@ contextBridge.exposeInMainWorld('meera', {
   onVideoFrame: (callback) => ipcRenderer.on('meera:video-frame', (_event, value) => callback(value)),
   showNotification: (title, message, duration) => ipcRenderer.send('meera:show-notification', { title, message, duration }),
   readyToShow: () => ipcRenderer.send('meera:ready-to-show'),
+  openStudyBoard: (payload) => ipcRenderer.send('meera:open-study-board', payload),
+  closeStudyBoard: () => ipcRenderer.send('meera:close-study-board'),
+  onStudyBoardPayload: (callback) => ipcRenderer.on('meera:study-board-payload', (_event, value) => callback(value)),
 });

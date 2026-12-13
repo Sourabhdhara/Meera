@@ -25,11 +25,35 @@
         <h2>API configuration</h2>
         <form class="row" id="api-key-form">
           <div class="field-group">
-            <label for="key">Gemini API key</label>
-            <input id="key" class="field" type="password" placeholder="Paste Gemini key" required>
+            <label for="key">Gemini API key or Master Key</label>
+            <input id="key" class="field" type="password" placeholder="Paste Gemini key or MEERA_KEYS_V1:..." required>
+            <small id="key-slots-summary">Checking active key setup…</small>
           </div>
           <button type="submit" class="action">Save</button>
         </form>
+        <div class="vault-card" id="multi-key-vault">
+          <div class="vault-head">
+            <div>
+              <strong>Multi-Key Master Vault</strong>
+              <small>Merge 1, 2, or 3+ Gemini API keys into one encrypted Master Key, or decrypt a bundle back into separate keys.</small>
+            </div>
+          </div>
+          <label class="vault-label" for="vault-keys-input">API keys (one per line)</label>
+          <textarea id="vault-keys-input" class="field vault-textarea" rows="3" placeholder="AIza... (Slot 1 → Brain 1 Live Voice)&#10;AIza... (Slot 2 → Brain 2 WhatsApp + Memory)&#10;AIza... (Slot 3+ → Reserve / Failover)"></textarea>
+          <label class="vault-label" for="vault-passphrase">Optional passphrase</label>
+          <input id="vault-passphrase" class="field" type="password" placeholder="Leave blank for 1-paste portable Master Key">
+          <div class="vault-actions">
+            <button type="button" class="action" id="btn-vault-encrypt">Merge &amp; Encrypt</button>
+            <button type="button" class="action" id="btn-vault-activate">Save &amp; Activate</button>
+            <button type="button" class="action vault-secondary" id="btn-vault-decrypt">Decrypt Bundle</button>
+          </div>
+          <label class="vault-label" for="vault-master-output">Encrypted Master Key</label>
+          <div class="vault-output-row">
+            <input id="vault-master-output" class="field" type="text" placeholder="MEERA_KEYS_V1:... (paste here to decrypt, or generated after Encrypt)">
+            <button type="button" class="action vault-secondary" id="btn-vault-copy">Copy</button>
+          </div>
+          <div id="vault-slots-list" class="vault-slots" hidden></div>
+        </div>
         <h2>Voice &amp; appearance</h2>
         <div class="row">
           <div class="field-group">
@@ -59,6 +83,33 @@
         <h2>Desktop control agent</h2>
         <div id="health" class="status" role="status">Checking agent…</div>
         <div class="row"><div>Capabilities<small>App control · Browser · Volume · Brightness · Power · Files · Screenshot · Clipboard</small></div></div>
+        <h2>Live logs viewer</h2>
+        <div class="vault-card log-panel">
+          <div class="log-controls">
+            <select id="log-file-select" class="field" aria-label="Select log file">
+              <option value="live_trace" selected>Live Trace (Brain 1 &amp; 2)</option>
+              <option value="commands">Commands &amp; Sent WhatsApp</option>
+              <option value="errors">Errors</option>
+              <option value="startup">Startup</option>
+            </select>
+            <button type="button" class="action" id="btn-log-refresh">Refresh</button>
+          </div>
+          <div class="log-toggles">
+            <label class="log-check"><input type="checkbox" id="log-wa-only" checked> WhatsApp / Worker only</label>
+            <label class="log-check"><input type="checkbox" id="log-auto-refresh"> Auto (3s)</label>
+          </div>
+          <pre id="system-log-view" class="log-viewer">Open System tab to load logs…</pre>
+        </div>
+        <h2>Brain 3 Engineer (Slot 3 · On-Demand)</h2>
+        <div class="vault-card" id="slot3-panel">
+          <div class="log-controls">
+            <strong class="slot3-heading">Approvals, Tasks &amp; Self-Learnings</strong>
+            <button type="button" class="action" id="btn-slot3-refresh">Refresh</button>
+          </div>
+          <div id="slot3-proposals-list" class="slot3-list">No pending MEERA update proposals.</div>
+          <label class="vault-label">Recent Tasks &amp; Self-Learnings</label>
+          <pre id="slot3-learnings-view" class="log-viewer slot3-compact">No Slot 3 tasks run yet.</pre>
+        </div>
       </section>
       <section id="about" class="group" aria-label="About Meera" hidden>
         <h2>About Meera</h2>

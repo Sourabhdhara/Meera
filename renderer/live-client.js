@@ -62,6 +62,9 @@ class MeeraLiveClient {
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
     this._speechHoldFrames = 0;
+    this._speechAttackStreak = 0;
+    this._noiseFloorRms = 0.006;
+    this._preSpeechFrame = null;
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
     this.reconnectTimer = null;
@@ -248,18 +251,59 @@ class MeeraLiveClient {
               this._bargeInHoldFrames = 0;
             }
 
-            // While listening, gate out continuous low-level background noise (fan/TV/distant murmur)
-            // while keeping a ~640ms holdover after real speech so trailing syllables and
-            // end-of-turn silence still reach Gemini cleanly.
+            // While listening, gate out ambient room noise, fan hum, and single-frame/distant mumbles
+            // using an adaptive noise floor + 3-frame weak onset (1-frame pre-buffer so leading syllables
+            // aren't clipped, and instant 1-frame open for clear close-mic speech >= 0.031).
             let frameToSend = inputData;
+            let preBufferToSend = null;
             if (!isEchoProtected) {
-              if (rms >= 0.014) {
-                this._speechHoldFrames = 10;
-              } else if (this._speechHoldFrames > 0) {
-                this._speechHoldFrames--;
+              const speechThreshold = Math.max(0.020, Math.min(0.032, this._noiseFloorRms * 2.35));
+              const strongOnsetThreshold = Math.max(0.031, speechThreshold * 1.45);
+              if (rms >= strongOnsetThreshold) {
+                if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
+                  preBufferToSend = this._preSpeechFrame;
+                }
+                this._preSpeechFrame = null;
+                this._speechAttackStreak = 3;
+                this._speechHoldFrames = 6;
+              } else if (rms >= speechThreshold) {
+                this._speechAttackStreak++;
+                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
+                  if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
+                    preBufferToSend = this._preSpeechFrame;
+                  }
+                  this._preSpeechFrame = null;
+                  this._speechHoldFrames = 6;
+                } else {
+                  this._preSpeechFrame = new Float32Array(inputData);
+                  frameToSend = new Float32Array(inputData.length);
+                }
               } else {
-                frameToSend = new Float32Array(inputData.length);
+                this._speechAttackStreak = 0;
+                this._preSpeechFrame = null;
+                if (this._speechHoldFrames > 0) {
+                  this._speechHoldFrames--;
+                } else {
+                  if (rms > 0.0005 && rms < 0.020) {
+                    this._noiseFloorRms = Math.max(
+                      0.004,
+                      Math.min(0.014, this._noiseFloorRms * 0.94 + rms * 0.06)
+                    );
+                  }
+                  frameToSend = new Float32Array(inputData.length);
+                }
               }
+            } else {
+              this._speechAttackStreak = 0;
+              this._preSpeechFrame = null;
+            }
+
+            if (preBufferToSend && this.ws && this.ws.readyState === WebSocket.OPEN) {
+              const prePcm = floatTo16BitPCM(preBufferToSend);
+              this.ws.send(JSON.stringify({
+                audio: arrayBufferToBase64(prePcm),
+                sampleRate: this.inputAudioCtx?.sampleRate || 16000
+              }));
             }
 
             const pcmBuffer = floatTo16BitPCM(frameToSend);
@@ -353,6 +397,13 @@ class MeeraLiveClient {
             document.body.dataset.theme = msg.theme;
             localStorage.setItem('meera.characterTheme', msg.theme);
           }
+          if (msg.type === 'study_board' && msg.payload) {
+            if (msg.payload.action === 'close') {
+              window.meera?.closeStudyBoard?.();
+            } else {
+              window.meera?.openStudyBoard?.(msg.payload);
+            }
+          }
           if (msg.type === 'toolCall') {
             this.handleToolCall(msg);
           }
@@ -443,6 +494,8 @@ class MeeraLiveClient {
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
     this._speechHoldFrames = 0;
+    this._speechAttackStreak = 0;
+    this._preSpeechFrame = null;
     this.setState('listening');
   }
 
@@ -572,6 +625,9 @@ class MeeraLiveClient {
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
     this._speechHoldFrames = 0;
+    this._speechAttackStreak = 0;
+    this._noiseFloorRms = 0.006;
+    this._preSpeechFrame = null;
   }
 
   toggleAwaken() {
