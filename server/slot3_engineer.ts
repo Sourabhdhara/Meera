@@ -10,12 +10,17 @@ import { GoogleGenAI, Type } from "@google/genai";
 import puppeteer from "puppeteer-core";
 import { executeDesktopTool, getDesktopToolSchemas } from "./desktop/index";
 import {
+  AgentJobDbRecord,
   AgentProposalRecord,
+  dbGetAgentJob,
   dbGetAgentProposal,
   dbGetRecentAgentLearnings,
   dbInsertAgentLearning,
+  dbListAgentJobs,
   dbListAgentProposals,
+  dbMarkStaleRunningAgentJobsInterrupted,
   dbSearchAgentLearnings,
+  dbUpsertAgentJob,
   dbUpsertAgentProposal
 } from "./server_db";
 import { DATA_DIR } from "./server_paths";
@@ -1141,7 +1146,7 @@ export interface Slot3JobRecord {
   jobId: string;
   goal: string;
   mode: "deep" | "fast";
-  status: "running" | "completed" | "awaiting_approval" | "paused_checkpoint" | "failed";
+  status: "running" | "completed" | "awaiting_approval" | "paused_checkpoint" | "interrupted" | "cancelled" | "failed";
   phase?: number;
   parentJobId?: string;
   startedAt: string;
@@ -1154,7 +1159,67 @@ export interface Slot3JobRecord {
 }
 
 const slot3Jobs: Slot3JobRecord[] = [];
+const cancelledJobIds = new Set<string>();
 let slot3Queue: Promise<void> = Promise.resolve();
+
+function jobRecordToDb(job: Slot3JobRecord): AgentJobDbRecord {
+  return {
+    job_id: job.jobId,
+    goal: job.goal,
+    mode: job.mode,
+    status: job.status,
+    phase: job.phase || 1,
+    parent_job_id: job.parentJobId || "",
+    started_at: job.startedAt,
+    finished_at: job.finishedAt || "",
+    steps_json: JSON.stringify(job.steps || []),
+    summary: job.summary || "",
+    proposal_id: job.proposalId || "",
+    checkpoint_json: job.checkpoint ? JSON.stringify(job.checkpoint) : "",
+    error: job.error || "",
+    updated_at: new Date().toISOString()
+  };
+}
+
+function dbToJobRecord(row: AgentJobDbRecord): Slot3JobRecord {
+  let steps: string[] = [];
+  let checkpoint: Slot3Checkpoint | undefined;
+  try { steps = JSON.parse(row.steps_json || "[]"); } catch {}
+  try { if (row.checkpoint_json) checkpoint = JSON.parse(row.checkpoint_json); } catch {}
+  return {
+    jobId: row.job_id,
+    goal: row.goal,
+    mode: row.mode === "fast" ? "fast" : "deep",
+    status: (row.status as Slot3JobRecord["status"]) || "completed",
+    phase: Number(row.phase) || 1,
+    ...(row.parent_job_id ? { parentJobId: row.parent_job_id } : {}),
+    startedAt: row.started_at,
+    ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
+    steps: Array.isArray(steps) ? steps : [],
+    ...(row.summary ? { summary: row.summary } : {}),
+    ...(row.proposal_id ? { proposalId: row.proposal_id } : {}),
+    ...(checkpoint ? { checkpoint } : {}),
+    ...(row.error ? { error: row.error } : {})
+  };
+}
+
+async function persistSlot3Job(job: Slot3JobRecord): Promise<void> {
+  try {
+    await dbUpsertAgentJob(jobRecordToDb(job));
+  } catch (err) {
+    console.warn("[Ben Jobs] Failed persisting job to SQLite:", err);
+  }
+}
+
+export async function initSlot3JobsOnStartup(): Promise<{ interruptedCount: number; hydratedCount: number }> {
+  const interruptedCount = await dbMarkStaleRunningAgentJobsInterrupted().catch(() => 0);
+  const rows = await dbListAgentJobs(25).catch(() => []);
+  slot3Jobs.length = 0;
+  for (const row of rows.reverse()) {
+    slot3Jobs.push(dbToJobRecord(row));
+  }
+  return { interruptedCount, hydratedCount: slot3Jobs.length };
+}
 
 function resolvePathAgainstRoot(rawPath: string, appRoot: string): string {
   const clean = String(rawPath || "").trim();
@@ -1572,6 +1637,81 @@ export function getSlot3Job(jobId: string): Slot3JobRecord | undefined {
   return slot3Jobs.find((j) => j.jobId === jobId);
 }
 
+export function getBenLiveStatusSnapshot(limit = 8) {
+  const recent = listSlot3Jobs(limit);
+  const activeRunning = slot3Jobs.find((j) => j.status === "running") || null;
+  const resumable = [...slot3Jobs]
+    .reverse()
+    .find((j) => j.status === "paused_checkpoint" || j.status === "interrupted") || null;
+  return {
+    is_ben_working_right_now: Boolean(activeRunning),
+    active_running_job: activeRunning,
+    resumable_unfinished_job: resumable,
+    recent_jobs: recent
+  };
+}
+
+export async function cancelOrDiscardSlot3Job(
+  targetJobId?: string
+): Promise<{ ok: boolean; action_taken?: string; job?: Slot3JobRecord; message: string }> {
+  const cleanId = String(targetJobId || "").trim();
+  let target: Slot3JobRecord | undefined;
+
+  if (cleanId) {
+    target = getSlot3Job(cleanId);
+    if (!target) {
+      const dbRow = await dbGetAgentJob(cleanId);
+      if (dbRow) {
+        target = dbToJobRecord(dbRow);
+        slot3Jobs.push(target);
+      }
+    }
+    if (!target) {
+      return { ok: false, message: `Job '${cleanId}' not found.` };
+    }
+  } else {
+    target = slot3Jobs.find((j) => j.status === "running")
+      || [...slot3Jobs].reverse().find((j) => j.status === "paused_checkpoint" || j.status === "interrupted");
+    if (!target) {
+      return { ok: true, action_taken: "none", message: "No active, paused, or interrupted Ben task exists right now." };
+    }
+  }
+
+  if (target.status === "running") {
+    cancelledJobIds.add(target.jobId);
+    target.status = "cancelled";
+    target.finishedAt = new Date().toISOString();
+    target.summary = "Cancelled immediately at user's request.";
+    await persistSlot3Job(target);
+    return {
+      ok: true,
+      action_taken: "cancelled_running",
+      job: target,
+      message: `Stopped running Ben job '${target.jobId}' cleanly.`
+    };
+  }
+
+  if (target.status === "paused_checkpoint" || target.status === "interrupted") {
+    target.status = "cancelled";
+    target.finishedAt = target.finishedAt || new Date().toISOString();
+    target.summary = "Discarded/dropped unfinished task at user's request.";
+    await persistSlot3Job(target);
+    return {
+      ok: true,
+      action_taken: "discarded_unfinished",
+      job: target,
+      message: `Discarded unfinished job '${target.jobId}' so Ben will not resume it.`
+    };
+  }
+
+  return {
+    ok: true,
+    action_taken: "already_finished",
+    job: target,
+    message: `Job '${target.jobId}' was already '${target.status}'.`
+  };
+}
+
 export function enqueueSlot3EngineerJob(params: {
   goal: string;
   mode?: "deep" | "fast";
@@ -1587,7 +1727,10 @@ export function enqueueSlot3EngineerJob(params: {
   logError: (msg: string) => void;
   onFinished: (job: Slot3JobRecord) => void;
 }): Slot3JobRecord {
-  const priorJob = params.continueJobId ? getSlot3Job(params.continueJobId) : undefined;
+  const explicitContinueId = String(params.continueJobId || "").trim();
+  const priorJob = explicitContinueId
+    ? getSlot3Job(explicitContinueId)
+    : undefined;
   const phase = priorJob ? (priorJob.phase || 1) + 1 : 1;
   const job: Slot3JobRecord = {
     jobId: `s3_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
@@ -1595,19 +1738,28 @@ export function enqueueSlot3EngineerJob(params: {
     mode: params.mode === "fast" ? "fast" : "deep",
     status: "running",
     phase,
-    ...(priorJob ? { parentJobId: priorJob.jobId } : {}),
+    ...(priorJob ? { parentJobId: priorJob.jobId } : explicitContinueId ? { parentJobId: explicitContinueId } : {}),
     startedAt: new Date().toISOString(),
     steps: []
   };
   slot3Jobs.push(job);
   if (slot3Jobs.length > 25) slot3Jobs.shift();
+  void persistSlot3Job(job);
 
   slot3Queue = slot3Queue
     .then(() => runSlot3JobInternal(job, params, priorJob))
-    .catch((err: any) => {
+    .catch(async (err: any) => {
+      if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || new Date().toISOString();
+        await persistSlot3Job(job);
+        params.onFinished(job);
+        return;
+      }
       job.status = "failed";
       job.error = err?.message || String(err);
       job.finishedAt = new Date().toISOString();
+      await persistSlot3Job(job);
       params.logError(`SLOT3 job failed (${job.jobId}): ${job.error}`);
       params.onFinished(job);
     });
@@ -1634,6 +1786,22 @@ async function runSlot3JobInternal(
   },
   priorJob?: Slot3JobRecord
 ): Promise<void> {
+  if (!priorJob && params.continueJobId) {
+    const dbRow = await dbGetAgentJob(params.continueJobId).catch(() => null);
+    if (dbRow) {
+      priorJob = dbToJobRecord(dbRow);
+      job.phase = (priorJob.phase || 1) + 1;
+      job.parentJobId = priorJob.jobId;
+    }
+  }
+  if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+    job.status = "cancelled";
+    job.finishedAt = job.finishedAt || new Date().toISOString();
+    job.summary = "Cancelled before execution started.";
+    await persistSlot3Job(job);
+    params.onFinished(job);
+    return;
+  }
   params.logTrace("SLOT3_JOB_STARTED", { jobId: job.jobId, mode: job.mode, phase: job.phase || 1, parentJobId: priorJob?.jobId, goal: job.goal.slice(0, 120) });
   const priorLearnings = await dbSearchAgentLearnings(job.goal, 5).catch(() => []);
   const recentLearnings = priorLearnings.length > 0 ? priorLearnings : await dbGetRecentAgentLearnings(4).catch(() => []);
@@ -1684,15 +1852,15 @@ async function runSlot3JobInternal(
   };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
   const tools = buildSlot3ToolDeclarations();
-  const initialUserPrompt = priorJob?.checkpoint
+  const initialUserPrompt = priorJob
     ? [
-        `[CONTINUATION PHASE ${job.phase} FROM CHECKPOINT job_id=${priorJob.jobId}]`,
+        `[CONTINUATION PHASE ${job.phase} FROM SAVED CHECKPOINT job_id=${priorJob.jobId} (prev_status=${priorJob.status})]`,
         `Original Goal: ${priorJob.goal}`,
         `Continuation Request: ${job.goal}`,
-        `Working Directory: ${priorJob.checkpoint.workingDir}`,
-        `Files Previously Touched: ${priorJob.checkpoint.filesTouched.join(", ") || "none"}`,
-        `Previous Recent Steps: ${priorJob.checkpoint.completedSteps.slice(-10).join(" -> ") || "none"}`,
-        `Checkpoint State & Remaining Work:\n${priorJob.checkpoint.remainingWork}`,
+        `Working Directory: ${priorJob.checkpoint?.workingDir || workingDir}`,
+        `Files Previously Touched: ${(priorJob.checkpoint?.filesTouched || []).join(", ") || "none"}`,
+        `Previous Steps Already Completed (${(priorJob.checkpoint?.completedSteps || priorJob.steps || []).length}): ${(priorJob.checkpoint?.completedSteps || priorJob.steps || []).slice(-12).join(" -> ") || "none"}`,
+        `Checkpoint State & Remaining Work:\n${priorJob.checkpoint?.remainingWork || priorJob.summary || "Inspect existing files on disk in Working Directory first, do not redo completed steps, and finish remaining work cleanly."}`,
         "",
         "Resume seamlessly from this checkpoint without repeating already-finished work."
       ].join("\n")
@@ -1883,7 +2051,26 @@ async function runSlot3JobInternal(
 
   let finalReply = "";
   for (let round = 0; round < MAX_ROUNDS; round++) {
+    if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      job.status = "cancelled";
+      job.finishedAt = job.finishedAt || new Date().toISOString();
+      job.summary = job.summary || "Cancelled on Sourabh's request.";
+      await persistSlot3Job(job);
+      params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
+      params.onFinished(job);
+      return;
+    }
+
     const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
+    if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      job.status = "cancelled";
+      job.finishedAt = job.finishedAt || new Date().toISOString();
+      job.summary = job.summary || "Cancelled on Sourabh's request.";
+      await persistSlot3Job(job);
+      params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
+      params.onFinished(job);
+      return;
+    }
     const candidateContent = res?.candidates?.[0]?.content;
     if (candidateContent) contents.push(candidateContent);
 
@@ -1943,6 +2130,14 @@ async function runSlot3JobInternal(
     }
 
     contents.push({ role: "user", parts: toolResponseParts });
+    job.checkpoint = {
+      workingDir,
+      phase: job.phase || 1,
+      completedSteps: job.steps.slice(-20),
+      filesTouched: Array.from(filesTouched),
+      remainingWork: `Completed ${job.steps.length} step(s) across ${round + 1} round(s). Inspect modified files in '${workingDir}' and finish any remaining verification.`
+    };
+    await persistSlot3Job(job);
   }
 
   if (!finalReply) {
@@ -1976,6 +2171,7 @@ async function runSlot3JobInternal(
   }
   job.summary = finalReply.slice(0, 1500);
   job.finishedAt = new Date().toISOString();
+  await persistSlot3Job(job);
   params.logTrace("SLOT3_JOB_FINISHED", { jobId: job.jobId, status: job.status, phase: job.phase || 1, proposalId: job.proposalId, steps: job.steps.length });
   params.onFinished(job);
 }

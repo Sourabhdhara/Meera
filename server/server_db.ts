@@ -239,6 +239,24 @@ export async function getDb(): Promise<Database> {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_schedules_next ON agent_schedules(next_run_at);
+
+      CREATE TABLE IF NOT EXISTS agent_jobs (
+        job_id TEXT PRIMARY KEY,
+        goal TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        status TEXT NOT NULL,
+        phase INTEGER DEFAULT 1,
+        parent_job_id TEXT,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        steps_json TEXT NOT NULL,
+        summary TEXT,
+        proposal_id TEXT,
+        checkpoint_json TEXT,
+        error TEXT,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_agent_jobs_started ON agent_jobs(started_at);
     `);
 
     // Ensure importance column exists for legacy databases
@@ -1019,4 +1037,90 @@ export async function dbDeleteAgentSchedule(id: string): Promise<boolean> {
   stmt.free();
   scheduleSave();
   return true;
+}
+
+export interface AgentJobDbRecord {
+  job_id: string;
+  goal: string;
+  mode: string;
+  status: string;
+  phase: number;
+  parent_job_id?: string;
+  started_at: string;
+  finished_at?: string;
+  steps_json: string;
+  summary?: string;
+  proposal_id?: string;
+  checkpoint_json?: string;
+  error?: string;
+  updated_at: string;
+}
+
+export async function dbUpsertAgentJob(record: AgentJobDbRecord): Promise<void> {
+  const db = await getDb();
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO agent_jobs
+    (job_id, goal, mode, status, phase, parent_job_id, started_at, finished_at, steps_json, summary, proposal_id, checkpoint_json, error, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  `);
+  stmt.run([
+    record.job_id,
+    record.goal,
+    record.mode,
+    record.status,
+    Number(record.phase) || 1,
+    record.parent_job_id || "",
+    record.started_at,
+    record.finished_at || "",
+    record.steps_json || "[]",
+    record.summary || "",
+    record.proposal_id || "",
+    record.checkpoint_json || "",
+    record.error || "",
+    record.updated_at
+  ]);
+  stmt.free();
+  scheduleSave();
+}
+
+export async function dbGetAgentJob(jobId: string): Promise<AgentJobDbRecord | null> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_jobs WHERE job_id = ? LIMIT 1;");
+  stmt.bind([String(jobId || "").trim()]);
+  let row: AgentJobDbRecord | null = null;
+  if (stmt.step()) {
+    row = stmt.getAsObject() as unknown as AgentJobDbRecord;
+  }
+  stmt.free();
+  return row;
+}
+
+export async function dbListAgentJobs(limit: number = 25): Promise<AgentJobDbRecord[]> {
+  const db = await getDb();
+  const stmt = db.prepare("SELECT * FROM agent_jobs ORDER BY started_at DESC LIMIT ?;");
+  stmt.bind([Math.min(Math.max(1, Number(limit) || 25), 100)]);
+  const out: AgentJobDbRecord[] = [];
+  while (stmt.step()) {
+    out.push(stmt.getAsObject() as unknown as AgentJobDbRecord);
+  }
+  stmt.free();
+  return out;
+}
+
+export async function dbMarkStaleRunningAgentJobsInterrupted(): Promise<number> {
+  const db = await getDb();
+  const stale = await dbListAgentJobs(50);
+  const now = new Date().toISOString();
+  let count = 0;
+  for (const row of stale) {
+    if (row.status === "running") {
+      row.status = "interrupted";
+      row.finished_at = now;
+      row.updated_at = now;
+      row.summary = row.summary || "Interrupted by MEERA restart; ready to resume from saved checkpoint or cancel.";
+      await dbUpsertAgentJob(row);
+      count++;
+    }
+  }
+  return count;
 }

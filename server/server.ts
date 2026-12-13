@@ -42,8 +42,11 @@ import {
 import { computeNextCronDate, manageSchedulesAction } from "./cron_scheduler";
 import {
   approveAndApplyMeeraProposal,
+  cancelOrDiscardSlot3Job,
   enqueueSlot3EngineerJob,
+  getBenLiveStatusSnapshot,
   getSlot3Job,
+  initSlot3JobsOnStartup,
   listSlot3Jobs,
   rejectMeeraProposal
 } from "./slot3_engineer";
@@ -662,7 +665,8 @@ async function startServer() {
   try {
     await getDb();
     await dbRemoveObsoleteSettings();
-    console.log("[Server] Database, secrets, and directives initialized on startup.");
+    const benStartup = await initSlot3JobsOnStartup();
+    console.log(`[Server] Database, secrets, and directives initialized on startup. Ben jobs hydrated=${benStartup.hydratedCount}, interrupted=${benStartup.interruptedCount}.`);
 
     // Trigger immediate desktop notification if database was restored or recreated
     if (dbRecoveryState === "RESTORED_FROM_BACKUP") {
@@ -2662,25 +2666,35 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this whenever the user asks to build apps/games/websites, fix bugs, write multi-step scripts, modify MEERA, inspect images/PDFs/audio visually, test a web UI, or check git/error forensics — even if the user does NOT mention Ben. Keep 1-step OS actions (open app, quick read, WhatsApp) direct on Meera.",
+                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this for apps/games/websites, bugs, multi-step scripts, MEERA fixes, visual image/PDF/audio checks, UI tests, or forensics. If user says 'continue' / 'wahin se aage karo', check check_slot3_status first and pass continue_job_id so Ben resumes from saved SQLite checkpoint even across restarts.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
                         goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Ben." },
                         mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
                         target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
-                        continue_job_id: { type: Type.STRING, description: "Optional prior paused_checkpoint job_id to resume the next phase seamlessly." }
+                        continue_job_id: { type: Type.STRING, description: "Optional paused_checkpoint or interrupted job_id to resume from exact saved progress." }
                       },
                       required: ["goal"]
                     }
                   },
                   {
                     name: "check_slot3_status",
-                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Ben (On-Demand Engineer).",
+                    description: "MANDATORY whenever user asks if Ben is working, what Ben is doing, or Ben's progress/history. Returns authoritative truth: is_ben_working_right_now, active_running_job, resumable_unfinished_job (survived across restarts), recent_jobs, proposals, and learnings.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
                         job_id: { type: Type.STRING, description: "Optional specific job_id returned by run_slot3_engineer." }
+                      }
+                    }
+                  },
+                  {
+                    name: "cancel_slot3_task",
+                    description: "Immediately stops a currently running Ben task OR discards/drops a paused or interrupted unfinished task when the user says 'chhor do', 'band karo', 'ruko', or 'cancel karo'.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        job_id: { type: Type.STRING, description: "Optional job_id; if omitted, targets the active running or latest unfinished resumable job." }
                       }
                     }
                   },
@@ -3477,10 +3491,11 @@ async function startServer() {
                             logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) }),
                             logError: (msg) => logError(msg),
                             onFinished: (doneJob) => {
+                              if (doneJob.status === "cancelled") return;
                               const reportText = doneJob.proposalId
                                 ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Ben staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
                                 : doneJob.status === "paused_checkpoint"
-                                  ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and ask if he wants Ben to continue (pass continue_job_id="${doneJob.jobId}" if he says yes).`
+                                  ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and ask if he wants Ben to continue (pass continue_job_id="${doneJob.jobId}" if he says yes, or cancel_slot3_task if he wants to drop it).`
                                   : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish.`;
                               deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
                             }
@@ -3507,17 +3522,32 @@ async function startServer() {
                         try {
                           const args = (fc.args || {}) as any;
                           const jobId = String(args.job_id || "").trim();
+                          const snapshot = getBenLiveStatusSnapshot(6);
                           const [proposals, learnings] = await Promise.all([
                             dbListAgentProposals(10),
                             dbGetRecentAgentLearnings(8)
                           ]);
                           sendSafeToolResponse(session, fc.name, fc.id, {
                             ok: true,
+                            is_ben_working_right_now: snapshot.is_ben_working_right_now,
+                            active_running_job: snapshot.active_running_job,
+                            resumable_unfinished_job: snapshot.resumable_unfinished_job,
                             job: jobId ? getSlot3Job(jobId) : undefined,
-                            recent_jobs: listSlot3Jobs(6),
+                            recent_jobs: snapshot.recent_jobs,
                             pending_proposals: proposals.filter((p) => p.status === "pending_approval"),
                             recent_learnings: learnings
                           });
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "cancel_slot3_task") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const res = await cancelOrDiscardSlot3Job(typeof args.job_id === "string" ? args.job_id : undefined);
+                          logCommand(`SLOT3_CANCEL action=${res.action_taken || "none"} ok=${res.ok} job=${res.job?.jobId || "none"}`);
+                          sendSafeToolResponse(session, fc.name, fc.id, res);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
@@ -4169,9 +4199,20 @@ async function startServer() {
                   }
 
                   startupGreetingSent = true;
+                  const benSnap = getBenLiveStatusSnapshot(3);
+                  const benStateInfo = {
+                    working: benSnap.is_ben_working_right_now,
+                    resumable_job: benSnap.resumable_unfinished_job
+                      ? {
+                          jobId: benSnap.resumable_unfinished_job.jobId,
+                          status: benSnap.resumable_unfinished_job.status,
+                          goal: benSnap.resumable_unfinished_job.goal.slice(0, 100)
+                        }
+                      : null
+                  };
                   const prompt = backlogSummary.length > 0
-                    ? `[STARTUP_CHECKIN] whatsapp_backlog=${JSON.stringify(backlogSummary)}`
-                    : `[STARTUP_CHECKIN] whatsapp_unread=none`;
+                    ? `[STARTUP_CHECKIN] whatsapp_backlog=${JSON.stringify(backlogSummary)} | ben_state=${JSON.stringify(benStateInfo)}`
+                    : `[STARTUP_CHECKIN] whatsapp_unread=none | ben_state=${JSON.stringify(benStateInfo)}`;
 
                   console.log("[Proactive Initiative] Triggering warm Jarvis startup briefing...");
                   clientWs.send(JSON.stringify({
