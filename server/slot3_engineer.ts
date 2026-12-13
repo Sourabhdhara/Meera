@@ -349,12 +349,53 @@ const browserSessions = new Map<string, BrowserSessionEntry>();
 const BROWSER_SESSION_IDLE_MS = 10 * 60 * 1000;
 let browserExitHookRegistered = false;
 
+async function closeBrowserEntrySafely(entry: BrowserSessionEntry): Promise<void> {
+  const proc = (() => {
+    try { return entry.browser?.process?.(); } catch { return null; }
+  })();
+  try {
+    await Promise.race([
+      entry.browser.close().catch(() => {}),
+      new Promise((r) => setTimeout(r, 2500))
+    ]);
+  } catch {}
+  if (proc?.pid) {
+    killProcessTreeSync(proc.pid);
+  }
+}
+
+async function cleanupActiveBenResources(): Promise<{ closedBrowsers: number; stoppedProcesses: number }> {
+  let closedBrowsers = 0;
+  let stoppedProcesses = 0;
+
+  const entries = Array.from(browserSessions.entries());
+  browserSessions.clear();
+  for (const [, entry] of entries) {
+    closedBrowsers++;
+    await closeBrowserEntrySafely(entry);
+  }
+
+  for (const entry of bgProcesses.values()) {
+    if (entry.alive && entry.pid) {
+      stoppedProcesses++;
+      killProcessTreeSync(entry.pid);
+      entry.alive = false;
+    }
+  }
+
+  return { closedBrowsers, stoppedProcesses };
+}
+
 function registerBrowserExitHook() {
   if (browserExitHookRegistered) return;
   browserExitHookRegistered = true;
   process.once("exit", () => {
     for (const s of browserSessions.values()) {
-      try { s.browser.close().catch(() => {}); } catch {}
+      try {
+        const pid = s.browser?.process?.()?.pid;
+        if (pid) killProcessTreeSync(pid);
+        else s.browser.close().catch(() => {});
+      } catch {}
     }
     browserSessions.clear();
   });
@@ -364,8 +405,8 @@ async function pruneIdleBrowserSessions() {
   const now = Date.now();
   for (const [id, entry] of browserSessions.entries()) {
     if (now - entry.lastUsedAt > BROWSER_SESSION_IDLE_MS) {
-      await entry.browser.close().catch(() => {});
       browserSessions.delete(id);
+      await closeBrowserEntrySafely(entry);
     }
   }
 }
@@ -568,8 +609,8 @@ async function inspectWebUiWithPuppeteer(
     const sid = String(params.sessionId || "").trim();
     const entry = browserSessions.get(sid);
     if (!entry) return { ok: false, error: `Browser session '${sid}' not found.` };
-    await entry.browser.close().catch(() => {});
     browserSessions.delete(sid);
+    await closeBrowserEntrySafely(entry);
     return { ok: true, closed: true, session_id: sid };
   }
 
@@ -1679,19 +1720,23 @@ export async function cancelOrDiscardSlot3Job(
 
   if (target.status === "running") {
     cancelledJobIds.add(target.jobId);
+    const cleaned = await cleanupActiveBenResources();
     target.status = "cancelled";
     target.finishedAt = new Date().toISOString();
-    target.summary = "Cancelled immediately at user's request.";
+    target.summary = `Cancelled immediately at user's request (closed ${cleaned.closedBrowsers} browser(s), stopped ${cleaned.stoppedProcesses} process(es)).`;
     await persistSlot3Job(target);
     return {
       ok: true,
       action_taken: "cancelled_running",
+      closed_browsers: cleaned.closedBrowsers,
+      stopped_processes: cleaned.stoppedProcesses,
       job: target,
-      message: `Stopped running Ben job '${target.jobId}' cleanly.`
+      message: `Stopped running Ben job '${target.jobId}' cleanly${cleaned.closedBrowsers || cleaned.stoppedProcesses ? ` and closed ${cleaned.closedBrowsers} browser window(s) + ${cleaned.stoppedProcesses} background process(es)` : ""}.`
     };
   }
 
   if (target.status === "paused_checkpoint" || target.status === "interrupted") {
+    const cleaned = await cleanupActiveBenResources();
     target.status = "cancelled";
     target.finishedAt = target.finishedAt || new Date().toISOString();
     target.summary = "Discarded/dropped unfinished task at user's request.";
@@ -1699,6 +1744,8 @@ export async function cancelOrDiscardSlot3Job(
     return {
       ok: true,
       action_taken: "discarded_unfinished",
+      closed_browsers: cleaned.closedBrowsers,
+      stopped_processes: cleaned.stoppedProcesses,
       job: target,
       message: `Discarded unfinished job '${target.jobId}' so Ben will not resume it.`
     };
@@ -2052,6 +2099,7 @@ async function runSlot3JobInternal(
   let finalReply = "";
   for (let round = 0; round < MAX_ROUNDS; round++) {
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
       job.summary = job.summary || "Cancelled on Sourabh's request.";
@@ -2063,6 +2111,7 @@ async function runSlot3JobInternal(
 
     const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
       job.summary = job.summary || "Cancelled on Sourabh's request.";
