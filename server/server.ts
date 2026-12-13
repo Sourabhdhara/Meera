@@ -2553,42 +2553,6 @@ async function startServer() {
                     }
                   },
                   {
-                    name: "run_slot3_engineer",
-                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "On-demand Brain 3 Engineer (Slot 3 key): delegates complex coding, building new projects/features, fixing MEERA codebase bugs, git/deleted-file forensics, multi-step scripts, and self-learning exploration in the background without blocking voice. External projects execute directly; MEERA source edits stage a proposal requiring Sourabh's approval.",
-                    parameters: {
-                      type: Type.OBJECT,
-                      properties: {
-                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Brain 3." },
-                        mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
-                        target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." }
-                      },
-                      required: ["goal"]
-                    }
-                  },
-                  {
-                    name: "check_slot3_status",
-                    description: "Checks live status, steps, staged MEERA update proposals, and self-learnings from Brain 3 (Slot 3 Engineer).",
-                    parameters: {
-                      type: Type.OBJECT,
-                      properties: {
-                        job_id: { type: Type.STRING, description: "Optional specific job_id returned by run_slot3_engineer." }
-                      }
-                    }
-                  },
-                  {
-                    name: "review_meera_update",
-                    description: "Approves (applies + builds + git commits with rollback safety) OR rejects a staged MEERA update proposal ONLY after Sourabh explicitly confirms aloud.",
-                    parameters: {
-                      type: Type.OBJECT,
-                      properties: {
-                        proposal_id: { type: Type.STRING, description: "Staged proposal_id from Slot 3 report." },
-                        decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
-                      },
-                      required: ["proposal_id", "decision"]
-                    }
-                  },
-                  {
                     name: "draw_study_board",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Single INFINITE interactive teacher whiteboard (circle, ellipse, rect, diamond, line, arrow, curve, poly, text, svg). GUARDRAILS: (1) ONE INFINITE BOARD BY DEFAULT (NOT A4 slides): keep building/adding onto the SAME active board using append=true below existing content (freeSpace) or on the right column — NEVER create extra slides unless user explicitly asks for a new slide/A4 page! (2) Structure notes cleanly: 1. Heading (LEFT-aligned at x=40, y=32 or y=lastBottom+44, #fbbf24, size 24 — NEVER x=450), 2. Definition, 3. Explanation / Example. Place compact notes on LEFT (x=40..440) and Diagram on RIGHT (x=480..860) OR stack diagram cleanly below text on the infinite canvas. (3) To fix/update anything on active board, ALWAYS use action='edit' (either full updated 'elements' including heading+body OR 'target'+'replacement') — partial edit arrays preserve untouched items, NEVER use action='draw' or 'clear' for fixes! (4) Call action='read' FIRST when asked what user highlighted or what is currently on board. (5) NEVER call action='theme' unless user asks to switch whiteboard/chalkboard.",
