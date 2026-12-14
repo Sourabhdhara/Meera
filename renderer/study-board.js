@@ -199,10 +199,25 @@
     }
   }
 
+  function updateElemWithGroup(step, idx, groupId) {
+    if (!step || !Array.isArray(step.elements) || !step.elements[idx]) return;
+    const oldRaw = step.elements[idx];
+    const nextRaw = setElemGroupId(oldRaw, groupId);
+    step.elements[idx] = nextRaw;
+    if (Array.isArray(step.userElements)) {
+      const ui = step.userElements.indexOf(oldRaw);
+      if (ui >= 0) step.userElements[ui] = nextRaw;
+    }
+  }
+
   function groupCurrentSelection() {
     if (currentIndex < 0 || !steps[currentIndex]) return;
     const step = steps[currentIndex];
-    if (selectedInkIndices.size + selectedElemIndices.size < 2) return;
+    const total = selectedInkIndices.size + selectedElemIndices.size;
+    if (total < 2) {
+      if (captionEl) captionEl.textContent = "Select 2+ items first (use Select tool & drag a box or Shift+click), then click Group (Ctrl+G).";
+      return;
+    }
     pushUndoSnapshot(step);
     const gid = `g_${Date.now().toString(36)}`;
     const inkArr = inkPathsPerStep.get(step.id) || [];
@@ -210,28 +225,27 @@
       if (inkArr[idx]) inkArr[idx].groupId = gid;
     }
     if (Array.isArray(step.elements)) {
-      for (const idx of selectedElemIndices) {
-        if (step.elements[idx]) step.elements[idx] = setElemGroupId(step.elements[idx], gid);
-      }
+      for (const idx of selectedElemIndices) updateElemWithGroup(step, idx, gid);
     }
     syncCurrentStep(step);
-    if (captionEl) captionEl.textContent = `Grouped ${selectedInkIndices.size + selectedElemIndices.size} items — drag together or Ctrl+Shift+G to ungroup.`;
+    if (captionEl) captionEl.textContent = `Grouped ${total} items — drag them together with Select, or Ungroup (Ctrl+Shift+G).`;
     redrawInk();
   }
 
   function ungroupCurrentSelection() {
     if (currentIndex < 0 || !steps[currentIndex]) return;
     const step = steps[currentIndex];
-    if (selectedInkIndices.size + selectedElemIndices.size === 0) return;
+    if (selectedInkIndices.size + selectedElemIndices.size === 0) {
+      if (captionEl) captionEl.textContent = "Click a grouped item with Select first, then click Ungroup.";
+      return;
+    }
     pushUndoSnapshot(step);
     const inkArr = inkPathsPerStep.get(step.id) || [];
     for (const idx of selectedInkIndices) {
       if (inkArr[idx]) delete inkArr[idx].groupId;
     }
     if (Array.isArray(step.elements)) {
-      for (const idx of selectedElemIndices) {
-        if (step.elements[idx]) step.elements[idx] = setElemGroupId(step.elements[idx], "");
-      }
+      for (const idx of selectedElemIndices) updateElemWithGroup(step, idx, "");
     }
     syncCurrentStep(step);
     if (captionEl) captionEl.textContent = "Selection ungrouped.";
@@ -251,9 +265,9 @@
         const arr = inkPathsPerStep.get(step.id) || [];
         const penIndices = [];
         const now = Date.now();
-        for (let i = Math.max(0, arr.length - 8); i < arr.length; i++) {
+        for (let i = Math.max(0, arr.length - 20); i < arr.length; i++) {
           const p = arr[i];
-          if (p && p.tool === "pen" && (!p.createdAt || now - p.createdAt < 4500)) {
+          if (p && p.tool === "pen" && (!p.createdAt || now - p.createdAt < 5500)) {
             penIndices.push(i);
           }
         }
@@ -265,21 +279,28 @@
           minX = Math.min(minX, b.minX); minY = Math.min(minY, b.minY);
           maxX = Math.max(maxX, b.maxX); maxY = Math.max(maxY, b.maxY);
         }
-        if (!Number.isFinite(minX) || maxX - minX < 10 || maxY - minY < 10) return;
-        const pad = 14;
-        const w = Math.min(480, Math.max(40, Math.round(maxX - minX + pad * 2)));
-        const h = Math.min(240, Math.max(40, Math.round(maxY - minY + pad * 2)));
+        if (!Number.isFinite(minX) || maxX - minX < 8 || maxY - minY < 8) return;
+        const pad = 18;
+        const w = Math.min(540, Math.max(48, Math.round(maxX - minX + pad * 2)));
+        const h = Math.min(280, Math.max(48, Math.round(maxY - minY + pad * 2)));
         const off = document.createElement("canvas");
         off.width = w; off.height = h;
         const octx = off.getContext("2d");
         octx.fillStyle = "#0f172a";
         octx.fillRect(0, 0, w, h);
         octx.strokeStyle = "#f8fafc";
-        octx.lineWidth = 3;
+        octx.lineWidth = 4;
         octx.lineCap = "round";
         octx.lineJoin = "round";
         for (const idx of penIndices) {
           const pts = arr[idx].points || [];
+          if (pts.length === 1) {
+            octx.fillStyle = "#f8fafc";
+            octx.beginPath();
+            octx.arc(pts[0].x - minX + pad, pts[0].y - minY + pad, 2.5, 0, Math.PI * 2);
+            octx.fill();
+            continue;
+          }
           if (pts.length < 2) continue;
           octx.beginPath();
           octx.moveTo(pts[0].x - minX + pad, pts[0].y - minY + pad);
@@ -294,12 +315,25 @@
         });
         const data = await resp.json();
         if (!data || !data.ok) return;
+        const maxPaneW = Math.max(260, (canvasPaneEl ? canvasPaneEl.clientWidth : 900) - 240);
+        const maxPaneH = Math.max(120, (canvasPaneEl ? canvasPaneEl.clientHeight : 560) - 52);
+        const chipX = Math.min(maxPaneW, Math.max(12, Math.round(minX * camZoom + camPanX)));
+        const chipY = Math.min(maxPaneH, Math.max(12, Math.round(maxY * camZoom + camPanY + 10)));
         if (data.kind === "text" && data.text && String(data.text).trim()) {
           pendingSmartCandidate = { stepId: step.id, penIndices, kind: "text", text: String(data.text).trim(), minX, minY, maxX, maxY };
           smartInkLabel.textContent = `✨ Convert to "${pendingSmartCandidate.text}"`;
-          smartInkChip.style.left = `${Math.max(12, Math.round(minX * camZoom + camPanX))}px`;
-          smartInkChip.style.top = `${Math.max(12, Math.round(maxY * camZoom + camPanY + 10))}px`;
+          smartInkChip.style.left = `${chipX}px`;
+          smartInkChip.style.top = `${chipY}px`;
           smartInkChip.style.display = "inline-flex";
+          if (captionEl) captionEl.textContent = `Smart Pen detected "${pendingSmartCandidate.text}" — click Convert on the chip.`;
+        } else if (data.kind === "shape" && data.shape && String(data.shape).trim()) {
+          const shapeKind = String(data.shape).trim().toLowerCase();
+          pendingSmartCandidate = { stepId: step.id, penIndices, kind: "shape", shape: shapeKind, minX, minY, maxX, maxY };
+          smartInkLabel.textContent = `✨ Convert to ${shapeKind}`;
+          smartInkChip.style.left = `${chipX}px`;
+          smartInkChip.style.top = `${chipY}px`;
+          smartInkChip.style.display = "inline-flex";
+          if (captionEl) captionEl.textContent = `Smart Pen detected ${shapeKind} — click Convert on the chip.`;
         }
       } catch {}
     }, 550);
@@ -1161,7 +1195,14 @@
 
   function parsePrimitiveSpec(raw) {
     if (raw && typeof raw === "object") return raw;
-    const parts = String(raw || "").split("|").map((s) => s.trim());
+    const rawParts = String(raw || "").split("|").map((s) => s.trim());
+    let groupId = "";
+    const parts = [];
+    for (const part of rawParts) {
+      const m = part.match(/^group=([^|\s]+)$/i);
+      if (m) { groupId = m[1]; continue; }
+      parts.push(part);
+    }
     const head = parts[0] || "";
     const spIdx = head.search(/\s/);
     const kind = (spIdx >= 0 ? head.slice(0, spIdx) : head).toLowerCase();
@@ -1171,6 +1212,7 @@
       kind,
       coordStr,
       nums,
+      groupId,
       p1: parts[1] || "",
       p2: parts[2] || "",
       p3: parts[3] || "",
@@ -1367,8 +1409,9 @@
         const col = resolveSceneColor(spec.color ?? (Number.isFinite(rawSz) ? spec.p3 : spec.p2), pal, pal.stroke);
         const align = String(spec.align || "left");
         const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-        const isProse = firstShapeIdx < 0 || idx < firstShapeIdx;
-        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 260 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
+        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
+        const isProse = !isUserPlaced && (firstShapeIdx < 0 || idx < firstShapeIdx);
+        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 100 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
           y = lastTextBox.bottomY + 8 * fitScale;
         }
         ctx.font = `600 ${sz}px ${elemFont}`;
@@ -1874,7 +1917,31 @@
     return pts;
   }
 
-  function recognizeRoughShape(pts) {
+  function hasRecentNearbyPenInk(step, strokePath, pts) {
+    if (!step || !Array.isArray(pts) || pts.length === 0) return false;
+    const arr = inkPathsPerStep.get(step.id) || [];
+    const now = Date.now();
+    let sMinX = Infinity, sMinY = Infinity, sMaxX = -Infinity, sMaxY = -Infinity;
+    for (const p of pts) {
+      if (p.x < sMinX) sMinX = p.x;
+      if (p.y < sMinY) sMinY = p.y;
+      if (p.x > sMaxX) sMaxX = p.x;
+      if (p.y > sMaxY) sMaxY = p.y;
+    }
+    for (let i = Math.max(0, arr.length - 20); i < arr.length; i++) {
+      const p = arr[i];
+      if (!p || p === strokePath || p.tool !== "pen") continue;
+      if (p.createdAt && now - p.createdAt > 4500) continue;
+      const b = getInkPathBounds(p);
+      if (!b) continue;
+      if (b.maxX >= sMinX - 200 && b.minX <= sMaxX + 200 && b.maxY >= sMinY - 110 && b.minY <= sMaxY + 110) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function recognizeRoughShape(pts, isHandwritingContext = false) {
     if (!Array.isArray(pts) || pts.length < 5) return null;
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (const p of pts) {
@@ -1886,7 +1953,8 @@
     const w = maxX - minX;
     const h = maxY - minY;
     const diag = Math.hypot(w, h);
-    if (diag < 32) return null;
+    if (diag < 85) return null;
+    if (isHandwritingContext && diag < 140) return null;
 
     const first = pts[0];
     const last = pts[pts.length - 1];
@@ -1917,8 +1985,8 @@
       }
     }
 
-    // 2. Straight line check
-    if (endDist > diag * 0.72) {
+    // 2. Straight line check (skip short/medium handwriting strokes like I, l, 1, -, / unless >= 125px & isolated)
+    if (!isHandwritingContext && diag >= 125 && endDist > diag * 0.78) {
       const dx = last.x - first.x;
       const dy = last.y - first.y;
       const len = Math.hypot(dx, dy) || 1;
@@ -1927,13 +1995,13 @@
         const perp = Math.abs(dy * p.x - dx * p.y + last.x * first.y - last.y * first.x) / len;
         if (perp > maxPerp) maxPerp = perp;
       }
-      if (maxPerp < Math.max(8, len * 0.08)) {
+      if (maxPerp < Math.max(7, len * 0.06)) {
         return { tool: "auto_line", x1: first.x, y1: first.y, x2: last.x, y2: last.y };
       }
     }
 
-    // 3. Open smooth curve/arc check
-    if (endDist >= diag * 0.45) {
+    // 3. Open smooth curve/arc check (require large isolated arc >= 165px so letters C, U, V, J, S stay ink!)
+    if (!isHandwritingContext && endDist >= 165 && endDist >= diag * 0.5) {
       const dx = last.x - first.x, dy = last.y - first.y;
       const chordLen = Math.hypot(dx, dy) || 1;
       let posMax = 0, negMax = 0, peakPt = pts[Math.floor(pts.length / 2)];
@@ -1944,7 +2012,7 @@
       }
       const major = Math.max(posMax, negMax);
       const minor = Math.min(posMax, negMax);
-      if (major > Math.max(12, chordLen * 0.10) && major < chordLen * 0.72 && minor < major * 0.25) {
+      if (major > Math.max(14, chordLen * 0.10) && major < chordLen * 0.72 && minor < major * 0.25) {
         const cx = 2 * peakPt.x - 0.5 * (first.x + last.x);
         const cy = 2 * peakPt.y - 0.5 * (first.y + last.y);
         return { tool: "auto_curve", x1: first.x, y1: first.y, cx, cy, x2: last.x, y2: last.y };
@@ -2108,7 +2176,8 @@
       const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
       const sz = Math.max(12, (Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fontScale);
       const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-      if (lastText && Math.abs(x - lastText.x1) < 260 && y < lastText.y2 + 6) {
+      const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(elems[i]);
+      if (!isUserPlaced && lastText && Math.abs(x - lastText.x1) < 100 && y < lastText.y2 + 6) {
         y = lastText.y2 + 8;
       }
       ctx.font = `600 ${Math.round(sz)}px ${elemFont}`;
@@ -2218,10 +2287,21 @@
   }
 
   function selectActiveTool(toolName, activeBtn) {
-    document.querySelectorAll(".pen-btn, #btn-highlighter, #btn-text-tool, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".pen-btn, #btn-highlighter, #btn-text-tool, #btn-select, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
     if (activeBtn) activeBtn.classList.add("active");
     inkCanvas.classList.toggle("pan-mode", toolName === "pan" || isSpacePressed);
+    inkCanvas.classList.toggle("select-mode", toolName === "select");
+    inkCanvas.classList.toggle("text-mode", toolName === "text");
     activeTool = toolName;
+    if (toolName !== "select") {
+      clearSelection();
+      redrawInk();
+    } else if (captionEl) {
+      captionEl.textContent = "Select active: click an item (Shift+click for multi) or drag a box around items, then click Group (Ctrl+G) or drag to move.";
+    }
+    if (toolName === "text" && captionEl) {
+      captionEl.textContent = "Text tool active: click anywhere on the board (or double-click with any tool) and start typing.";
+    }
   }
 
   function openBoardTextInput(sp) {
@@ -2264,9 +2344,19 @@
     inp.style.font = `600 ${Math.max(16, notesFontPx)}px ${fam}`;
     inp.style.minWidth = "220px";
     inp.style.outline = "none";
+    const openedAt = Date.now();
     canvasPaneEl.appendChild(inp);
     activeTextEditor = inp;
-    setTimeout(() => { try { inp.focus(); inp.select(); } catch {} }, 0);
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        try {
+          if (document.body.contains(inp)) {
+            inp.focus();
+            if (initialText) inp.select();
+          }
+        } catch {}
+      }, 10);
+    });
 
     const curFontTag = userTextFontStyle;
     let committed = false;
@@ -2325,7 +2415,13 @@
       if (ev.key === "Enter") { ev.preventDefault(); commit(); }
       if (ev.key === "Escape") { committed = true; try { inp.remove(); } catch {} activeTextEditor = null; }
     });
-    inp.addEventListener("blur", commit);
+    inp.addEventListener("blur", () => {
+      if (Date.now() - openedAt < 180) {
+        setTimeout(() => { try { if (!committed && document.body.contains(inp)) inp.focus(); } catch {} }, 10);
+        return;
+      }
+      commit();
+    });
   }
 
   let draggingElemIdx = -1;
@@ -2386,62 +2482,59 @@
 
   function shiftElementSpec(raw, dx, dy) {
     const spc = parsePrimitiveSpec(raw);
+    const gid = spc.groupId || getElemGroupId(raw);
     const k = String(spc.type || spc.kind || "").toLowerCase();
     const nums = spc.nums || [];
+    let shifted = raw;
     if (k === "text" || k === "label") {
       const x = Math.round((spc.x ?? nums[0] ?? 100) + dx);
       const y = Math.round((spc.y ?? nums[1] ?? 100) + dy);
       const content = spc.text ?? spc.content ?? spc.p1 ?? "";
-      const sz = Math.round(parseFloat(String(spc.size ?? spc.p2 ?? "")) || 16);
-      const col = spc.color ?? spc.p3 ?? "#f8fafc";
-      return `text ${x},${y}|${content}|${sz}|${col}`;
-    }
-    if (k === "rect" || k === "box") {
+      const rawSz = parseFloat(String(spc.size ?? spc.p2 ?? ""));
+      const sz = Math.round(Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16);
+      const col = spc.color ?? (Number.isFinite(rawSz) ? spc.p3 : spc.p2) ?? "#f8fafc";
+      const fontTag = String(spc.fontStyle ?? (Number.isFinite(rawSz) ? spc.p4 : spc.p3) ?? "").trim();
+      shifted = `text ${x},${y}|${content}|${sz}|${col}${fontTag ? `|${fontTag}` : ""}`;
+    } else if (k === "rect" || k === "box") {
       const x = Math.round((spc.x ?? nums[0] ?? 100) + dx);
       const y = Math.round((spc.y ?? nums[1] ?? 100) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 140);
       const h = Math.round(spc.h ?? nums[3] ?? 60);
-      return `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
-    }
-    if (k === "circle") {
+      shifted = `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+    } else if (k === "circle") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const r = Math.round(spc.r ?? nums[2] ?? 40);
-      return `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
-    }
-    if (k === "ellipse") {
+      shifted = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+    } else if (k === "ellipse") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const rx = Math.round(spc.rx ?? nums[2] ?? 60);
       const ry = Math.round(spc.ry ?? nums[3] ?? 35);
-      return `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
-    }
-    if (k === "diamond") {
+      shifted = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+    } else if (k === "diamond") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 120);
       const h = Math.round(spc.h ?? nums[3] ?? 70);
-      return `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
-    }
-    if (k === "line" || k === "arrow") {
+      shifted = `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+    } else if (k === "line" || k === "arrow") {
       const x1 = Math.round((spc.x1 ?? nums[0] ?? 100) + dx);
       const y1 = Math.round((spc.y1 ?? nums[1] ?? 100) + dy);
       const x2 = Math.round((spc.x2 ?? nums[2] ?? 300) + dx);
       const y2 = Math.round((spc.y2 ?? nums[3] ?? 100) + dy);
-      return k === "arrow"
+      shifted = k === "arrow"
         ? `arrow ${x1},${y1},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`
         : `line ${x1},${y1},${x2},${y2}|${spc.color ?? spc.p1 ?? ""}`;
-    }
-    if (k === "curve") {
+    } else if (k === "curve") {
       const x1 = Math.round((spc.x1 ?? nums[0] ?? 100) + dx);
       const y1 = Math.round((spc.y1 ?? nums[1] ?? 260) + dy);
       const cx = Math.round((spc.cx ?? nums[2] ?? 260) + dx);
       const cy = Math.round((spc.cy ?? nums[3] ?? 120) + dy);
       const x2 = Math.round((spc.x2 ?? nums[4] ?? 420) + dx);
       const y2 = Math.round((spc.y2 ?? nums[5] ?? 260) + dy);
-      return `curve ${x1},${y1},${cx},${cy},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
-    }
-    if (k === "poly" || k === "polygon" || k === "polyline") {
+      shifted = `curve ${x1},${y1},${cx},${cy},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+    } else if (k === "poly" || k === "polygon" || k === "polyline") {
       const pts = Array.isArray(spc.points)
         ? spc.points.map((pt) => [Math.round((pt[0] ?? pt.x) + dx), Math.round((pt[1] ?? pt.y) + dy)])
         : String(spc.coordStr || "")
@@ -2450,10 +2543,10 @@
             .filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
             .map((p) => [Math.round(p[0] + dx), Math.round(p[1] + dy)]);
       if (pts.length >= 2) {
-        return `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+        shifted = `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
       }
     }
-    return raw;
+    return gid ? setElemGroupId(shifted, gid) : shifted;
   }
 
   inkCanvas.addEventListener("pointerdown", (ev) => {
@@ -2468,13 +2561,15 @@
       return;
     }
     if (activeTool === "text") {
+      ev.preventDefault();
+      ev.stopPropagation();
       openBoardTextInput(sp);
       return;
     }
     if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
       const step = steps[currentIndex];
-      const selBox = getSelectionBounds(step);
+      const selBox = !ev.shiftKey ? getSelectionBounds(step) : null;
       if (selBox && wp.x >= selBox.minX - 6 && wp.x <= selBox.maxX + 6 && wp.y >= selBox.minY - 6 && wp.y <= selBox.maxY + 6) {
         pushUndoSnapshot(step);
         isDraggingSelection = true;
@@ -2482,7 +2577,7 @@
         try { inkCanvas.setPointerCapture(ev.pointerId); } catch {}
         return;
       }
-      clearSelection();
+      if (!ev.shiftKey) clearSelection();
       const inkArr = inkPathsPerStep.get(step.id) || [];
       let hitInk = -1;
       for (let i = inkArr.length - 1; i >= 0; i--) {
@@ -2575,7 +2670,28 @@
 
   inkCanvas.addEventListener("dblclick", (ev) => {
     if (isLocked) return;
-    openBoardTextInput(getScreenPos(ev));
+    ev.preventDefault();
+    ev.stopPropagation();
+    const sp = getScreenPos(ev);
+    if (currentIndex >= 0 && steps[currentIndex]) {
+      if (smartOcrTimer) { clearTimeout(smartOcrTimer); smartOcrTimer = null; }
+      const wp = screenToWorld(sp.x, sp.y);
+      const arr = inkPathsPerStep.get(steps[currentIndex].id) || [];
+      const now = Date.now();
+      let cleaned = false;
+      for (let i = arr.length - 1; i >= Math.max(0, arr.length - 3); i--) {
+        const p = arr[i];
+        const b = getInkPathBounds(p);
+        if (p && p.tool === "pen" && (!p.createdAt || now - p.createdAt < 700) && b &&
+            (b.maxX - b.minX) < 6 && (b.maxY - b.minY) < 6 &&
+            Math.hypot((b.minX + b.maxX) / 2 - wp.x, (b.minY + b.maxY) / 2 - wp.y) < 18) {
+          arr.splice(i, 1);
+          cleaned = true;
+        }
+      }
+      if (cleaned) redrawInk();
+    }
+    openBoardTextInput(sp);
   });
 
   inkCanvas.addEventListener("pointermove", (ev) => {
@@ -2732,7 +2848,8 @@
       }
     }
     if (isDrawingInk && currentInkPath && currentInkPath.tool === "pen" && currentIndex >= 0 && steps[currentIndex]) {
-      const snapped = smartInkEnabled ? recognizeRoughShape(currentInkPath.points) : null;
+      const isWritingCtx = hasRecentNearbyPenInk(steps[currentIndex], currentInkPath, currentInkPath.points);
+      const snapped = smartInkEnabled ? recognizeRoughShape(currentInkPath.points, isWritingCtx) : null;
       if (!snapped) {
         syncHighlightsToServer(steps[currentIndex]);
         scheduleSmartInkOcr(steps[currentIndex]);
@@ -2789,7 +2906,7 @@
     updateLockUI();
   });
 
-  if (btnSelect) btnSelect.addEventListener("click", () => setActiveTool("select"));
+  if (btnSelect) btnSelect.addEventListener("click", () => selectActiveTool("select", btnSelect));
   if (btnGroup) btnGroup.addEventListener("click", groupCurrentSelection);
   if (btnUngroup) btnUngroup.addEventListener("click", ungroupCurrentSelection);
   if (btnSmartInk) {
@@ -2811,10 +2928,28 @@
         arr.splice(idx, 1);
       }
       const { ox, oy, fitScale } = getCanvasFitMetrics(step);
-      const wx = Math.round((pendingSmartCandidate.minX - ox) / fitScale);
-      const wy = Math.round((pendingSmartCandidate.minY - oy) / fitScale);
+      const mx = (v) => Math.round((v - ox) / fitScale);
+      const my = (v) => Math.round((v - oy) / fitScale);
+      const ms = (v) => Math.max(10, Math.round(v / fitScale));
+      const wx = mx(pendingSmartCandidate.minX);
+      const wy = my(pendingSmartCandidate.minY);
+      const col = activeColor || "#f8fafc";
       if (!Array.isArray(step.elements)) step.elements = [];
-      const newElem = `text ${wx},${wy}|${pendingSmartCandidate.text}|${activeColor}|${notesFontPx}`;
+      let newElem = "";
+      if (pendingSmartCandidate.kind === "shape") {
+        const sk = pendingSmartCandidate.shape;
+        const bw = Math.max(24, pendingSmartCandidate.maxX - pendingSmartCandidate.minX);
+        const bh = Math.max(24, pendingSmartCandidate.maxY - pendingSmartCandidate.minY);
+        const cx = mx((pendingSmartCandidate.minX + pendingSmartCandidate.maxX) / 2);
+        const cy = my((pendingSmartCandidate.minY + pendingSmartCandidate.maxY) / 2);
+        if (sk === "circle") newElem = `circle ${cx},${cy},${ms(Math.max(bw, bh) / 2)}||${col}`;
+        else if (sk === "triangle") newElem = `poly ${cx},${wy};${mx(pendingSmartCandidate.maxX)},${my(pendingSmartCandidate.maxY)};${wx},${my(pendingSmartCandidate.maxY)}||${col}`;
+        else if (sk === "arrow") newElem = `arrow ${wx},${cy},${mx(pendingSmartCandidate.maxX)},${cy}||${col}`;
+        else if (sk === "line") newElem = `line ${wx},${my(pendingSmartCandidate.maxY)},${mx(pendingSmartCandidate.maxX)},${wy}|${col}`;
+        else newElem = `rect ${wx},${wy},${ms(bw)},${ms(bh)}||${col}`;
+      } else {
+        newElem = `text ${wx},${wy}|${pendingSmartCandidate.text}|${Math.max(16, notesFontPx)}|${col}|${userTextFontStyle}`;
+      }
       step.elements.push(newElem);
       if (!Array.isArray(step.userElements)) step.userElements = [];
       step.userElements.push(newElem);
@@ -3216,8 +3351,9 @@
         const content = String(spec.text ?? spec.content ?? spec.p1 ?? "");
         const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
         const sz = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
-        const isProse = firstShapeIdx < 0 || elemIdx < firstShapeIdx;
-        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 260 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
+        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
+        const isProse = !isUserPlaced && (firstShapeIdx < 0 || elemIdx < firstShapeIdx);
+        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 100 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
           y = lastTextBox.bottomY + 8 * fitScale;
         }
         const maxW = (layout.leftColMaxW && isProse && rawX <= 140 && rawY > 68)

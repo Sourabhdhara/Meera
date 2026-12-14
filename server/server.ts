@@ -1268,7 +1268,15 @@ async function startServer() {
     }
   });
 
+  app.options("/api/board/recognize-ink", (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+    res.sendStatus(204);
+  });
+
   app.post("/api/board/recognize-ink", async (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
     try {
       const imageBase64 = String(req.body?.imageBase64 || "").replace(/^data:image\/\w+;base64,/, "").trim();
       if (!imageBase64) {
@@ -1293,16 +1301,19 @@ async function startServer() {
             contents: [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }],
             config: { responseMimeType: "application/json" }
           },
-          ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+          ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
           "meera:board_ocr",
           apiKey
         ),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("OCR timeout")), 5500))
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("OCR timeout")), 8000))
       ]);
       const raw = typeof result?.text === "function" ? result.text() : String(result?.text || "{}");
-      const parsed = JSON.parse(raw.trim());
+      const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+      const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse((jsonMatch ? jsonMatch[0] : cleaned) || "{}");
       return res.json({ ok: true, ...parsed });
-    } catch {
+    } catch (err: any) {
+      console.warn("[Board OCR] Failed:", err?.message || err);
       return res.json({ ok: false, kind: "drawing" });
     }
   });
