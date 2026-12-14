@@ -535,7 +535,7 @@ const synthesizeViaLiveFallback = async (
       else if (chunks.length === 0) reject(new Error("Live TTS returned zero audio chunks."));
       else resolve({ buf: Buffer.concat(chunks), sampleRate });
     };
-    const timer = setTimeout(() => finish(new Error("Live TTS synthesis timed out.")), 15000);
+    const timer = setTimeout(() => finish(new Error("Live TTS synthesis timed out (15s).")), 45000);
     try {
       liveSess = await ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
