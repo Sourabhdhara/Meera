@@ -139,6 +139,9 @@
   let selectedElemIndices = new Set();
   let marqueeRect = null;
   let isDraggingSelection = false;
+  let isLongPressGrab = false;
+  let longPressTimer = null;
+  let longPressStartScreen = null;
   let selectionDragLastWorld = null;
   let smartOcrTimer = null;
   let pendingSmartCandidate = null;
@@ -2687,8 +2690,45 @@
     return true;
   }
 
+  function clearLongPressTimer() {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+    longPressStartScreen = null;
+  }
+
+  function findObjectAtWorldPoint(step, wp, skipInkPath = null) {
+    if (!step) return null;
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (let i = inkArr.length - 1; i >= 0; i--) {
+      const p = inkArr[i];
+      if (!p || p === skipInkPath) continue;
+      if (p.tool === "highlight_shape") {
+        const hit = p.kind === "circle"
+          ? Math.hypot(wp.x - p.cx, wp.y - p.cy) <= p.r + 10
+          : (wp.x >= p.x - 10 && wp.x <= p.x + (p.w || 20) + 10 && wp.y >= p.y - 10 && wp.y <= p.y + (p.h || 20) + 10);
+        if (hit) return { inkIdx: i, elemIdx: -1 };
+      } else if (Array.isArray(p.points) && p.points.some((pt) => Math.hypot(wp.x - pt.x, wp.y - pt.y) <= 16)) {
+        return { inkIdx: i, elemIdx: -1 };
+      }
+    }
+    const boxes = getSceneElementBoxes(step);
+    const hitEl = boxes.find((b) => {
+      if (b.kind === "line" || b.kind === "arrow") return pointToSegDist(wp.x, wp.y, b.x1, b.y1, b.x2, b.y2) <= 14;
+      if (b.kind === "circle") return Math.hypot(wp.x - b.cx, wp.y - b.cy) <= b.r + 10;
+      return wp.x >= b.minX - 6 && wp.x <= b.maxX + 6 && wp.y >= b.minY - 6 && wp.y <= b.maxY + 6;
+    });
+    if (hitEl && typeof hitEl.elemIdx === "number") {
+      return { inkIdx: -1, elemIdx: hitEl.elemIdx };
+    }
+    return null;
+  }
+
   inkCanvas.addEventListener("pointerdown", (ev) => {
     if (isLocked) return;
+    clearLongPressTimer();
+    isLongPressGrab = false;
     const sp = getScreenPos(ev);
     const wantsPan = activeTool === "pan" || isSpacePressed || ev.button === 1 || ev.button === 2;
     if (wantsPan) {
@@ -2716,25 +2756,17 @@
         return;
       }
       if (!ev.shiftKey) clearSelection();
+      const hit = findObjectAtWorldPoint(step, wp);
       const inkArr = inkPathsPerStep.get(step.id) || [];
-      let hitInk = -1;
-      for (let i = inkArr.length - 1; i >= 0; i--) {
-        const b = getInkPathBounds(inkArr[i]);
-        if (b && wp.x >= b.minX - 8 && wp.x <= b.maxX + 8 && wp.y >= b.minY - 8 && wp.y <= b.maxY + 8) {
-          hitInk = i; break;
-        }
-      }
-      const boxes = getSceneElementBoxes(step);
-      const hitEl = boxes.find((b) => wp.x >= b.minX - 6 && wp.x <= b.maxX + 6 && wp.y >= b.minY - 6 && wp.y <= b.maxY + 6);
-      if (hitInk >= 0) {
-        selectedInkIndices.add(hitInk);
-        if (inkArr[hitInk]?.groupId) selectGroupMembers(step, inkArr[hitInk].groupId);
+      if (hit && hit.inkIdx >= 0) {
+        selectedInkIndices.add(hit.inkIdx);
+        if (inkArr[hit.inkIdx]?.groupId) selectGroupMembers(step, inkArr[hit.inkIdx].groupId);
         pushUndoSnapshot(step);
         isDraggingSelection = true;
         selectionDragLastWorld = wp;
-      } else if (hitEl && typeof hitEl.elemIdx === "number") {
-        selectedElemIndices.add(hitEl.elemIdx);
-        const gid = getElemGroupId(step.elements[hitEl.elemIdx]);
+      } else if (hit && hit.elemIdx >= 0) {
+        selectedElemIndices.add(hit.elemIdx);
+        const gid = getElemGroupId(step.elements[hit.elemIdx]);
         if (gid) selectGroupMembers(step, gid);
         pushUndoSnapshot(step);
         isDraggingSelection = true;
@@ -2790,6 +2822,7 @@
       }
       return;
     }
+    clearSelection();
     isDrawingInk = true;
     try { inkCanvas.setPointerCapture(ev.pointerId); } catch {}
     if (currentIndex < 0) {
@@ -2802,8 +2835,49 @@
     pushUndoSnapshot(step);
     const stepId = step.id;
     if (!inkPathsPerStep.has(stepId)) inkPathsPerStep.set(stepId, []);
-    currentInkPath = { tool: activeTool, color: getActiveColorForTool(activeTool), createdAt: Date.now(), points: [screenToWorld(sp.x, sp.y)] };
+    const startWp = screenToWorld(sp.x, sp.y);
+    currentInkPath = { tool: activeTool, color: getActiveColorForTool(activeTool), createdAt: Date.now(), points: [startWp] };
     inkPathsPerStep.get(stepId).push(currentInkPath);
+
+    if (ev.button === 0 && (activeTool === "pen" || activeTool === "highlighter")) {
+      const holdHit = findObjectAtWorldPoint(step, startWp, currentInkPath);
+      if (holdHit) {
+        const startedPath = currentInkPath;
+        longPressStartScreen = { x: sp.x, y: sp.y };
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          if (!isDrawingInk || currentIndex < 0 || !steps[currentIndex] || steps[currentIndex].id !== stepId) return;
+          const curArr = inkPathsPerStep.get(stepId) || [];
+          const pIdx = curArr.indexOf(startedPath);
+          if (pIdx >= 0) curArr.splice(pIdx, 1);
+          const uStack = undoHistoryPerStep.get(stepId);
+          if (uStack && uStack.length > 0) uStack.pop();
+          isDrawingInk = false;
+          currentInkPath = null;
+          clearSelection();
+          if (holdHit.inkIdx >= 0) {
+            const targetIdx = pIdx >= 0 && holdHit.inkIdx > pIdx ? holdHit.inkIdx - 1 : holdHit.inkIdx;
+            if (curArr[targetIdx]) {
+              selectedInkIndices.add(targetIdx);
+              if (curArr[targetIdx].groupId) selectGroupMembers(step, curArr[targetIdx].groupId);
+            }
+          } else if (holdHit.elemIdx >= 0) {
+            selectedElemIndices.add(holdHit.elemIdx);
+            const gid = getElemGroupId(step.elements[holdHit.elemIdx]);
+            if (gid) selectGroupMembers(step, gid);
+          }
+          if (selectedInkIndices.size + selectedElemIndices.size > 0) {
+            pushUndoSnapshot(step);
+            isLongPressGrab = true;
+            isDraggingSelection = true;
+            selectionDragLastWorld = startWp;
+            inkCanvas.classList.add("panning");
+            if (captionEl) captionEl.textContent = "Grabbed! Drag to move, release to continue.";
+            redrawInk();
+          }
+        }, 380);
+      }
+    }
   });
 
   inkCanvas.addEventListener("dblclick", (ev) => {
@@ -2834,7 +2908,7 @@
 
   inkCanvas.addEventListener("pointermove", (ev) => {
     const sp = getScreenPos(ev);
-    if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+    if ((activeTool === "select" || isLongPressGrab) && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
       if (isDraggingSelection && selectionDragLastWorld) {
         const dx = wp.x - selectionDragLastWorld.x;
@@ -2853,6 +2927,9 @@
         redrawInk();
         return;
       }
+    }
+    if (longPressTimer && longPressStartScreen && Math.hypot(sp.x - longPressStartScreen.x, sp.y - longPressStartScreen.y) > 6) {
+      clearLongPressTimer();
     }
     if (isErasing && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
@@ -2908,6 +2985,17 @@
   });
 
   inkCanvas.addEventListener("pointerup", () => {
+    clearLongPressTimer();
+    if (isLongPressGrab && currentIndex >= 0 && steps[currentIndex]) {
+      isLongPressGrab = false;
+      isDraggingSelection = false;
+      selectionDragLastWorld = null;
+      inkCanvas.classList.remove("panning");
+      syncCurrentStep(steps[currentIndex]);
+      if (captionEl) captionEl.textContent = "Moved! Keep drawing or long-press any item to move again.";
+      redrawInk();
+      return;
+    }
     if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
       const step = steps[currentIndex];
       if (isDraggingSelection) {
