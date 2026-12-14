@@ -1938,7 +1938,7 @@
     const half1 = rdpSimplify(pts.slice(0, farIdx + 1), eps);
     const half2 = rdpSimplify(pts.slice(farIdx), eps);
     const combined = half1.slice(0, -1).concat(half2);
-    if (combined.length > 2 && Math.hypot(combined[0].x - combined[combined.length - 1].x, combined[0].y - combined[combined.length - 1].y) < eps * 1.8) {
+    if (combined.length > 3 && Math.hypot(combined[0].x - combined[combined.length - 1].x, combined[0].y - combined[combined.length - 1].y) < Math.max(22, eps * 2.5)) {
       combined.pop();
     }
     return combined;
@@ -1999,8 +1999,8 @@
     const w = maxX - minX;
     const h = maxY - minY;
     const diag = Math.hypot(w, h);
-    if (diag < 85) return null;
-    if (isHandwritingContext && diag < 140) return null;
+    if (diag < 60) return null;
+    if (isHandwritingContext && diag < 115) return null;
 
     const first = pts[0];
     const last = pts[pts.length - 1];
@@ -2014,7 +2014,7 @@
       const d = Math.hypot(pts[i].x - first.x, pts[i].y - first.y);
       if (d > maxTipDist) { maxTipDist = d; tipIdx = i; }
     }
-    if (tipIdx < pts.length - 2 && maxTipDist > diag * 0.72) {
+    if (tipIdx < pts.length - 2 && maxTipDist > diag * 0.70) {
       const tip = pts[tipIdx];
       const hookLen = Math.hypot(last.x - tip.x, last.y - tip.y);
       const sdx = tip.x - first.x, sdy = tip.y - first.y;
@@ -2026,13 +2026,13 @@
       }
       const hdx = last.x - tip.x, hdy = last.y - tip.y;
       const dot = (sdx * hdx + sdy * hdy) / (slen * (hookLen || 1));
-      if (maxShaftPerp < Math.max(9, slen * 0.10) && hookLen >= 8 && hookLen <= slen * 0.45 && dot < -0.15) {
+      if (maxShaftPerp < Math.max(10, slen * 0.11) && hookLen >= 8 && hookLen <= slen * 0.48 && dot < -0.15) {
         return { tool: "auto_arrow", x1: first.x, y1: first.y, x2: tip.x, y2: tip.y };
       }
     }
 
-    // 2. Straight line check (skip short/medium handwriting strokes like I, l, 1, -, / unless >= 125px & isolated)
-    if (!isHandwritingContext && diag >= 125 && endDist > diag * 0.78) {
+    // 2. Straight line check (skip short/medium handwriting strokes like I, l, 1, -, / unless >= 110px & isolated)
+    if (!isHandwritingContext && diag >= 110 && endDist > diag * 0.78) {
       const dx = last.x - first.x;
       const dy = last.y - first.y;
       const len = Math.hypot(dx, dy) || 1;
@@ -2041,7 +2041,7 @@
         const perp = Math.abs(dy * p.x - dx * p.y + last.x * first.y - last.y * first.x) / len;
         if (perp > maxPerp) maxPerp = perp;
       }
-      if (maxPerp < Math.max(7, len * 0.06)) {
+      if (maxPerp < Math.max(8, len * 0.065)) {
         return { tool: "auto_line", x1: first.x, y1: first.y, x2: last.x, y2: last.y };
       }
     }
@@ -2065,8 +2065,8 @@
       }
     }
 
-    // 4. Closed shapes: Triangle, Rectangle, Diamond, Pentagon, Hexagon, Octagon, Star, Circle, Ellipse
-    if (endDist < Math.max(28, diag * 0.35) && w > 20 && h > 20) {
+    // 4. Closed shapes: Triangle, Rectangle, Diamond, Circle, Ellipse, Pentagon, Hexagon, Star
+    if (endDist < Math.max(36, diag * 0.44) && w > 18 && h > 18) {
       const cx = (minX + maxX) / 2;
       const cy = (minY + maxY) / 2;
       const radii = pts.map((p) => Math.hypot(p.x - cx, p.y - cy));
@@ -2074,31 +2074,52 @@
       const variance = radii.reduce((a, r) => a + Math.abs(r - avgR), 0) / radii.length;
       const aspect = Math.max(w, h) / Math.max(1, Math.min(w, h));
 
-      const verts = rdpSimplifyClosed(pts, Math.max(4, diag * 0.028));
+      const verts = rdpSimplifyClosed(pts, Math.max(7, diag * 0.055));
 
       if (verts.length === 3) {
         return { tool: "auto_poly", points: verts };
       }
+
+      const edgeTol = Math.max(13, Math.min(w, h) * 0.24);
+      const onEdgeCount = pts.filter((p) =>
+        Math.abs(p.x - minX) < edgeTol || Math.abs(p.x - maxX) < edgeTol ||
+        Math.abs(p.y - minY) < edgeTol || Math.abs(p.y - maxY) < edgeTol
+      ).length;
+      const edgeRatio = onEdgeCount / pts.length;
+      const calcPolyArea = (vs) => {
+        let a = 0;
+        for (let i = 0; i < vs.length; i++) {
+          const p1 = vs[i], p2 = vs[(i + 1) % vs.length];
+          a += p1.x * p2.y - p2.x * p1.y;
+        }
+        return Math.abs(a) / 2;
+      };
+      const bboxArea = Math.max(1, w * h);
+      const polyFillRatio = verts.length >= 3 ? calcPolyArea(verts) / bboxArea : 0;
 
       if (verts.length === 4) {
         const topV = verts.reduce((best, v) => (v.y < best.y ? v : best), verts[0]);
         const botV = verts.reduce((best, v) => (v.y > best.y ? v : best), verts[0]);
         const leftV = verts.reduce((best, v) => (v.x < best.x ? v : best), verts[0]);
         const rightV = verts.reduce((best, v) => (v.x > best.x ? v : best), verts[0]);
-        const isDiamond = Math.abs(topV.x - cx) < w * 0.24 && Math.abs(botV.x - cx) < w * 0.24 &&
-          Math.abs(leftV.y - cy) < h * 0.24 && Math.abs(rightV.y - cy) < h * 0.24;
+        const isDiamond = Math.abs(topV.x - cx) < w * 0.25 && Math.abs(botV.x - cx) < w * 0.25 &&
+          Math.abs(leftV.y - cy) < h * 0.25 && Math.abs(rightV.y - cy) < h * 0.25;
         if (isDiamond) {
           return { tool: "auto_diamond", cx, cy, w, h };
         }
-        const edgeTol = Math.max(12, Math.min(w, h) * 0.24);
-        const onEdgeCount = pts.filter((p) =>
-          Math.abs(p.x - minX) < edgeTol || Math.abs(p.x - maxX) < edgeTol ||
-          Math.abs(p.y - minY) < edgeTol || Math.abs(p.y - maxY) < edgeTol
-        ).length;
-        if (onEdgeCount / pts.length >= 0.74) {
+        if (edgeRatio >= 0.70 && polyFillRatio >= 0.72) {
           return { tool: "auto_rect", x: minX, y: minY, w, h };
         }
         return { tool: "auto_poly", points: verts };
+      }
+
+      if (verts.length >= 5 && verts.length <= 6 && edgeRatio >= 0.78 && polyFillRatio >= 0.74) {
+        return { tool: "auto_rect", x: minX, y: minY, w, h };
+      }
+
+      // Smooth circle or ellipse check BEFORE polygon fallback so rough circles never turn into octagons
+      if (aspect < 1.25 && avgR > 12 && variance / avgR < 0.16) {
+        return { tool: "auto_circle", cx, cy, r: avgR };
       }
 
       // Star check (~8-12 alternating sharp radial peaks)
@@ -2122,11 +2143,6 @@
         }
       }
 
-      // Smooth circle check BEFORE 7..8-side octagon fallback (preserve Pentagon=5 & Hexagon=6 cleanly!)
-      if (verts.length >= 7 && aspect < 1.25 && avgR > 12 && variance / avgR < 0.10) {
-        return { tool: "auto_circle", cx, cy, r: avgR };
-      }
-
       // Polygons with 5..8 corners (Pentagon, Hexagon, Heptagon, Octagon)
       if (verts.length >= 5 && verts.length <= 8) {
         const startAng = Math.atan2(verts[0].y - cy, verts[0].x - cx);
@@ -2136,8 +2152,7 @@
         return { tool: "auto_poly", points: verts };
       }
 
-      // Smooth circle or ellipse
-      if (aspect < 1.25 && avgR > 12 && variance / avgR < 0.19) {
+      if (aspect < 1.25 && avgR > 12 && variance / avgR < 0.20) {
         return { tool: "auto_circle", cx, cy, r: avgR };
       }
       const ellErrors = pts.map((p) => {
@@ -3169,6 +3184,8 @@
         const cx = mx((pendingSmartCandidate.minX + pendingSmartCandidate.maxX) / 2);
         const cy = my((pendingSmartCandidate.minY + pendingSmartCandidate.maxY) / 2);
         if (sk === "circle") newElem = `circle ${cx},${cy},${ms(Math.max(bw, bh) / 2)}||${col}`;
+        else if (sk === "ellipse" || sk === "oval") newElem = `ellipse ${cx},${cy},${ms(bw / 2)},${ms(bh / 2)}||${col}`;
+        else if (sk === "diamond") newElem = `diamond ${cx},${cy},${ms(bw)},${ms(bh)}||${col}`;
         else if (sk === "triangle") newElem = `poly ${cx},${wy};${mx(pendingSmartCandidate.maxX)},${my(pendingSmartCandidate.maxY)};${wx},${my(pendingSmartCandidate.maxY)}||${col}`;
         else if (sk === "arrow") newElem = `arrow ${wx},${cy},${mx(pendingSmartCandidate.maxX)},${cy}||${col}`;
         else if (sk === "line") newElem = `line ${wx},${my(pendingSmartCandidate.maxY)},${mx(pendingSmartCandidate.maxX)},${wy}|${col}`;

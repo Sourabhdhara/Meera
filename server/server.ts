@@ -1289,17 +1289,16 @@ async function startServer() {
       }
       const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
       const prompt = [
-        "Classify this small handwritten/drawn whiteboard ink snippet strictly as JSON:",
-        '{"kind":"text"|"shape"|"drawing","text":"recognized word or short phrase if text","shape":"circle"|"rect"|"triangle"|"arrow"|"line"}',
-        "If it is clearly handwritten English/Hindi letters, numbers, or a short label, return kind='text' and exact 'text'.",
-        "If it is a clean geometric shape, return kind='shape' and 'shape'. Otherwise return kind='drawing'."
+        "Classify this small handwritten/drawn whiteboard ink snippet strictly as JSON (no markdown):",
+        '{"kind":"text"|"shape"|"drawing","text":"recognized word, letter, or number if text","shape":"circle"|"rect"|"triangle"|"diamond"|"ellipse"|"arrow"|"line"}',
+        "If it looks like handwritten English/Hindi letters, digits, math symbol, or a short word/label, return kind='text' and exact 'text'.",
+        "If it is a geometric shape (single or multi-stroke), return kind='shape' and 'shape'. Otherwise return kind='drawing'."
       ].join(" ");
       const result = await Promise.race([
         callGeminiWithFallback(
           ai,
           {
-            contents: [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }],
-            config: { responseMimeType: "application/json" }
+            contents: [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }]
           },
           ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
           "meera:board_ocr",
