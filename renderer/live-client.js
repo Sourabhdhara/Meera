@@ -65,6 +65,14 @@ class MeeraLiveClient {
     this._speechAttackStreak = 0;
     this._noiseFloorRms = 0.006;
     this._preSpeechFrame = null;
+    this._learnedPrebufferSec = 1.35;
+    this._learnedResumePrebufferSec = 1.35;
+    try {
+      const savedPre = Number(localStorage.getItem('meera.prebufferSec'));
+      const savedRes = Number(localStorage.getItem('meera.resumePrebufferSec'));
+      if (Number.isFinite(savedPre) && savedPre >= 1.15 && savedPre <= 2.80) this._learnedPrebufferSec = savedPre;
+      if (Number.isFinite(savedRes) && savedRes >= 1.15 && savedRes <= 2.40) this._learnedResumePrebufferSec = savedRes;
+    } catch {}
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
     this.reconnectTimer = null;
@@ -136,8 +144,16 @@ class MeeraLiveClient {
               this.playerWorkletNode.port.onmessage = (ev) => {
                 const d = ev.data;
                 if (!d) return;
+                if (typeof d.prebufferSec === 'number') {
+                  this._learnedPrebufferSec = d.prebufferSec;
+                  try { localStorage.setItem('meera.prebufferSec', String(d.prebufferSec)); } catch {}
+                }
+                if (typeof d.resumePrebufferSec === 'number') {
+                  this._learnedResumePrebufferSec = d.resumePrebufferSec;
+                  try { localStorage.setItem('meera.resumePrebufferSec', String(d.resumePrebufferSec)); } catch {}
+                }
                 if (d.type === 'underrun') {
-                  this.sendDiag('worklet_underrun', { count: d.count });
+                  this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
                 } else if (d.type === 'drained') {
                   if (!this.serverTurnActive && this.currentState === 'speaking') {
                     this.echoGraceUntil = Date.now() + 340;
@@ -146,6 +162,13 @@ class MeeraLiveClient {
                   }
                 }
               };
+              try {
+                this.playerWorkletNode.port.postMessage({
+                  type: 'config',
+                  prebufferSec: this._learnedPrebufferSec,
+                  resumePrebufferSec: this._learnedResumePrebufferSec
+                });
+              } catch {}
               this.workletReady = true;
               this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
             } catch (wkErr) {
@@ -231,18 +254,18 @@ class MeeraLiveClient {
               isAudioStreaming ||
               Date.now() < this.echoGraceUntil;
 
-            const bargeInRmsThreshold = Math.max(0.045, this._noiseFloorRms * 3.8);
+            const bargeInRmsThreshold = Math.max(0.052, this._noiseFloorRms * 4.2);
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
-                if (rms >= 0.024) {
+                if (rms >= 0.026) {
                   this._bargeInHoldFrames--;
                 } else {
                   this._bargeInHoldFrames = Math.max(0, this._bargeInHoldFrames - 2);
                 }
               } else if (rms >= bargeInRmsThreshold) {
                 this._bargeInStreak++;
-                if (this._bargeInStreak >= 4) {
-                  // Sustained ~256ms close-mic user speech detected -> allow deliberate barge-in
+                if (this._bargeInStreak >= 5) {
+                  // Sustained ~320ms close-mic user speech detected -> allow deliberate barge-in
                   this._bargeInHoldFrames = 6;
                 } else {
                   return;
