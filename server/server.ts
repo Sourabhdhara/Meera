@@ -2,7 +2,7 @@ import express from "express";
 import http from "http";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, Type, LiveServerMessage, Behavior, FunctionResponseScheduling } from "@google/genai";
+import { GoogleGenAI, Modality, Type, LiveServerMessage, Behavior, FunctionResponseScheduling, ThinkingLevel } from "@google/genai";
 import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
@@ -820,6 +820,42 @@ async function startServer() {
     if (!q) return false;
     return String(raw || "").toLowerCase().includes(q);
   };
+  const resolveTargetElementIndices = (elems: any[], targetStr: string): number[] => {
+    const q = String(targetStr || "").trim();
+    if (!q || !Array.isArray(elems) || elems.length === 0) return [];
+    const hashMatch = q.match(/^#(\d+)$/);
+    if (hashMatch) {
+      const idx = Number(hashMatch[1]);
+      return idx >= 0 && idx < elems.length ? [idx] : [];
+    }
+    const low = q.toLowerCase();
+    const esc = low.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wordRe = new RegExp(`(?:^|[^a-z0-9_])${esc}(?:$|[^a-z0-9_])`, "i");
+    const exactOrWordLabel: number[] = [];
+    const subLabel: number[] = [];
+    const fullSpecMatches: number[] = [];
+    const isShortNumber = /^\d{1,2}$/.test(q);
+    elems.forEach((raw, idx) => {
+      const s = String(raw || "");
+      const parts = s.split("|");
+      const label = (parts[1] || "").trim().toLowerCase();
+      if (label) {
+        if (label === low || wordRe.test(label)) exactOrWordLabel.push(idx);
+        else if (label.includes(low)) subLabel.push(idx);
+      }
+      if (!isShortNumber && s.toLowerCase().includes(low)) {
+        fullSpecMatches.push(idx);
+      }
+    });
+    if (exactOrWordLabel.length > 0) return exactOrWordLabel;
+    if (subLabel.length > 0) return subLabel;
+    if (fullSpecMatches.length > 0) return fullSpecMatches;
+    if (/^\d+$/.test(q)) {
+      const numIdx = Number(q);
+      if (numIdx >= 0 && numIdx < elems.length) return [numIdx];
+    }
+    return [];
+  };
   let currentBoardHighlights: { stepId: string; items: string[]; boxes: Array<{ x: number; y: number; w: number; h: number; label?: string }> } = {
     stepId: "",
     items: [],
@@ -1162,6 +1198,71 @@ async function startServer() {
       freeSpace,
       userHighlighted
     };
+  };
+  const planStudyBoardElements = async (
+    planPrompt: string,
+    contextStep: any,
+    appendMode: boolean,
+    fallbackKey?: string
+  ): Promise<{ title?: string; elements: string[]; caption?: string } | null> => {
+    const brief = String(planPrompt || "").trim();
+    if (!brief) return null;
+    const keyPool = resolveBenKeyPool();
+    const livePool = getGeminiKeyPool();
+    const pool = Array.from(new Set([...(keyPool.apiKeys || []), ...(livePool.keys || []), fallbackKey, livePool.workerKey, livePool.voiceKey].map((k) => String(k || "").trim()).filter(Boolean)));
+    const key = pool[0];
+    if (!key) return null;
+    const plannerAi = new GoogleGenAI({ apiKey: key });
+    const existingSpatial = appendMode && contextStep ? analyzeStudyBoardLayout(contextStep) : null;
+    const boardContextText = existingSpatial && existingSpatial.layoutMap.length > 0
+      ? `EXISTING BOARD ELEMENTS (DO NOT overlap or erase — append into freeSpace):\n${existingSpatial.layoutMap.slice(-18).join("\n")}\nFREE SPACE: ${existingSpatial.freeSpace.join(" | ")}`
+      : "BOARD IS EMPTY: Place title at x=40,y=32 (#fbbf24, size 24), concise notes on LEFT (x=40..390), and visual diagram on RIGHT (x=460..860).";
+    const prompt = [
+      "You are a visual whiteboard layout engine designing a 900x560 scene diagram for a student.",
+      `TEACHING REQUEST: ${brief}`,
+      boardContextText,
+      "PRIMITIVE GRAMMAR (array of strings in `elements`):",
+      "- `text x,y|Line1\\nLine2|size|color` (Heading size 24 color #fbbf24; body size 16..18 color #f8fafc; accent labels #38bdf8/#fb7185)",
+      "- `rect x,y,w,h|label|#38bdf8|rgba(56,189,248,0.25)`",
+      "- `circle cx,cy,r|label|#38bdf8|rgba(56,189,248,0.28)`",
+      "- `arrow x1,y1,x2,y2|optionalLabel|#fbbf24` (connect edge-to-edge cleanly)",
+      "- `diamond cx,cy,w,h|label|#fbbf24|rgba(251,191,36,0.22)`",
+      "LAYOUT RULES: Keep >=24px gap between all boxes/nodes and prose. Use multi-node trees/splits cleanly (root -> left/right children with exact arrow endpoints). Return STRICT JSON ONLY: {\"title\":\"...\",\"elements\":[...],\"caption\":\"...\"}."
+    ].join("\n\n");
+    try {
+      const res: any = await Promise.race([
+        callGeminiWithFallback(
+          plannerAi,
+          {
+            contents: [{ role: "user", parts: [{ text: prompt }] }],
+            config: {
+              responseMimeType: "application/json",
+              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+            }
+          },
+          ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+          "meera:board_planner",
+          key
+        ),
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Board planner timeout")), 6500))
+      ]);
+      const raw = typeof res?.text === "function" ? res.text() : String(res?.text || "{}");
+      const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+      const m = cleaned.match(/\{[\s\S]*\}/);
+      const parsed = JSON.parse((m ? m[0] : cleaned) || "{}");
+      const elems = Array.isArray(parsed?.elements)
+        ? parsed.elements.filter((x: any) => typeof x === "string" && x.trim()).map((s: string) => s.replace(/\\n/g, "\n"))
+        : [];
+      if (elems.length === 0) return null;
+      return {
+        title: typeof parsed.title === "string" ? parsed.title.trim() : undefined,
+        elements: elems,
+        caption: typeof parsed.caption === "string" ? parsed.caption.trim() : undefined
+      };
+    } catch (err: any) {
+      console.warn("[Study Board Planner] Fallback to direct args:", err?.message || err);
+      return null;
+    }
   };
   const persistStudyBoardSteps = () => {
     dbSetSettingsPatch({ studyBoardSteps: studyBoardSteps.slice(-40) }).catch(() => { });
@@ -3060,13 +3161,18 @@ async function startServer() {
       let useTranscriptionLanguageHints = false;
       let useSpeechLanguageCode = true;
       let useNonBlockingToolBehavior = true;
+      let useLiveThinking = true;
       const disableLanguageHintsIfRejected = (errText: string, code?: number) => {
-        if ((useTranscriptionLanguageHints || useSpeechLanguageCode || useNonBlockingToolBehavior) && (code === 1007 || /language|transcription|speechConfig|behavior|non_blocking|scheduling|invalid/i.test(errText))) {
+        if ((useTranscriptionLanguageHints || useSpeechLanguageCode || useNonBlockingToolBehavior || useLiveThinking) && (code === 1007 || /language|transcription|speechConfig|behavior|non_blocking|scheduling|thinking|invalid/i.test(errText))) {
+          if (useLiveThinking && /thinking|1007|invalid/i.test(errText)) {
+            console.warn("[Gemini Live] Upstream rejected thinkingConfig; falling back without thinkingConfig.");
+            useLiveThinking = false;
+          }
           if (useNonBlockingToolBehavior && /behavior|non_blocking|scheduling|1007/i.test(errText)) {
             console.warn("[Gemini Live] Upstream rejected NON_BLOCKING tool behavior; falling back to default blocking tools.");
             useNonBlockingToolBehavior = false;
           }
-          if (useSpeechLanguageCode) {
+          if (useSpeechLanguageCode && !/thinking/i.test(errText)) {
             console.warn("[Gemini Live] Upstream rejected speechConfig.languageCode; falling back to default speechConfig.");
             useSpeechLanguageCode = false;
           }
@@ -3197,6 +3303,7 @@ async function startServer() {
           let maxChunkGapMs = 0;
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
+            ...(useLiveThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
             realtimeInputConfig: {
               automaticActivityDetection: {
                 prefixPaddingMs: 180,
@@ -3401,6 +3508,7 @@ async function startServer() {
                         code: { type: Type.STRING, description: "Optional short code/algorithm snippet or equations." },
                         highlight_line: { type: Type.INTEGER, description: "1-based active line in code block." },
                         caption: { type: Type.STRING, description: "Crisp 1-2 line formula, complexity, or key takeaway." },
+                        plan_prompt: { type: Type.STRING, description: "Recommended for trees, splits, rotations, graphs, flowcharts, or multi-column lessons: describe cleanly WHAT to teach/draw (e.g. 'Show B-Tree Order 3 split inserting 30 after 10,20 into root [20] -> [10],[30] with Hinglish explanation') so a dedicated reasoning planner lays out exact non-overlapping coordinates automatically!" },
                         append: { type: Type.BOOLEAN, description: "True to append/continue adding onto the SAME infinite board (stacks cleanly below/beside previous drawing without creating extra slides)." },
                         new_slide: { type: Type.BOOLEAN, description: "True ONLY when user explicitly asks for a separate new slide or fixed A4 page." }
                       },
@@ -3718,12 +3826,44 @@ async function startServer() {
                           userHighlighted: spatial.userHighlighted
                         });
                       } else if (action === "clear") {
-                        studyBoardSteps.length = 0;
-                        activeBoardStepIndex = -1;
-                        currentBoardHighlights = { stepId: "", items: [], boxes: [] };
-                        persistStudyBoardSteps();
-                        broadcastStudyBoard({ type: "study_board", payload: { action: "clear", timestamp: Date.now() }, stepIndex: -1, totalSteps: 0 });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_cleared" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                        const recentUserTexts = dialogueHistory.filter((d) => d.role === "user").slice(-2).map((d) => d.text).join(" ");
+                        const userRequestedClear = /\b(clear|saaf|wipe|reset|hata|mita|mitta|delete|remove|empty)\b/i.test(recentUserTexts) && /\b(board|screen|sab|all|pura|poora|everything|slide|chhod|nayi?)\b/i.test(recentUserTexts);
+                        const hasSavedContent = studyBoardSteps.some((s) => (Array.isArray(s?.elements) && s.elements.length > 0) || (Array.isArray(s?.nodes) && s.nodes.length > 0) || Boolean(s?.svg));
+                        if (!hasSavedContent || userRequestedClear || args.confirm === true) {
+                          studyBoardSteps.length = 0;
+                          activeBoardStepIndex = -1;
+                          currentBoardHighlights = { stepId: "", items: [], boxes: [] };
+                          persistStudyBoardSteps();
+                          logCommand(`STUDY_BOARD act=clear wiped=true reason=${userRequestedClear ? "user_requested" : "empty_or_confirmed"}`);
+                          broadcastStudyBoard({ type: "study_board", payload: { action: "clear", timestamp: Date.now() }, stepIndex: -1, totalSteps: 0 });
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_cleared" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                        } else {
+                          const freshStep = {
+                            id: `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                            timestamp: Date.now(),
+                            action: "draw",
+                            title: String(args.title || `Lesson Step ${studyBoardSteps.length + 1}`),
+                            diagram_type: "scene",
+                            font_style: "handwritten",
+                            elements: [],
+                            userElements: [],
+                            svg: "",
+                            nodes: [],
+                            notes: [],
+                            arrows: [],
+                            highlight: "",
+                            code: "",
+                            highlight_line: 0,
+                            caption: ""
+                          };
+                          studyBoardSteps.push(freshStep);
+                          if (studyBoardSteps.length > 40) studyBoardSteps.shift();
+                          activeBoardStepIndex = studyBoardSteps.length - 1;
+                          persistStudyBoardSteps();
+                          logCommand(`STUDY_BOARD act=clear archived_prev=true totalSteps=${studyBoardSteps.length}`);
+                          broadcastStudyBoard({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "opened_clean_slide_previous_preserved", step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, note: "Previous board archived to earlier slide so student data was not erased." }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                        }
                       } else if (action === "close") {
                         broadcastStudyBoard({ type: "study_board", payload: { action: "close", timestamp: Date.now() }, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
                         sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_closed" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
@@ -3731,13 +3871,10 @@ async function startServer() {
                         const targetStr = String(args.target || "").trim();
                         let removedCount = 0;
                         if (curStep && Array.isArray(curStep.elements) && targetStr) {
-                          const numIdx = /^\d+$/.test(targetStr) ? Number(targetStr) : -1;
-                          if (numIdx >= 0 && numIdx < curStep.elements.length) {
-                            curStep.elements.splice(numIdx, 1);
-                            removedCount = 1;
-                          } else {
+                          const hitSet = new Set(resolveTargetElementIndices(curStep.elements, targetStr));
+                          if (hitSet.size > 0) {
                             const before = curStep.elements.length;
-                            curStep.elements = curStep.elements.filter((el: any) => !elementMatchesTarget(el, targetStr));
+                            curStep.elements = curStep.elements.filter((_el: any, idx: number) => !hitSet.has(idx));
                             removedCount = before - curStep.elements.length;
                           }
                           if (removedCount > 0) {
@@ -3755,9 +3892,9 @@ async function startServer() {
                         const dy = Number(args.dy || 0);
                         let movedCount = 0;
                         if (curStep && Array.isArray(curStep.elements) && targetStr && (dx !== 0 || dy !== 0)) {
-                          const numIdx = /^\d+$/.test(targetStr) ? Number(targetStr) : -1;
+                          const hitSet = new Set(resolveTargetElementIndices(curStep.elements, targetStr));
                           curStep.elements = curStep.elements.map((el: any, idx: number) => {
-                            if ((numIdx >= 0 && idx === numIdx) || (numIdx < 0 && elementMatchesTarget(el, targetStr))) {
+                            if (hitSet.has(idx)) {
                               movedCount++;
                               return shiftBoardElement(el, dx, dy);
                             }
@@ -3833,6 +3970,15 @@ async function startServer() {
                         sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "highlighted", target: targetStr }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
                       } else {
                         const prev = curStep;
+                        if (typeof args.plan_prompt === "string" && args.plan_prompt.trim() && (!Array.isArray(args.elements) || args.elements.length === 0)) {
+                          const planned = await planStudyBoardElements(args.plan_prompt, prev, args.append !== false, apiKey);
+                          if (planned) {
+                            args.elements = planned.elements;
+                            if (!args.title && planned.title) args.title = planned.title;
+                            if (!args.caption && planned.caption) args.caption = planned.caption;
+                            if (!args.diagram_type) args.diagram_type = "scene";
+                          }
+                        }
                         const isInPlaceEdit = (action === "highlight" || action === "edit") && Boolean(prev);
                         const hasArgElements = Array.isArray(args.elements) && args.elements.length > 0;
                         const hasArgSvg = typeof args.svg === "string" && args.svg.trim().length > 0;
@@ -3945,13 +4091,7 @@ async function startServer() {
                         }
                         if (action === "edit" && hasArgElements && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
                           if (targetStr) {
-                            const numIdx = /^\d+$/.test(targetStr) ? Number(targetStr) : -1;
-                            const matchIndices: number[] = [];
-                            prev.elements.forEach((oldEl: any, idx: number) => {
-                              if (numIdx >= 0 ? idx === numIdx : elementMatchesTarget(oldEl, targetStr)) {
-                                matchIndices.push(idx);
-                              }
-                            });
+                            const matchIndices = resolveTargetElementIndices(prev.elements, targetStr);
                             if (matchIndices.length > 0) {
                               const firstMatch = matchIndices[0];
                               const matchSet = new Set(matchIndices);
@@ -4049,14 +4189,14 @@ async function startServer() {
                           const isFullSpec = /^(text|label|rect|box|circle|ellipse|oval|diamond|line|arrow|curve|poly|polygon|polyline)\s+[\d-]/i.test(rep.trim());
                           const escTarget = targetStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
                           const subRe = new RegExp(escTarget, "gi");
+                          const repMatchSet = new Set(resolveTargetElementIndices(mergedElements, targetStr));
                           mergedElements = mergedElements.map((el: any, idx: number) => {
-                            const isMatch = /^\d+$/.test(targetStr) ? idx === Number(targetStr) : elementMatchesTarget(el, targetStr);
-                            if (!isMatch || typeof el !== "string") return el;
+                            if (!repMatchSet.has(idx) || typeof el !== "string") return el;
                             if (isFullSpec) return rep.trim();
                             const parts = el.split("|");
                             if (parts.length >= 2) {
                               const curLabel = parts[1] || "";
-                              parts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^\d+$/.test(targetStr)
+                              parts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^#\d+$/.test(targetStr) || /^\d+$/.test(targetStr) && curLabel.trim() === targetStr
                                 ? rep
                                 : (curLabel.toLowerCase().includes(targetStr.toLowerCase()) ? curLabel.replace(subRe, rep) : rep);
                               return parts.join("|");
@@ -4074,7 +4214,7 @@ async function startServer() {
                           });
                           continue;
                         }
-                        const createNewSlide = args.new_slide === true || !prev || curIdx < 0;
+                        const createNewSlide = args.new_slide === true || !prev || curIdx < 0 || (action === "draw" && !isAppendOnBoard && prevHasElems && !isStepOrSameTopic);
                         const updateExistingSlide = !createNewSlide;
                         const stepPacket = {
                           id: updateExistingSlide && prev ? prev.id : `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
