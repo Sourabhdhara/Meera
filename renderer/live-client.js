@@ -61,6 +61,8 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._bargeInPreFrames = [];
+    this._isOutputDucked = false;
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
     this._noiseFloorRms = 0.006;
@@ -158,6 +160,7 @@ class MeeraLiveClient {
                   if (!this.serverTurnActive && this.currentState === 'speaking') {
                     this.echoGraceUntil = Date.now() + 340;
                     this._pendingPcmByte = null;
+                    this.setOutputDucking(false);
                     this.setState('listening');
                   }
                 }
@@ -254,29 +257,53 @@ class MeeraLiveClient {
               isAudioStreaming ||
               Date.now() < this.echoGraceUntil;
 
-            const bargeInRmsThreshold = Math.max(0.052, this._noiseFloorRms * 4.2);
+            const bargeInRmsThreshold = Math.max(0.032, Math.min(0.045, this._noiseFloorRms * 2.9));
+            const strongBargeInThreshold = Math.max(0.046, bargeInRmsThreshold * 1.38);
+            let bargeInPreToSend = null;
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
-                if (rms >= 0.026) {
+                if (rms >= bargeInRmsThreshold) {
+                  this._bargeInHoldFrames = Math.max(this._bargeInHoldFrames, 12);
+                } else if (rms >= 0.016) {
                   this._bargeInHoldFrames--;
                 } else {
                   this._bargeInHoldFrames = Math.max(0, this._bargeInHoldFrames - 2);
                 }
-              } else if (rms >= bargeInRmsThreshold) {
-                this._bargeInStreak++;
-                if (this._bargeInStreak >= 5) {
-                  // Sustained ~320ms close-mic user speech detected -> allow deliberate barge-in
-                  this._bargeInHoldFrames = 6;
+                if (this._bargeInHoldFrames === 0) {
+                  this.setOutputDucking(false);
+                }
+              } else {
+                if (rms >= Math.max(0.018, this._noiseFloorRms * 1.8)) {
+                  this._bargeInPreFrames.push(new Float32Array(inputData));
+                  if (this._bargeInPreFrames.length > 2) this._bargeInPreFrames.shift();
+                } else {
+                  this._bargeInPreFrames = [];
+                }
+
+                if (rms >= strongBargeInThreshold) {
+                  this._bargeInStreak = Math.min(3, this._bargeInStreak + 2);
+                } else if (rms >= bargeInRmsThreshold) {
+                  this._bargeInStreak++;
+                } else {
+                  this._bargeInStreak = Math.max(0, this._bargeInStreak - 1);
+                }
+
+                if (this._bargeInStreak >= 3) {
+                  // Sustained ~128-192ms close-mic speech detected -> flush leading onset & allow deliberate barge-in
+                  this._bargeInStreak = 0;
+                  this._bargeInHoldFrames = 14;
+                  bargeInPreToSend = this._bargeInPreFrames;
+                  this._bargeInPreFrames = [];
+                  this.setOutputDucking(true);
                 } else {
                   return;
                 }
-              } else {
-                this._bargeInStreak = 0;
-                return;
               }
             } else {
               this._bargeInStreak = 0;
               this._bargeInHoldFrames = 0;
+              this._bargeInPreFrames = [];
+              if (this._isOutputDucked) this.setOutputDucking(false);
             }
 
             // While listening, gate out ambient room noise, fan hum, and single-frame/distant mumbles
@@ -332,24 +359,15 @@ class MeeraLiveClient {
             }
 
             const isActiveSpeechFrame = isEchoProtected || frameToSend === inputData;
-            if (preBufferToSend && this.ws && this.ws.readyState === WebSocket.OPEN) {
-              const prePcm = floatTo16BitPCM(preBufferToSend);
-              this.ws.send(JSON.stringify({
-                audio: arrayBufferToBase64(prePcm),
-                sampleRate: this.inputAudioCtx?.sampleRate || 16000,
-                speech: true
-              }));
+            if (bargeInPreToSend && bargeInPreToSend.length > 0) {
+              for (const preFrame of bargeInPreToSend) {
+                this.sendPcmFrame(preFrame, true);
+              }
             }
-
-            const pcmBuffer = floatTo16BitPCM(frameToSend);
-            const base64Audio = arrayBufferToBase64(pcmBuffer);
-            if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-              this.ws.send(JSON.stringify({
-                audio: base64Audio,
-                sampleRate: this.inputAudioCtx?.sampleRate || 16000,
-                speech: isActiveSpeechFrame
-              }));
+            if (preBufferToSend) {
+              this.sendPcmFrame(preBufferToSend, true);
             }
+            this.sendPcmFrame(frameToSend, isActiveSpeechFrame);
           };
 
           this.setState('listening');
@@ -414,6 +432,7 @@ class MeeraLiveClient {
                   this.echoGraceUntil = Date.now() + 340;
                   this.nextStartTime = 0;
                   this._pendingPcmByte = null;
+                  this.setOutputDucking(false);
                   this.setState('listening');
                 }
               }, 140);
@@ -508,6 +527,30 @@ class MeeraLiveClient {
     }
   }
 
+  sendPcmFrame(floatSamples, isSpeech = true) {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    const pcmBuffer = floatTo16BitPCM(floatSamples);
+    this.ws.send(JSON.stringify({
+      audio: arrayBufferToBase64(pcmBuffer),
+      sampleRate: this.inputAudioCtx?.sampleRate || 16000,
+      speech: isSpeech
+    }));
+  }
+
+  setOutputDucking(ducked) {
+    const nextDucked = Boolean(ducked);
+    if (this._isOutputDucked === nextDucked) return;
+    this._isOutputDucked = nextDucked;
+    if (!this.outputGainNode || !this.outputAudioCtx) return;
+    const targetGain = nextDucked ? 0.16 : 1.0;
+    try {
+      const now = this.outputAudioCtx.currentTime;
+      this.outputGainNode.gain.setTargetAtTime(targetGain, now, nextDucked ? 0.015 : 0.04);
+    } catch {
+      try { this.outputGainNode.gain.value = targetGain; } catch {}
+    }
+  }
+
   sendToolResponse(callId, name, output) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify({ type: 'toolResponse', id: callId, name, output }));
@@ -515,6 +558,7 @@ class MeeraLiveClient {
   }
 
   handleInterruption() {
+    this.setOutputDucking(false);
     if (this.playerWorkletNode) {
       try { this.playerWorkletNode.port.postMessage({ type: 'clear' }); } catch {}
     }
@@ -529,6 +573,7 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._bargeInPreFrames = [];
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
     this._preSpeechFrame = null;
@@ -584,6 +629,7 @@ class MeeraLiveClient {
           setTimeout(() => {
             if (!this.serverTurnActive && this.activeSources.length === 0 && this.currentState === 'speaking') {
               this.echoGraceUntil = Date.now() + 340;
+              this.setOutputDucking(false);
               this.setState('listening');
               this.nextStartTime = 0;
               this._pendingPcmByte = null;
@@ -637,6 +683,7 @@ class MeeraLiveClient {
       this.inputAudioCtx = null;
     }
     if (this.outputAudioCtx) {
+      this.setOutputDucking(false);
       try {
         if (this.playerWorkletNode) {
           this.playerWorkletNode.port.postMessage({ type: 'clear' });
@@ -660,6 +707,8 @@ class MeeraLiveClient {
     this.echoGraceUntil = 0;
     this._bargeInStreak = 0;
     this._bargeInHoldFrames = 0;
+    this._bargeInPreFrames = [];
+    this._isOutputDucked = false;
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
     this._noiseFloorRms = 0.006;
