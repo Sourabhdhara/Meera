@@ -3034,7 +3034,7 @@ async function startServer() {
                   {
                     name: "stay_silent",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Call as your ONLY action (ZERO spoken words before or after) whenever heard audio/transcript is unclear, fuzzy/garbled ASR ('खाद्य दूध', 'आटा लगी थी', 'बटलर का'), an unaddressed 1-4 word fragment ('बड़ा दिन', 'धुंधली लग रही है', 'क्या हुआ?', 'क्या करूं?', 'ओ ओ') NOT aimed at Meera or active topic, background TV/room chatter, or talking to someone else. NEVER guess or ask 'kis cheez ke baare mein?' or 'kaun sa brand?' when unclear — call stay_silent silently! NEVER call stay_silent when user directly says 'Meera', continues the active Study Board/WhatsApp/task, or after calling another tool in the same turn.",
+                    description: "Call silently as your ONLY action (ZERO spoken words before or after) whenever audio is fuzzy/garbled ASR, unaddressed 1-5 word room/family/household talk or someone else's name ('इशांक', 'चावल है', 'मम्मी...', 'सुना ही नहीं आपने'), TV/video chatter, or 'चुप हो जाओ'/'मेरे को कुछ मत बोलो, काम करने दो'. NEVER force memory links or ask 'ये किसका नाम है?' / 'फिर से बताओ?' — when unsure if it was meant for Meera, ALWAYS call stay_silent silently! NEVER call stay_silent when user directly says 'Meera' or continues active Study Board/Ben/WhatsApp work.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -3485,7 +3485,7 @@ async function startServer() {
                     const fc = batchFcs[fcIdx];
                     if (fc.name === "stay_silent") {
                       const reason = String((fc.args as any)?.reason || "out_of_context");
-                      suppressTrailingInputUntilMs = Date.now() + 1200;
+                      suppressTrailingInputUntilMs = Date.now() + 1800;
                       discardPendingUserTurn();
                       console.log(`[Addressee Filter] Staying silent silently (${reason})`);
                       logLiveTrace("STAY_SILENT", { session: sessionEpisodeId, reason });

@@ -285,15 +285,20 @@ class MeeraLiveClient {
             let frameToSend = inputData;
             let preBufferToSend = null;
             if (!isEchoProtected) {
-              const speechThreshold = Math.max(0.020, Math.min(0.032, this._noiseFloorRms * 2.35));
-              const strongOnsetThreshold = Math.max(0.031, speechThreshold * 1.45);
+              const speechThreshold = Math.max(0.024, Math.min(0.036, this._noiseFloorRms * 2.5));
+              const strongOnsetThreshold = Math.max(0.038, speechThreshold * 1.5);
               if (rms >= strongOnsetThreshold) {
-                if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
-                  preBufferToSend = this._preSpeechFrame;
+                this._speechAttackStreak = Math.min(3, this._speechAttackStreak + 2);
+                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
+                  if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
+                    preBufferToSend = this._preSpeechFrame;
+                  }
+                  this._preSpeechFrame = null;
+                  this._speechHoldFrames = 6;
+                } else {
+                  this._preSpeechFrame = new Float32Array(inputData);
+                  frameToSend = new Float32Array(inputData.length);
                 }
-                this._preSpeechFrame = null;
-                this._speechAttackStreak = 3;
-                this._speechHoldFrames = 6;
               } else if (rms >= speechThreshold) {
                 this._speechAttackStreak++;
                 if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
