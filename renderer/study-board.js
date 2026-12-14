@@ -215,6 +215,7 @@
       }
     }
     syncCurrentStep(step);
+    if (captionEl) captionEl.textContent = `Grouped ${selectedInkIndices.size + selectedElemIndices.size} items — drag together or Ctrl+Shift+G to ungroup.`;
     redrawInk();
   }
 
@@ -233,6 +234,7 @@
       }
     }
     syncCurrentStep(step);
+    if (captionEl) captionEl.textContent = "Selection ungrouped.";
     redrawInk();
   }
 
@@ -284,7 +286,8 @@
           for (let k = 1; k < pts.length; k++) octx.lineTo(pts[k].x - minX + pad, pts[k].y - minY + pad);
           octx.stroke();
         }
-        const resp = await fetch("/api/board/recognize-ink", {
+        const apiBase = window.location.protocol === "file:" ? "http://127.0.0.1:3000" : "";
+        const resp = await fetch(`${apiBase}/api/board/recognize-ink`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ imageBase64: off.toDataURL("image/png") })
@@ -299,7 +302,7 @@
           smartInkChip.style.display = "inline-flex";
         }
       } catch {}
-    }, 750);
+    }, 550);
   }
 
   function palette() {
@@ -1612,6 +1615,33 @@
         inkCtx.lineTo(path.points[i].x, path.points[i].y);
       }
       inkCtx.stroke();
+      inkCtx.restore();
+    }
+
+    const selBox = steps[currentIndex] ? getSelectionBounds(steps[currentIndex]) : null;
+    if (selBox) {
+      inkCtx.save();
+      inkCtx.strokeStyle = "#38bdf8";
+      inkCtx.fillStyle = "rgba(56, 189, 248, 0.08)";
+      inkCtx.lineWidth = 1.6 / camZoom;
+      inkCtx.setLineDash([6 / camZoom, 4 / camZoom]);
+      const pad = 6;
+      inkCtx.fillRect(selBox.minX - pad, selBox.minY - pad, (selBox.maxX - selBox.minX) + pad * 2, (selBox.maxY - selBox.minY) + pad * 2);
+      inkCtx.strokeRect(selBox.minX - pad, selBox.minY - pad, (selBox.maxX - selBox.minX) + pad * 2, (selBox.maxY - selBox.minY) + pad * 2);
+      inkCtx.restore();
+    }
+    if (marqueeRect) {
+      const rx = Math.min(marqueeRect.x1, marqueeRect.x2);
+      const ry = Math.min(marqueeRect.y1, marqueeRect.y2);
+      const rw = Math.abs(marqueeRect.x2 - marqueeRect.x1);
+      const rh = Math.abs(marqueeRect.y2 - marqueeRect.y1);
+      inkCtx.save();
+      inkCtx.strokeStyle = "#38bdf8";
+      inkCtx.fillStyle = "rgba(56, 189, 248, 0.12)";
+      inkCtx.lineWidth = 1.5 / camZoom;
+      inkCtx.setLineDash([5 / camZoom, 3 / camZoom]);
+      inkCtx.fillRect(rx, ry, rw, rh);
+      inkCtx.strokeRect(rx, ry, rw, rh);
       inkCtx.restore();
     }
   }
