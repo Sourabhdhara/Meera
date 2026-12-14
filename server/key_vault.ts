@@ -212,6 +212,7 @@ interface MultiplexKeyState {
   lastUsedAt: number;
   holders: Set<string>;
   recentCallTimestamps: number[]; // sliding 60s window for RPM protection
+  recentTokenEvents: Array<{ ts: number; tokens: number }>; // sliding 60s window for TPM protection
   dayCount: number; // activity count in current 24h PT reset window
   dayWindowId: string; // YYYY-MM-DD in Pacific Time (Gemini RPD reset zone)
   authCooldownUntil: number;
@@ -249,6 +250,7 @@ class GeminiKeyMultiplexer {
         lastUsedAt: 0,
         holders: new Set<string>(),
         recentCallTimestamps: [],
+        recentTokenEvents: [],
         dayCount: 0,
         dayWindowId: todayId,
         authCooldownUntil: 0,
@@ -269,6 +271,16 @@ class GeminiKeyMultiplexer {
       st.recentCallTimestamps.shift();
     }
     return st.recentCallTimestamps.length;
+  }
+
+  private countRecentTpmTokens(st: MultiplexKeyState, now = Date.now()): number {
+    const cutoff = now - 60 * 1000;
+    while (st.recentTokenEvents.length > 0 && st.recentTokenEvents[0].ts < cutoff) {
+      st.recentTokenEvents.shift();
+    }
+    let total = 0;
+    for (const ev of st.recentTokenEvents) total += ev.tokens;
+    return total;
   }
 
   private recordActivity(st: MultiplexKeyState, now = Date.now()): void {
@@ -360,10 +372,17 @@ class GeminiKeyMultiplexer {
 
       const stA = this.getState(a, now);
       const stB = this.getState(b, now);
+      const tpmA = this.countRecentTpmTokens(stA, now);
+      const tpmB = this.countRecentTpmTokens(stB, now);
+      const hotTpmA = tpmA >= 18_000 ? 1 : 0;
+      const hotTpmB = tpmB >= 18_000 ? 1 : 0;
+      if (hotTpmA !== hotTpmB) return hotTpmA - hotTpmB;
+
       const rpmA = this.countRecentRpmCalls(stA, now);
       const rpmB = this.countRecentRpmCalls(stB, now);
       if (rpmA !== rpmB) return rpmA - rpmB;
 
+      if (Math.abs(tpmA - tpmB) >= 2000) return tpmA - tpmB;
       if (stA.dayCount !== stB.dayCount) return stA.dayCount - stB.dayCount;
       return stA.lastUsedAt - stB.lastUsedAt;
     });
@@ -401,10 +420,17 @@ class GeminiKeyMultiplexer {
     };
   }
 
-  reportSuccess(apiKey: string): void {
+  reportSuccess(apiKey: string, tokensUsed = 0): void {
     const clean = String(apiKey || "").trim();
     if (!clean) return;
-    this.getState(clean).lastUsedAt = Date.now();
+    const now = Date.now();
+    const st = this.getState(clean, now);
+    st.lastUsedAt = now;
+    const cleanTokens = Number(tokensUsed);
+    if (Number.isFinite(cleanTokens) && cleanTokens > 0) {
+      st.recentTokenEvents.push({ ts: now, tokens: Math.round(cleanTokens) });
+      if (st.recentTokenEvents.length > 64) st.recentTokenEvents.shift();
+    }
   }
 
   reportError(apiKey: string, model: string | undefined, err: any): { kind: GeminiApiErrorKind; cooldownMs: number } {

@@ -231,62 +231,66 @@ export async function callBenGeminiWithFailover(params: {
   };
 
   const tryLoop = async (respectCooldowns: boolean) => {
-    const orderedKeys = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", respectCooldowns);
     const activeModels = getPreferredModels(respectCooldowns && !params.ctx.generateFn);
-    for (const key of orderedKeys) {
+    const max429PerModelTier = keys.length > 3 ? Math.max(3, Math.ceil(keys.length * 0.6)) : keys.length;
+
+    for (const model of activeModels) {
       if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-      const candidateModels = activeModels.filter(
-        (m) => !unavailableModels.has(m) && (!respectCooldowns || !keyMultiplexer.isInCooldown(key, m))
-      );
-      if (candidateModels.length === 0) continue;
+      if (unavailableModels.has(model)) continue;
 
-      const keyIdx = keys.indexOf(key);
-      const mask = maskApiKey(key);
-      const slotNum = baseSlot + Math.max(0, keyIdx);
-      const releaseLease = keyMultiplexer.acquireSpecificLease("brain3:ben", key);
-      try {
-        for (const model of candidateModels) {
-          if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-          try {
-            const res = await invokeWithTimeout(key, model);
+      const orderedKeysForModel = keyMultiplexer.rankCandidates(keys, model, "brain3:ben", respectCooldowns);
+      if (orderedKeysForModel.length === 0) continue;
 
-            if (!params.ctx.generateFn) markBenModelHealthy(model);
-            keyMultiplexer.reportSuccess(key);
-            if (params.ctx.activeKeyIndex !== keyIdx) {
-              const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
-              if (params.ctx.activeKeyIndex !== undefined) {
-                params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
-                  fromSlot: prevSlot,
-                  toSlot: slotNum,
-                  model,
-                  keyMask: mask
-                });
-              }
-              params.ctx.activeKeyIndex = keyIdx;
-            }
-            return { res, modelUsed: model, keySlotUsed: slotNum };
-          } catch (err: any) {
-            lastErr = err;
-            const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
-            const msg = String(err?.message || err);
-            if (!params.ctx.generateFn) {
-              const demotedNow = recordBenModelFailure(model, kind, msg);
-              if (demotedNow) {
-                params.ctx.logTrace?.("SLOT3_MODEL_DEMOTED", { model, cooldownSec: Math.round(BEN_MODEL_DEMOTE_MS / 1000), reason: msg.slice(0, 120) });
-                console.warn(`[Ben Failover] Demoting unresponsive model ${model} for ${Math.round(BEN_MODEL_DEMOTE_MS / 1000)}s after repeated timeouts/503s.`);
-              }
-            }
-            if (kind === "model_not_found") {
-              unavailableModels.add(model);
-              params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
-                slot: slotNum,
+      let consecutiveQuotaFails = 0;
+      for (const key of orderedKeysForModel) {
+        if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
+        const keyIdx = keys.indexOf(key);
+        const mask = maskApiKey(key);
+        const slotNum = baseSlot + Math.max(0, keyIdx);
+        const releaseLease = keyMultiplexer.acquireSpecificLease("brain3:ben", key);
+        let shouldBreakModelTier = false;
+        let hitQuotaError = false;
+        try {
+          const res = await invokeWithTimeout(key, model);
+          if (!params.ctx.generateFn) markBenModelHealthy(model);
+          const tokensUsed = Number(res?.usageMetadata?.totalTokenCount) || 0;
+          keyMultiplexer.reportSuccess(key, tokensUsed);
+          if (params.ctx.activeKeyIndex !== keyIdx) {
+            const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
+            if (params.ctx.activeKeyIndex !== undefined) {
+              params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
+                fromSlot: prevSlot,
+                toSlot: slotNum,
                 model,
-                reason: kind,
-                keyMask: mask,
-                error: msg.slice(0, 140)
+                keyMask: mask
               });
-              continue;
             }
+            params.ctx.activeKeyIndex = keyIdx;
+          }
+          return { res, modelUsed: model, keySlotUsed: slotNum };
+        } catch (err: any) {
+          lastErr = err;
+          const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
+          const msg = String(err?.message || err);
+          if (!params.ctx.generateFn) {
+            const demotedNow = recordBenModelFailure(model, kind, msg);
+            if (demotedNow) {
+              params.ctx.logTrace?.("SLOT3_MODEL_DEMOTED", { model, cooldownSec: Math.round(BEN_MODEL_DEMOTE_MS / 1000), reason: msg.slice(0, 120) });
+              console.warn(`[Ben Failover] Demoting unresponsive model ${model} for ${Math.round(BEN_MODEL_DEMOTE_MS / 1000)}s after repeated timeouts/503s.`);
+              shouldBreakModelTier = true;
+            }
+          }
+          if (kind === "model_not_found") {
+            unavailableModels.add(model);
+            params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
+              slot: slotNum,
+              model,
+              reason: kind,
+              keyMask: mask,
+              error: msg.slice(0, 140)
+            });
+            shouldBreakModelTier = true;
+          } else {
             params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
               slot: slotNum,
               model,
@@ -295,13 +299,30 @@ export async function callBenGeminiWithFailover(params: {
               keyMask: mask,
               error: msg.slice(0, 140)
             });
-            console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); falling back model/key via multiplexer...`);
-            // If the key itself failed auth, stop trying other models on this key and switch key immediately.
-            if (kind === "auth") break;
+            console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating next healthy key/tier...`);
+            if (kind === "rpm_quota" || kind === "rpd_quota") {
+              hitQuotaError = true;
+              consecutiveQuotaFails++;
+            } else {
+              consecutiveQuotaFails = 0;
+            }
           }
+        } finally {
+          releaseLease();
         }
-      } finally {
-        releaseLease();
+        if (shouldBreakModelTier) break;
+        if (hitQuotaError) {
+          if (consecutiveQuotaFails >= max429PerModelTier) {
+            params.ctx.logTrace?.("SLOT3_429_CIRCUIT_BREAK", {
+              model,
+              consecutiveQuotaFails,
+              totalPoolKeys: keys.length
+            });
+            break;
+          }
+          const abortedGap = await sleepWithAbort(350);
+          if (abortedGap) throw new Error("Ben job cancelled.");
+        }
       }
     }
     return null;
@@ -355,7 +376,8 @@ export async function callBenGeminiWithFailover(params: {
             try {
               const res = await invokeWithTimeout(probeKey, model);
               if (!params.ctx.generateFn) markBenModelHealthy(model);
-              keyMultiplexer.reportSuccess(probeKey);
+              const probeTokens = Number(res?.usageMetadata?.totalTokenCount) || 0;
+              keyMultiplexer.reportSuccess(probeKey, probeTokens);
               if (params.ctx.activeKeyIndex !== keyIdx) {
                 const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
                 if (params.ctx.activeKeyIndex !== undefined) {
@@ -1349,7 +1371,7 @@ export interface Slot3Checkpoint {
  * the latest `keepRecentTurns` full exchanges intact, while shrinking older bloated tool
  * outputs/long texts into brief stubs preserving exact functionCall/functionResponse pairing.
  */
-export function compactBenContents(contents: any[], keepRecentTurns = 6): any[] {
+export function compactBenContents(contents: any[], keepRecentTurns = 3): any[] {
   const tailCount = Math.max(2, keepRecentTurns * 2);
   if (!Array.isArray(contents) || contents.length <= 1 + tailCount) return contents;
   const cutoff = contents.length - tailCount;
@@ -1361,14 +1383,14 @@ export function compactBenContents(contents: any[], keepRecentTurns = 6): any[] 
         const respOut = part.functionResponse.response.output;
         let serialized = "";
         try { serialized = JSON.stringify(respOut); } catch {}
-        if (serialized.length <= 280) return part;
+        if (serialized.length <= 180) return part;
         return {
           functionResponse: {
             name: part.functionResponse.name,
             response: {
               output: {
                 compacted: true,
-                summary: serialized.slice(0, 180) + "... [earlier tool output compacted to save TPM tokens]"
+                summary: serialized.slice(0, 120) + "... [earlier tool output compacted to save TPM tokens]"
               }
             }
           }
@@ -1378,8 +1400,8 @@ export function compactBenContents(contents: any[], keepRecentTurns = 6): any[] 
         let mutated = false;
         const compactArgs: Record<string, any> = {};
         for (const [k, v] of Object.entries(part.functionCall.args)) {
-          if (typeof v === "string" && v.length > 500) {
-            compactArgs[k] = v.slice(0, 200) + "... [compacted]";
+          if (typeof v === "string" && v.length > 260) {
+            compactArgs[k] = v.slice(0, 140) + "... [compacted]";
             mutated = true;
           } else {
             compactArgs[k] = v;
@@ -1387,8 +1409,8 @@ export function compactBenContents(contents: any[], keepRecentTurns = 6): any[] 
         }
         return mutated ? { ...part, functionCall: { ...part.functionCall, args: compactArgs } } : part;
       }
-      if (typeof part.text === "string" && part.text.length > 500) {
-        return { ...part, text: part.text.slice(0, 280) + "... [compacted]" };
+      if (typeof part.text === "string" && part.text.length > 240) {
+        return { ...part, text: part.text.slice(0, 160) + "... [compacted]" };
       }
       return part;
     });
@@ -2936,7 +2958,11 @@ async function runSlot3JobInternal(
             error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead."
           };
         } else {
-          output = await executeDesktopTool(tName, tArgs);
+          const safeToolArgs =
+            tName === "read_file" && tArgs.end_line === undefined
+              ? { ...tArgs, max_chars: Math.min(Number(tArgs.max_chars) || 7500, 7500) }
+              : tArgs;
+          output = await executeDesktopTool(tName, safeToolArgs);
           if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && tArgs.path && !output?.error) {
             filesTouched.add(String(tArgs.path));
           }
@@ -2951,13 +2977,13 @@ async function runSlot3JobInternal(
     // Safety cap on oversized tool outputs to prevent single-turn TPM spikes in Gemini contents[].
     try {
       const serialized = JSON.stringify(output);
-      if (serialized && serialized.length > 26000) {
-        if (output && typeof output === "object" && typeof output.result === "string" && output.result.length > 22000) {
-          output = { ...output, result: output.result.slice(0, 22000) + "\n...[output truncated for TPM safety]", truncated: true };
-        } else if (output && typeof output === "object" && Array.isArray(output.matches) && output.matches.length > 25) {
-          output = { ...output, matches: output.matches.slice(0, 25), truncated: true };
+      if (serialized && serialized.length > 14000) {
+        if (output && typeof output === "object" && typeof output.result === "string" && output.result.length > 11000) {
+          output = { ...output, result: output.result.slice(0, 11000) + "\n...[output truncated for TPM safety]", truncated: true };
+        } else if (output && typeof output === "object" && Array.isArray(output.matches) && output.matches.length > 20) {
+          output = { ...output, matches: output.matches.slice(0, 20), truncated: true };
         } else {
-          output = { ok: output?.ok ?? true, truncated: true, preview: serialized.slice(0, 22000) };
+          output = { ok: output?.ok ?? true, truncated: true, preview: serialized.slice(0, 11000) };
         }
       }
     } catch {}
@@ -3017,7 +3043,7 @@ async function runSlot3JobInternal(
       }
     }
 
-    const requestContents = compactBenContents(contents, 6);
+    const requestContents = compactBenContents(contents, 3);
     const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, requestContents, systemInstruction, tools);
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
       await cleanupActiveBenResources();
