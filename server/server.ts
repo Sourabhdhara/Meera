@@ -932,136 +932,147 @@ async function startServer() {
     if (!newCoords) return raw;
     return [`${origKind} ${newCoords}`, ...parts.slice(1)].join("|");
   };
+  const computeBandObstacleMinX = (
+    x: number,
+    y1: number,
+    y2: number,
+    shapeBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number; solid: boolean }>
+  ): number => {
+    if (x > 240) return Infinity;
+    let minObsX = Infinity;
+    for (const s of shapeBoxes) {
+      if (s.x1 >= x + 160 && s.x1 >= 320 && s.y2 >= y1 - 16 && s.y1 <= y2 + 24) {
+        if (s.x1 < minObsX) minObsX = s.x1;
+      }
+    }
+    return minObsX;
+  };
   const autoLayoutSceneElements = (elems: any[]): any[] => {
     if (!Array.isArray(elems) || elems.length === 0) return elems;
-    const shapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "line", "arrow", "curve", "poly", "polygon", "polyline"]);
-    const firstShapeIdx = elems.findIndex((raw) => {
-      const p = parseStudyBoardElem(raw);
-      return Boolean(p && shapeKinds.has(p.kind));
-    });
+    const solidShapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "poly", "polygon"]);
+    const allShapeKinds = new Set([...solidShapeKinds, "line", "arrow", "curve", "polyline"]);
     const out = [...elems];
-    // 1. Align top heading cleanly to left margin when body prose starts on left and heading was wrongly placed at x>=260
-    const proseLimit = firstShapeIdx >= 0 ? firstShapeIdx : out.length;
-    const preTexts: Array<{ idx: number; x: number; y: number; sz: number }> = [];
-    for (let i = 0; i < proseLimit; i++) {
+
+    // Align centered top heading cleanly to left margin when body starts on left
+    const topTexts: Array<{ idx: number; x: number; y: number; sz: number }> = [];
+    for (let i = 0; i < out.length; i++) {
       const p = parseStudyBoardElem(out[i]);
       if (p && (p.kind === "text" || p.kind === "label")) {
-        preTexts.push({ idx: i, x: p.nums[0] ?? 40, y: p.nums[1] ?? 40, sz: parseFloat(p.parts[2] || "") || 16 });
+        topTexts.push({ idx: i, x: p.nums[0] ?? 40, y: p.nums[1] ?? 40, sz: parseFloat(p.parts[2] || "") || 16 });
       }
     }
-    if (preTexts.length >= 2 && preTexts[0].y <= 70 && preTexts[0].sz >= 22 && preTexts[0].x >= 260) {
-      const bodyMinX = Math.min(...preTexts.slice(1).map((t) => t.x));
+    if (topTexts.length >= 2 && topTexts[0].y <= 70 && topTexts[0].sz >= 22 && topTexts[0].x >= 260) {
+      const bodyMinX = Math.min(...topTexts.slice(1, 4).map((t) => t.x));
       if (bodyMinX <= 120) {
-        const hp = parseStudyBoardElem(out[preTexts[0].idx]);
+        const hp = parseStudyBoardElem(out[topTexts[0].idx]);
         if (hp && hp.nums.length >= 2) {
-          const nx = Math.min(48, Math.max(28, Math.round(bodyMinX)));
           const next = [...hp.nums];
-          next[0] = nx;
-          out[preTexts[0].idx] = [`${hp.origKind} ${next.join(",")}`, ...hp.parts.slice(1)].join("|");
+          next[0] = Math.min(48, Math.max(28, Math.round(bodyMinX)));
+          out[topTexts[0].idx] = [`${hp.origKind} ${next.join(",")}`, ...hp.parts.slice(1)].join("|");
         }
       }
     }
-    // Compute raw shape horizontal span first so left-column prose can wrap cleanly beside right-column diagrams
-    let rawShapeMinX = Infinity;
-    if (firstShapeIdx >= 0) {
-      for (let i = firstShapeIdx; i < out.length; i++) {
-        const sp = parseStudyBoardElem(out[i]);
-        if (!sp || !shapeKinds.has(sp.kind)) continue;
-        const n = sp.nums;
-        let sx1 = Infinity;
-        if (sp.kind === "rect" || sp.kind === "box") sx1 = n[0] ?? 100;
-        else if (sp.kind === "circle") sx1 = (n[0] ?? 450) - (n[2] ?? 30);
-        else if (sp.kind === "ellipse" || sp.kind === "oval") sx1 = (n[0] ?? 450) - (n[2] ?? 80);
-        else if (sp.kind === "diamond") sx1 = (n[0] ?? 450) - (n[2] ?? 120) / 2;
-        else if (sp.kind === "line" || sp.kind === "arrow") sx1 = Math.min(n[0] ?? 100, n[2] ?? 300);
-        else if (sp.kind === "curve") sx1 = Math.min(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
-        else if (sp.kind === "poly" || sp.kind === "polygon" || sp.kind === "polyline") {
-          const prs = sp.coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2);
-          if (prs.length >= 2) sx1 = Math.min(...prs.map((pt) => pt[0]));
-        }
-        if (Number.isFinite(sx1) && sx1 < rawShapeMinX) rawShapeMinX = sx1;
+
+    const shapeBoxMap = new Map<number, { idx: number; x1: number; y1: number; x2: number; y2: number; solid: boolean }>();
+    for (let i = 0; i < out.length; i++) {
+      const b = getStudyBoardElemBox(out[i]);
+      if (b && allShapeKinds.has(b.kind)) {
+        shapeBoxMap.set(i, { idx: i, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, solid: solidShapeKinds.has(b.kind) });
       }
     }
-    const useLeftColumnWrap = Number.isFinite(rawShapeMinX) && rawShapeMinX >= 440;
-    // 2. Cascade multi-line wrapped pre-shape prose text boxes cleanly so text lines never overlap each other
-    const proseBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number }> = [];
-    for (let i = 0; i < proseLimit; i++) {
+    const allShapesList = () => Array.from(shapeBoxMap.values());
+    const committedTexts: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number }> = [];
+    const committedSolidShapes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number }> = [];
+
+    for (let i = 0; i < out.length; i++) {
+      const sbStart = shapeBoxMap.get(i);
+      if (sbStart) {
+        let clusterEnd = i;
+        while (clusterEnd + 1 < out.length && shapeBoxMap.has(clusterEnd + 1)) {
+          clusterEnd++;
+        }
+        let sx1 = Infinity, sy1 = Infinity, sx2 = -Infinity, sy2 = -Infinity;
+        const clusterBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number; solid: boolean }> = [];
+        for (let k = i; k <= clusterEnd; k++) {
+          const sb = shapeBoxMap.get(k)!;
+          clusterBoxes.push(sb);
+          if (sb.x1 < sx1) sx1 = sb.x1;
+          if (sb.y1 < sy1) sy1 = sb.y1;
+          if (sb.x2 > sx2) sx2 = sb.x2;
+          if (sb.y2 > sy2) sy2 = sb.y2;
+        }
+        if (Number.isFinite(sy1)) {
+          let maxOverlapY2 = -Infinity;
+          for (const tb of committedTexts) {
+            const contained = clusterBoxes.some((s) => s.solid && tb.x1 >= s.x1 - 6 && tb.x2 <= s.x2 + 6 && tb.y1 >= s.y1 - 6 && tb.y2 <= s.y2 + 6);
+            if (contained) continue;
+            if (tb.x1 <= sx2 + 14 && tb.x2 >= sx1 - 14 && tb.y1 < sy2 + 10 && tb.y2 > sy1 - 12 && tb.y2 > maxOverlapY2) {
+              maxOverlapY2 = tb.y2;
+            }
+          }
+          if (Number.isFinite(maxOverlapY2) && maxOverlapY2 + 18 > sy1) {
+            const dy = Math.ceil(maxOverlapY2 + 18 - sy1);
+            for (let k = i; k <= clusterEnd; k++) {
+              out[k] = shiftStudyBoardElemY(out[k], dy);
+              const sb = shapeBoxMap.get(k)!;
+              sb.y1 += dy;
+              sb.y2 += dy;
+            }
+          }
+          for (let k = i; k <= clusterEnd; k++) {
+            const sb = shapeBoxMap.get(k)!;
+            if (sb.solid) committedSolidShapes.push({ idx: k, x1: sb.x1, y1: sb.y1, x2: sb.x2, y2: sb.y2 });
+          }
+        }
+        i = clusterEnd;
+        continue;
+      }
+
       const p = parseStudyBoardElem(out[i]);
       if (!p || (p.kind !== "text" && p.kind !== "label")) continue;
       const x = p.nums[0] ?? 48;
-      let y = p.nums[1] ?? 40;
+      const origY = p.nums[1] ?? 40;
+      let y = origY;
       const label = p.parts[1] || "";
       const sz = parseFloat(p.parts[2] || "") || 16;
-      const maxW = useLeftColumnWrap && x <= 140 && y > 68
-        ? Math.max(220, rawShapeMinX - x - 28)
-        : Math.max(220, 900 - x - 28);
-      let tb = measureServerTextBox(x, y, label, sz, maxW);
-      let conflictY2 = -Infinity;
-      for (const prevBox of proseBoxes) {
-        const horizOverlap = tb.x1 <= prevBox.x2 + 16 && tb.x2 >= prevBox.x1 - 16;
-        if (horizOverlap && tb.y1 < prevBox.y2 + 10 && tb.y2 > prevBox.y1 - 4 && prevBox.y2 > conflictY2) {
-          conflictY2 = prevBox.y2;
+      const fullMaxW = Math.max(200, 900 - x - 28);
+      const shapesSnapshot = allShapesList();
+      const measureAt = (curY: number) => {
+        let tb = measureServerTextBox(x, curY, label, sz, fullMaxW);
+        for (let pass = 0; pass < 2; pass++) {
+          const barrierX = computeBandObstacleMinX(x, tb.y1, tb.y2, shapesSnapshot);
+          const colMaxW = Number.isFinite(barrierX) ? Math.max(160, barrierX - x - 24) : fullMaxW;
+          tb = measureServerTextBox(x, curY, label, sz, colMaxW);
         }
-      }
-      if (Number.isFinite(conflictY2)) {
-        const dy = Math.round(conflictY2 + 12 - y);
-        if (dy > 0) {
-          y += dy;
-          out[i] = shiftStudyBoardElemY(out[i], dy);
-          tb = measureServerTextBox(x, y, label, sz, maxW);
-        }
-      }
-      proseBoxes.push({ idx: i, ...tb });
-    }
-    // 3. Push diagram shape group cleanly below any horizontally-overlapping prose block above/near it
-    if (firstShapeIdx >= 0 && proseBoxes.length > 0) {
-      let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity;
-      for (let i = firstShapeIdx; i < out.length; i++) {
-        const b = getStudyBoardElemBox(out[i]);
-        if (!b || !shapeKinds.has(b.kind)) continue;
-        if (b.x1 < sMinX) sMinX = b.x1;
-        if (b.x2 > sMaxX) sMaxX = b.x2;
-        if (b.y1 < sMinY) sMinY = b.y1;
-      }
-      if (Number.isFinite(sMinY)) {
-        let maxProseOverlapY2 = -Infinity;
-        for (const tb of proseBoxes) {
-          const horizOverlap = tb.x1 <= sMaxX + 24 && tb.x2 >= sMinX - 24;
-          if (horizOverlap && tb.y1 <= sMinY + 95 && tb.y2 > maxProseOverlapY2) {
-            maxProseOverlapY2 = tb.y2;
+        return tb;
+      };
+
+      let tb = measureAt(y);
+      for (let pass = 0; pass < 4; pass++) {
+        let pushY = -Infinity;
+        for (const prev of committedTexts) {
+          if (tb.x1 <= prev.x2 + 12 && tb.x2 >= prev.x1 - 12 && tb.y1 < prev.y2 + 8 && tb.y2 > prev.y1 - 4 && prev.y2 + 10 > pushY) {
+            pushY = prev.y2 + 10;
           }
         }
-        if (Number.isFinite(maxProseOverlapY2) && maxProseOverlapY2 + 24 > sMinY) {
-          const dy = Math.ceil(maxProseOverlapY2 + 24 - sMinY);
-          for (let i = firstShapeIdx; i < out.length; i++) {
-            out[i] = shiftStudyBoardElemY(out[i], dy);
+        for (const shp of committedSolidShapes) {
+          const inside = tb.x1 >= shp.x1 - 6 && tb.x2 <= shp.x2 + 6 && tb.y1 >= shp.y1 - 6 && tb.y2 <= shp.y2 + 6;
+          if (!inside && tb.x1 <= shp.x2 + 10 && tb.x2 >= shp.x1 - 10 && tb.y1 < shp.y2 + 8 && tb.y2 > shp.y1 - 6 && shp.y2 + 12 > pushY) {
+            pushY = shp.y2 + 12;
           }
+        }
+        if (Number.isFinite(pushY) && pushY > y) {
+          y = Math.round(pushY);
+          tb = measureAt(y);
+        } else {
+          break;
         }
       }
-    }
-    // 4. Also resolve collisions among post-shape text elements (e.g. multi-section labels)
-    if (firstShapeIdx >= 0) {
-      const seenTexts: Array<{ x1: number; y1: number; x2: number; y2: number }> = proseBoxes.map(({ x1, y1, x2, y2 }) => ({ x1, y1, x2, y2 }));
-      for (let i = firstShapeIdx; i < out.length; i++) {
-        const b = getStudyBoardElemBox(out[i]);
-        if (!b || (b.kind !== "text" && b.kind !== "label")) continue;
-        let maxCollY2 = -Infinity;
-        for (const st of seenTexts) {
-          if (b.x1 <= st.x2 + 12 && b.x2 >= st.x1 - 12 && b.y1 < st.y2 + 8 && b.y2 > st.y1 - 4 && st.y2 > maxCollY2) {
-            maxCollY2 = st.y2;
-          }
-        }
-        if (Number.isFinite(maxCollY2)) {
-          const dy = Math.round(maxCollY2 + 10 - b.y1);
-          if (dy > 0) {
-            out[i] = shiftStudyBoardElemY(out[i], dy);
-            const moved = getStudyBoardElemBox(out[i]);
-            if (moved) seenTexts.push({ x1: moved.x1, y1: moved.y1, x2: moved.x2, y2: moved.y2 });
-            continue;
-          }
-        }
-        seenTexts.push({ x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 });
+      const dy = Math.round(y - origY);
+      if (dy > 0) {
+        out[i] = shiftStudyBoardElemY(out[i], dy);
       }
+      committedTexts.push({ idx: i, ...tb });
     }
     return out;
   };
@@ -1074,8 +1085,29 @@ async function startServer() {
       const h = cx < 300 ? "left" : (cx < 600 ? "center" : "right");
       return `${v}-${h}`;
     };
+    const solidShapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "poly", "polygon"]);
+    const allShapeKinds = new Set([...solidShapeKinds, "line", "arrow", "curve", "polyline"]);
+    const rawShapeBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number; solid: boolean }> = [];
     elems.forEach((raw: any, idx: number) => {
       const b = getStudyBoardElemBox(raw);
+      if (b && allShapeKinds.has(b.kind)) {
+        rawShapeBoxes.push({ idx, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, solid: solidShapeKinds.has(b.kind) });
+      }
+    });
+    elems.forEach((raw: any, idx: number) => {
+      const p = parseStudyBoardElem(raw);
+      let b = getStudyBoardElemBox(raw);
+      if (b && p && (p.kind === "text" || p.kind === "label")) {
+        const bx = p.nums[0] ?? 100;
+        const by = p.nums[1] ?? 100;
+        const fullW = Math.max(200, 900 - bx - 28);
+        let curBox = getStudyBoardElemBox(raw, fullW)!;
+        const barrierX = computeBandObstacleMinX(bx, by, curBox.y2, rawShapeBoxes);
+        if (Number.isFinite(barrierX)) {
+          curBox = getStudyBoardElemBox(raw, Math.max(160, barrierX - bx - 24))!;
+        }
+        b = curBox;
+      }
       if (!b) return;
       const cx = (b.x1 + b.x2) / 2, cy = (b.y1 + b.y2) / 2;
       const box = { idx, kind: b.kind, label: b.label.slice(0, 48), hasInnerLabel: b.hasInnerLabel, x1: Math.round(b.x1), y1: Math.round(b.y1), x2: Math.round(b.x2), y2: Math.round(b.y2), region: toRegion(cx, cy) };

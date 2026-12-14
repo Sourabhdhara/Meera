@@ -1283,11 +1283,10 @@
     const elems = Array.isArray(step.elements) ? step.elements : [];
     if (elems.length === 0) return;
     const layout = computeSceneLayoutInfo(step);
-    const { fitScale, ox, oy, worldW, firstShapeIdx, diagramShiftY } = layout;
+    const { fitScale, ox, oy, shapeShiftY, textPlans } = layout;
     const tx = (x) => ox + (Number(x) || 0) * fitScale;
-    const ty = (y, idx = -1) => oy + ((Number(y) || 0) + (firstShapeIdx >= 0 && idx >= firstShapeIdx ? diagramShiftY : 0)) * fitScale;
+    const ty = (y, idx = -1) => oy + ((Number(y) || 0) + (idx >= 0 && shapeShiftY ? (shapeShiftY[idx] || 0) : 0)) * fitScale;
     const ts = (v) => (Number(v) || 0) * fitScale;
-    const placedTextBoxes = [];
 
     elems.forEach((raw, idx) => {
       const spec = parsePrimitiveSpec(raw);
@@ -1480,44 +1479,23 @@
           }
         }
       } else if (kind === "text" || kind === "label") {
-        const rawX = spec.x ?? nums[0] ?? 100;
-        const x = tx(rawX);
-        let y = ty(spec.y ?? nums[1] ?? 100, idx);
-        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
+        const plan = textPlans && textPlans[idx];
         const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
-        const fontScale = notesFontPx / 17;
-        const sz = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
         const col = resolveSceneColor(spec.color ?? (Number.isFinite(rawSz) ? spec.p3 : spec.p2), pal, pal.stroke);
         const align = String(spec.align || "left");
         const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
-        const isProse = !isUserPlaced && (firstShapeIdx < 0 || idx < firstShapeIdx);
+        const x = plan ? tx(plan.x) : tx(spec.x ?? nums[0] ?? 100);
+        const y = plan ? (oy + plan.y * fitScale) : ty(spec.y ?? nums[1] ?? 100, idx);
+        const sz = plan ? plan.szScaled : Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * (notesFontPx / 17)));
+        const lines = plan ? plan.lines : String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n").split(/\r?\n/);
+        const lineH = plan ? plan.lineHScaled : Math.round(sz * 1.35);
         ctx.font = `600 ${sz}px ${elemFont}`;
-        const lineH = Math.round(sz * 1.35);
-        const maxWrapW = (layout.leftColMaxW && isProse && rawX <= 140 && (Number(spec.y ?? nums[1] ?? 100)) > 68)
-          ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
-          : Math.max(220 * fitScale, (isUserPlaced ? W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
-        const lines = wrapLines(ctx, content, maxWrapW);
-        const textRightX = x + Math.min(maxWrapW, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
-        const textH = Math.max(1, lines.length) * lineH;
-        if (!isUserPlaced) {
-          let maxCollY = -Infinity;
-          for (const pt of placedTextBoxes) {
-            if (x <= pt.rightX + 12 && textRightX >= pt.x - 12 && y < pt.bottomY + 8 && y + textH > pt.y - 4 && pt.bottomY > maxCollY) {
-              maxCollY = pt.bottomY;
-            }
-          }
-          if (Number.isFinite(maxCollY)) y = maxCollY + 10 * fitScale;
-        }
         ctx.fillStyle = col;
         ctx.textAlign = align === "center" || align === "right" ? align : "left";
         ctx.textBaseline = "top";
         lines.forEach((ln, li) => {
           ctx.fillText(ln, x, y + li * lineH);
         });
-        if (!isUserPlaced) {
-          placedTextBoxes.push({ x, y, rightX: textRightX, bottomY: y + textH });
-        }
       }
     });
   }
@@ -2259,144 +2237,202 @@
     const dpr = window.devicePixelRatio || 1;
     const W = diagramCanvas.width / dpr || 900;
     const H = diagramCanvas.height / dpr || 560;
-    const elems = Array.isArray(step && step.elements) ? step.elements : [];
-    const shapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "line", "arrow", "curve", "poly", "polygon", "polyline"]);
-    const firstShapeIdx = elems.findIndex((raw) => {
-      const sp = parsePrimitiveSpec(raw);
-      return shapeKinds.has(String(sp.type || sp.kind || "").toLowerCase());
-    });
-    const proseLimit = firstShapeIdx >= 0 ? firstShapeIdx : elems.length;
-    const fontScale = notesFontPx / 17;
-    let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity, sMaxY = -Infinity;
-    if (firstShapeIdx >= 0) {
-      for (let i = firstShapeIdx; i < elems.length; i++) {
-        const spec = parsePrimitiveSpec(elems[i]);
-        const kind = String(spec.type || spec.kind || "").toLowerCase();
-        const nums = spec.nums || [];
-        let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
-        if (kind === "rect" || kind === "box") {
-          x1 = Number(spec.x ?? nums[0] ?? 100); y1 = Number(spec.y ?? nums[1] ?? 100);
-          x2 = x1 + Number(spec.w ?? spec.width ?? nums[2] ?? 120); y2 = y1 + Number(spec.h ?? spec.height ?? nums[3] ?? 60);
-        } else if (kind === "circle") {
-          const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 280), r = Number(spec.r ?? nums[2] ?? 45);
-          x1 = cx - r; x2 = cx + r; y1 = cy - r; y2 = cy + r;
-        } else if (kind === "ellipse" || kind === "oval") {
-          const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 280), rx = Number(spec.rx ?? nums[2] ?? 80), ry = Number(spec.ry ?? nums[3] ?? 50);
-          x1 = cx - rx; x2 = cx + rx; y1 = cy - ry; y2 = cy + ry;
-        } else if (kind === "diamond") {
-          const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 260), w = Number(spec.w ?? nums[2] ?? 120), h = Number(spec.h ?? nums[3] ?? 70);
-          x1 = cx - w / 2; x2 = cx + w / 2; y1 = cy - h / 2; y2 = cy + h / 2;
-        } else if (kind === "line" || kind === "arrow") {
-          const ax = Number(spec.x1 ?? nums[0] ?? 100), ay = Number(spec.y1 ?? nums[1] ?? 100), bx = Number(spec.x2 ?? nums[2] ?? 300), by = Number(spec.y2 ?? nums[3] ?? 100);
-          x1 = Math.min(ax, bx); x2 = Math.max(ax, bx); y1 = Math.min(ay, by); y2 = Math.max(ay, by);
-        } else if (kind === "curve") {
-          const ax = Number(spec.x1 ?? nums[0] ?? 100), ay = Number(spec.y1 ?? nums[1] ?? 260), cx = Number(spec.cx ?? nums[2] ?? 260), cy = Number(spec.cy ?? nums[3] ?? 120), bx = Number(spec.x2 ?? nums[4] ?? 420), by = Number(spec.y2 ?? nums[5] ?? 260);
-          x1 = Math.min(ax, cx, bx); x2 = Math.max(ax, cx, bx); y1 = Math.min(ay, cy, by); y2 = Math.max(ay, cy, by);
-        } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
-          const prs = Array.isArray(spec.points)
-            ? spec.points.map((pt) => [Number(pt[0] ?? pt.x), Number(pt[1] ?? pt.y)])
-            : String(spec.coordStr || "").split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((p) => p.length >= 2);
-          if (prs.length >= 2) {
-            x1 = Math.min(...prs.map((p) => p[0])); x2 = Math.max(...prs.map((p) => p[0]));
-            y1 = Math.min(...prs.map((p) => p[1])); y2 = Math.max(...prs.map((p) => p[1]));
-          } else continue;
-        } else continue;
-        if (x1 < sMinX) sMinX = x1;
-        if (x2 > sMaxX) sMaxX = x2;
-        if (y1 < sMinY) sMinY = y1;
-        if (y2 > sMaxY) sMaxY = y2;
-      }
-    }
-    const leftColMaxW = Number.isFinite(sMinX) && sMinX >= 440 ? sMinX - 28 : 0;
-    const proseBoxes = [];
-    let lastText = null;
-    let maxWorldX = 900;
-    let maxWorldY = 560;
-    for (let i = 0; i < proseLimit; i++) {
-      const spec = parsePrimitiveSpec(elems[i]);
-      const kind = String(spec.type || spec.kind || "").toLowerCase();
-      if (kind !== "text" && kind !== "label") continue;
-      const nums = spec.nums || [];
-      const x = Number(spec.x ?? nums[0] ?? 100);
-      const rawY = Number(spec.y ?? nums[1] ?? 100);
-      let y = rawY;
-      const content = String(spec.text ?? spec.content ?? spec.p1 ?? "");
-      const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
-      const sz = Math.max(12, (Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fontScale);
-      const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-      const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(elems[i]);
-      if (!isUserPlaced && lastText && Math.abs(x - lastText.x1) < 100 && y < lastText.y2 + 6) {
-        y = lastText.y2 + 8;
-      }
-      ctx.font = `600 ${Math.round(sz)}px ${elemFont}`;
-      const maxWrapW = leftColMaxW && x <= 140 && rawY > 68 ? Math.max(220, leftColMaxW - x) : Math.max(220, 900 - x - 24);
-      const lines = wrapLines(ctx, content, maxWrapW);
-      const lineH = Math.round(sz * 1.35);
-      const bottomY = y + Math.max(1, lines.length) * lineH;
-      const rightX = x + Math.min(maxWrapW, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
-      const box = { x1: x, y1: y, x2: rightX, y2: bottomY };
-      proseBoxes.push(box);
-      lastText = box;
-      if (rightX + 24 > maxWorldX) maxWorldX = rightX + 24;
-      if (bottomY + 24 > maxWorldY) maxWorldY = bottomY + 24;
-    }
-    let diagramShiftY = 0;
-    if (firstShapeIdx >= 0 && Number.isFinite(sMinY)) {
-      let maxOverlapBottom = -Infinity;
-      for (const tb of proseBoxes) {
-        if (tb.x1 <= sMaxX + 24 && tb.x2 >= sMinX - 24 && tb.y1 <= sMinY + 95 && tb.y2 > maxOverlapBottom) {
-          maxOverlapBottom = tb.y2;
-        }
-      }
-      if (Number.isFinite(maxOverlapBottom) && maxOverlapBottom + 20 > sMinY) {
-        diagramShiftY = Math.ceil(maxOverlapBottom + 20 - sMinY);
-      }
-      if (sMaxX + 24 > maxWorldX) maxWorldX = sMaxX + 24;
-      if (sMaxY + diagramShiftY + 24 > maxWorldY) maxWorldY = sMaxY + diagramShiftY + 24;
-      // Measure post-shape text/label elements (with collision cascade) so right-column/bottom notes also expand bounds
-      const placedTextBoxes = proseBoxes.map((b) => ({ x1: b.x1, y1: b.y1, rightX: b.x2, bottomY: b.y2 }));
-      for (let i = firstShapeIdx; i < elems.length; i++) {
-        const spec = parsePrimitiveSpec(elems[i]);
-        const kind = String(spec.type || spec.kind || "").toLowerCase();
-        if (kind !== "text" && kind !== "label") continue;
-        const nums = spec.nums || [];
-        const x = Number(spec.x ?? nums[0] ?? 100);
-        const rawY = Number(spec.y ?? nums[1] ?? 100);
-        let y = rawY + diagramShiftY;
-        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
-        const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
-        const sz = Math.max(12, (Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fontScale);
-        const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-        ctx.font = `600 ${Math.round(sz)}px ${elemFont}`;
-        const maxWrapW = leftColMaxW && x <= 140 && rawY > 68 ? Math.max(220, leftColMaxW - x) : Math.max(220, 900 - x - 24);
-        const lines = wrapLines(ctx, content, maxWrapW);
-        const lineH = Math.round(sz * 1.35);
-        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(elems[i]);
-        const textRightX = x + Math.min(maxWrapW, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
-        let textH = Math.max(1, lines.length) * lineH;
-        if (!isUserPlaced && placedTextBoxes.length > 0) {
-          let maxCollY = -Infinity;
-          for (const pt of placedTextBoxes) {
-            if (x <= pt.rightX + 12 && textRightX >= pt.x1 - 12 && y < pt.bottomY + 8 && y + textH > pt.y1 - 4 && pt.bottomY > maxCollY) {
-              maxCollY = pt.bottomY;
-            }
-          }
-          if (Number.isFinite(maxCollY)) y = maxCollY + 10;
-        }
-        const bottomY = y + textH;
-        placedTextBoxes.push({ x1: x, y1: y, rightX: textRightX, bottomY });
-        if (textRightX + 24 > maxWorldX) maxWorldX = textRightX + 24;
-        if (bottomY + 24 > maxWorldY) maxWorldY = bottomY + 24;
-      }
-    }
     const worldW = 900;
     const worldH = 560;
-    const contentW = Math.max(900, Math.ceil(maxWorldX));
-    const contentH = Math.max(560, Math.ceil(maxWorldY));
     const fitScale = Math.min(W / worldW, H / worldH);
     const ox = (W - worldW * fitScale) / 2;
     const oy = (H - worldH * fitScale) / 2;
-    return { W, H, worldW, worldH, contentW, contentH, fitScale, ox, oy, firstShapeIdx, diagramShiftY, leftColMaxW };
+    const elems = Array.isArray(step && step.elements) ? step.elements : [];
+    const solidShapeKinds = new Set(["rect", "box", "circle", "ellipse", "oval", "diamond", "poly", "polygon"]);
+    const allShapeKinds = new Set([...solidShapeKinds, "line", "arrow", "curve", "polyline"]);
+    const fontScale = notesFontPx / 17;
+
+    const getRawShapeBox = (spec, kind) => {
+      const nums = spec.nums || [];
+      let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+      if (kind === "rect" || kind === "box") {
+        x1 = Number(spec.x ?? nums[0] ?? 100); y1 = Number(spec.y ?? nums[1] ?? 100);
+        x2 = x1 + Number(spec.w ?? spec.width ?? nums[2] ?? 120); y2 = y1 + Number(spec.h ?? spec.height ?? nums[3] ?? 60);
+      } else if (kind === "circle") {
+        const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 280), r = Number(spec.r ?? nums[2] ?? 45);
+        x1 = cx - r; x2 = cx + r; y1 = cy - r; y2 = cy + r;
+      } else if (kind === "ellipse" || kind === "oval") {
+        const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 280), rx = Number(spec.rx ?? nums[2] ?? 80), ry = Number(spec.ry ?? nums[3] ?? 50);
+        x1 = cx - rx; x2 = cx + rx; y1 = cy - ry; y2 = cy + ry;
+      } else if (kind === "diamond") {
+        const cx = Number(spec.cx ?? nums[0] ?? 450), cy = Number(spec.cy ?? nums[1] ?? 260), w = Number(spec.w ?? nums[2] ?? 120), h = Number(spec.h ?? nums[3] ?? 70);
+        x1 = cx - w / 2; x2 = cx + w / 2; y1 = cy - h / 2; y2 = cy + h / 2;
+      } else if (kind === "line" || kind === "arrow") {
+        const ax = Number(spec.x1 ?? nums[0] ?? 100), ay = Number(spec.y1 ?? nums[1] ?? 100), bx = Number(spec.x2 ?? nums[2] ?? 300), by = Number(spec.y2 ?? nums[3] ?? 100);
+        x1 = Math.min(ax, bx); x2 = Math.max(ax, bx); y1 = Math.min(ay, by); y2 = Math.max(ay, by);
+      } else if (kind === "curve") {
+        const ax = Number(spec.x1 ?? nums[0] ?? 100), ay = Number(spec.y1 ?? nums[1] ?? 260), cx = Number(spec.cx ?? nums[2] ?? 260), cy = Number(spec.cy ?? nums[3] ?? 120), bx = Number(spec.x2 ?? nums[4] ?? 420), by = Number(spec.y2 ?? nums[5] ?? 260);
+        x1 = Math.min(ax, cx, bx); x2 = Math.max(ax, cx, bx); y1 = Math.min(ay, cy, by); y2 = Math.max(ay, cy, by);
+      } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
+        const prs = Array.isArray(spec.points)
+          ? spec.points.map((pt) => [Number(pt[0] ?? pt.x), Number(pt[1] ?? pt.y)])
+          : String(spec.coordStr || "").split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((p) => p.length >= 2);
+        if (prs.length >= 2) {
+          x1 = Math.min(...prs.map((p) => p[0])); x2 = Math.max(...prs.map((p) => p[0]));
+          y1 = Math.min(...prs.map((p) => p[1])); y2 = Math.max(...prs.map((p) => p[1]));
+        } else return null;
+      } else {
+        return null;
+      }
+      return { x1, y1, x2, y2, solid: solidShapeKinds.has(kind) };
+    };
+
+    const specs = elems.map((raw) => parsePrimitiveSpec(raw));
+    const shapeBoxMap = new Map();
+    for (let i = 0; i < elems.length; i++) {
+      const kind = String(specs[i].type || specs[i].kind || "").toLowerCase();
+      if (!allShapeKinds.has(kind)) continue;
+      const box = getRawShapeBox(specs[i], kind);
+      if (box) shapeBoxMap.set(i, { idx: i, ...box });
+    }
+    const shapeShiftY = {};
+    const textPlans = {};
+    const committedTexts = [];
+    const committedSolidShapes = [];
+    let maxWorldX = 900;
+    let maxWorldY = 560;
+
+    const bandObstacleMinX = (x, y1, y2) => {
+      if (x > 240) return Infinity;
+      let minObs = Infinity;
+      for (const s of shapeBoxMap.values()) {
+        if (s.x1 >= x + 160 && s.x1 >= 320 && s.y2 >= y1 - 16 && s.y1 <= y2 + 24) {
+          if (s.x1 < minObs) minObs = s.x1;
+        }
+      }
+      return minObs;
+    };
+
+    for (let i = 0; i < elems.length; i++) {
+      if (shapeBoxMap.has(i)) {
+        let clusterEnd = i;
+        while (clusterEnd + 1 < elems.length && shapeBoxMap.has(clusterEnd + 1)) clusterEnd++;
+        let sx1 = Infinity, sy1 = Infinity, sx2 = -Infinity, sy2 = -Infinity;
+        const clusterBoxes = [];
+        for (let k = i; k <= clusterEnd; k++) {
+          const sb = shapeBoxMap.get(k);
+          clusterBoxes.push(sb);
+          if (sb.x1 < sx1) sx1 = sb.x1;
+          if (sb.y1 < sy1) sy1 = sb.y1;
+          if (sb.x2 > sx2) sx2 = sb.x2;
+          if (sb.y2 > sy2) sy2 = sb.y2;
+        }
+        let shift = 0;
+        if (Number.isFinite(sy1)) {
+          let maxOverlapY2 = -Infinity;
+          for (const tb of committedTexts) {
+            if (tb.isUserPlaced) continue;
+            const inside = clusterBoxes.some((s) => s.solid && tb.x1 >= s.x1 - 6 && tb.x2 <= s.x2 + 6 && tb.y1 >= s.y1 - 6 && tb.y2 <= s.y2 + 6);
+            if (inside) continue;
+            if (tb.x1 <= sx2 + 14 && tb.x2 >= sx1 - 14 && tb.y1 < sy2 + 10 && tb.y2 > sy1 - 12 && tb.y2 > maxOverlapY2) {
+              maxOverlapY2 = tb.y2;
+            }
+          }
+          if (Number.isFinite(maxOverlapY2) && maxOverlapY2 + 18 > sy1) {
+            shift = Math.ceil(maxOverlapY2 + 18 - sy1);
+          }
+          for (let k = i; k <= clusterEnd; k++) {
+            const sb = shapeBoxMap.get(k);
+            shapeShiftY[k] = shift;
+            sb.y1 += shift;
+            sb.y2 += shift;
+            if (sb.solid) committedSolidShapes.push(sb);
+            if (sb.x2 + 24 > maxWorldX) maxWorldX = sb.x2 + 24;
+            if (sb.y2 + 24 > maxWorldY) maxWorldY = sb.y2 + 24;
+          }
+        }
+        i = clusterEnd;
+        continue;
+      }
+
+      const spec = specs[i];
+      const kind = String(spec.type || spec.kind || "").toLowerCase();
+      if (kind !== "text" && kind !== "label") continue;
+      const nums = spec.nums || [];
+      const rawX = Number(spec.x ?? nums[0] ?? 100);
+      let y = Number(spec.y ?? nums[1] ?? 100);
+      const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
+      const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
+      const szScaled = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
+      const lineHScaled = Math.round(szScaled * 1.35);
+      const lineHWorld = lineHScaled / (fitScale || 1);
+      const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
+      const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(elems[i]);
+      const fullWrapWorld = isUserPlaced
+        ? Math.max(200, (W - (ox + rawX * fitScale) - 24) / (fitScale || 1))
+        : Math.max(200, worldW - rawX - 24);
+
+      const measureTextAt = (curY) => {
+        ctx.font = `600 ${szScaled}px ${elemFont}`;
+        let maxWrapW = fullWrapWorld;
+        let lines = wrapLines(ctx, content, maxWrapW * fitScale);
+        let boxH = Math.max(1, lines.length) * lineHWorld;
+        if (!isUserPlaced) {
+          for (let pass = 0; pass < 2; pass++) {
+            const obsX = bandObstacleMinX(rawX, curY, curY + boxH);
+            maxWrapW = Number.isFinite(obsX) ? Math.max(160, obsX - rawX - 24) : fullWrapWorld;
+            lines = wrapLines(ctx, content, maxWrapW * fitScale);
+            boxH = Math.max(1, lines.length) * lineHWorld;
+          }
+        }
+        const widestPx = Math.min(maxWrapW * fitScale, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
+        const rightX = rawX + widestPx / (fitScale || 1);
+        return { lines, rightX, bottomY: curY + boxH, maxWrapW };
+      };
+
+      let measured = measureTextAt(y);
+      if (!isUserPlaced) {
+        for (let pass = 0; pass < 4; pass++) {
+          let pushY = -Infinity;
+          for (const pt of committedTexts) {
+            if (rawX <= pt.x2 + 12 && measured.rightX >= pt.x1 - 12 && y < pt.bottomY + 8 && measured.bottomY > pt.y1 - 4 && pt.bottomY + 10 > pushY) {
+              pushY = pt.bottomY + 10;
+            }
+          }
+          for (const shp of committedSolidShapes) {
+            const inside = rawX >= shp.x1 - 6 && measured.rightX <= shp.x2 + 6 && y >= shp.y1 - 6 && measured.bottomY <= shp.y2 + 6;
+            if (!inside && rawX <= shp.x2 + 10 && measured.rightX >= shp.x1 - 10 && y < shp.y2 + 8 && measured.bottomY > shp.y1 - 6 && shp.y2 + 12 > pushY) {
+              pushY = shp.y2 + 12;
+            }
+          }
+          if (Number.isFinite(pushY) && pushY > y) {
+            y = pushY;
+            measured = measureTextAt(y);
+          } else {
+            break;
+          }
+        }
+      }
+
+      const plan = {
+        idx: i,
+        x: rawX,
+        y,
+        x1: rawX,
+        y1: y,
+        x2: measured.rightX,
+        y2: measured.bottomY,
+        bottomY: measured.bottomY,
+        lines: measured.lines,
+        szScaled,
+        lineHScaled,
+        lineHWorld,
+        isUserPlaced
+      };
+      textPlans[i] = plan;
+      committedTexts.push(plan);
+      if (plan.x2 + 24 > maxWorldX) maxWorldX = plan.x2 + 24;
+      if (plan.bottomY + 24 > maxWorldY) maxWorldY = plan.bottomY + 24;
+    }
+
+    const contentW = Math.max(900, Math.ceil(maxWorldX));
+    const contentH = Math.max(560, Math.ceil(maxWorldY));
+    return { W, H, worldW, worldH, contentW, contentH, fitScale, ox, oy, shapeShiftY, textPlans };
   }
 
   function getCanvasFitMetrics(step) {
@@ -2409,7 +2445,7 @@
     const fitScale = Math.min(W / 900, H / 560);
     const ox = (W - 900 * fitScale) / 2;
     const oy = (H - 560 * fitScale) / 2;
-    return { W, H, worldW: 900, worldH: 560, contentW: 900, contentH: 560, fitScale, ox, oy, firstShapeIdx: -1, diagramShiftY: 0 };
+    return { W, H, worldW: 900, worldH: 560, contentW: 900, contentH: 560, fitScale, ox, oy, shapeShiftY: {}, textPlans: {} };
   }
 
   function pointToSegDist(px, py, x1, y1, x2, y2) {
@@ -3987,50 +4023,23 @@
   function getSceneElementBoxes(step) {
     if (!step) return [];
     const layout = getCanvasFitMetrics(step);
-    const { worldW, fitScale, ox, oy, firstShapeIdx, diagramShiftY } = layout;
+    const { fitScale, ox, oy, shapeShiftY, textPlans } = layout;
     const tx = (x) => ox + (Number(x) || 0) * fitScale;
-    const ty = (y, idx = -1) => oy + ((Number(y) || 0) + (firstShapeIdx >= 0 && idx >= firstShapeIdx ? diagramShiftY : 0)) * fitScale;
-    const fontScale = notesFontPx / 17;
+    const ty = (y, idx = -1) => oy + ((Number(y) || 0) + (idx >= 0 && shapeShiftY ? (shapeShiftY[idx] || 0) : 0)) * fitScale;
     const out = [];
     const elems = Array.isArray(step.elements) ? step.elements : [];
-    const placedTextBoxes = [];
     for (let elemIdx = 0; elemIdx < elems.length; elemIdx++) {
       const raw = elems[elemIdx];
       const spec = parsePrimitiveSpec(raw);
       const kind = String(spec.type || spec.kind || "").toLowerCase();
       const nums = spec.nums || [];
       if (kind === "text" || kind === "label") {
-        const rawX = Number(spec.x ?? nums[0] ?? 100);
-        const rawY = Number(spec.y ?? nums[1] ?? 100);
-        const x = tx(rawX);
-        let y = ty(rawY, elemIdx);
+        const plan = textPlans && textPlans[elemIdx];
         const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
-        const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
-        const sz = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
-        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
-        const isProse = !isUserPlaced && (firstShapeIdx < 0 || elemIdx < firstShapeIdx);
-        const maxW = (layout.leftColMaxW && isProse && rawX <= 140 && rawY > 68)
-          ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
-          : Math.max(220 * fitScale, (isUserPlaced ? layout.W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
-        const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
-        ctx.save();
-        ctx.font = `600 ${sz}px ${elemFont}`;
-        const wrapped = wrapLines(ctx, content, maxW);
-        const estW = Math.max(80, ...wrapped.map((ln) => measureTextWidth(ctx, ln)));
-        ctx.restore();
-        const estLines = Math.max(1, wrapped.length);
-        const w = Math.min(estW, maxW);
-        const h = estLines * Math.round(sz * 1.45);
-        if (!isUserPlaced) {
-          let maxCollY = -Infinity;
-          for (const pt of placedTextBoxes) {
-            if (x <= pt.rightX + 12 && x + w >= pt.x - 12 && y < pt.bottomY + 8 && y + h > pt.y - 4 && pt.bottomY > maxCollY) {
-              maxCollY = pt.bottomY;
-            }
-          }
-          if (Number.isFinite(maxCollY)) y = maxCollY + 10 * fitScale;
-          placedTextBoxes.push({ x, y, rightX: x + w, bottomY: y + estLines * Math.round(sz * 1.35) });
-        }
+        const x = plan ? tx(plan.x) : tx(spec.x ?? nums[0] ?? 100);
+        const y = plan ? (oy + plan.y * fitScale) : ty(spec.y ?? nums[1] ?? 100, elemIdx);
+        const w = plan ? Math.max(40, (plan.x2 - plan.x1) * fitScale) : 120;
+        const h = plan ? Math.max(18, (plan.bottomY - plan.y1) * fitScale) : 24;
         out.push({ elemIdx, tool: "highlight_shape", kind: "rect", x: x - 8, y: y - 6, w: w + 16, h: h + 12, minX: x - 8, minY: y - 6, maxX: x + w + 8, maxY: y + h + 6, label: content });
       } else if (kind === "rect" || kind === "box") {
         const x = tx(spec.x ?? nums[0] ?? 100);
