@@ -752,9 +752,9 @@
 
     // Chalkboard heading + rough underline (open teacher style, zero closed boxes)
     const heading = String(step.title || "Teacher Notes").trim();
-    const titleSize = Math.min(28, notesFontPx + 5);
+    const titleSize = 24;
     ctx.font = `700 ${titleSize}px ${activeBoardFont}`;
-    ctx.fillStyle = pal.accent;
+    ctx.fillStyle = pal.gold;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
     const titleLines = wrapLines(ctx, heading, cardW).slice(0, 2);
