@@ -42,6 +42,7 @@
   const canvasPaneEl = document.getElementById("canvas-pane");
   const askForm = document.getElementById("ask-form");
   const askInput = document.getElementById("ask-input");
+  const btnLockMode = document.getElementById("btn-lock-mode");
 
   const steps = [];
   const inkPathsPerStep = new Map();
@@ -66,6 +67,7 @@
   let activeTool = "pen";
   let activeColor = "#fbbf24";
   let isDrawingInk = false;
+  let isLocked = false;
   let currentInkPath = null;
   let ws = null;
 
@@ -2194,6 +2196,7 @@
   }
 
   inkCanvas.addEventListener("pointerdown", (ev) => {
+    if (isLocked) return;
     const sp = getScreenPos(ev);
     const wantsPan = activeTool === "pan" || isSpacePressed || ev.button === 1 || ev.button === 2;
     if (wantsPan) {
@@ -2414,6 +2417,17 @@
   });
 
   inkCanvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+
+  btnLockMode.addEventListener("click", () => {
+    isLocked = !isLocked;
+    btnLockMode.innerText = isLocked ? "🔒" : "🔓";
+    btnLockMode.title = isLocked ? "Unlock Board" : "Lock Board";
+    if (isLocked) {
+      inkCanvas.style.pointerEvents = "none";
+    } else {
+      inkCanvas.style.pointerEvents = "auto";
+    }
+  });
 
   document.querySelectorAll(".pen-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
