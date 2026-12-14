@@ -313,9 +313,11 @@ export async function callBenGeminiWithFailover(params: {
   // During sustained 429/TPM backoff, wait quietly for the whole sliding window to drain
   // rather than waking early on 1 key and firing 40 retries.
   const quietPassFloors = [68_000, 78_000, 90_000];
+  let notifiedRealBackoff = false;
   for (let pass = 0; pass < quietPassFloors.length; pass++) {
     if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-    const quietWaitMs = keyMultiplexer.getQuietPoolResetDelayMs(keys, params.models, quietPassFloors[pass]);
+    const activeBackoffModels = getPreferredModels(!params.ctx.generateFn);
+    const quietWaitMs = keyMultiplexer.getQuietPoolResetDelayMs(keys, activeBackoffModels, quietPassFloors[pass]);
     if (quietWaitMs === null) break;
     // On pass 0, if an unrelated key just became eligible (0ms), give a 2s breather;
     // on pass >= 1, a probe ALREADY failed so NEVER skip the full escalating quiet floor!
@@ -324,7 +326,8 @@ export async function callBenGeminiWithFailover(params: {
       : Math.max(quietWaitMs, quietPassFloors[pass]);
     const waitSec = Math.round(waitMs / 1000);
     params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec });
-    if (pass === 0) {
+    if (!notifiedRealBackoff && waitSec >= 10) {
+      notifiedRealBackoff = true;
       try { params.ctx.onBackoffWait?.({ pass: pass + 1, waitSec }); } catch {}
     }
     console.warn(`[Ben Failover] Rate/TPM bucket saturated; quiet sleep ${waitSec}s (pass ${pass + 1}/${quietPassFloors.length}) before gentle probe...`);
@@ -339,7 +342,7 @@ export async function callBenGeminiWithFailover(params: {
     // Gentle 1-key probe first so shared-project TPM buckets don't get slammed by 20 calls at once.
     const probeKey = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", true)[0];
     if (probeKey) {
-      const probeModels = params.models.filter((m) => !unavailableModels.has(m) && !keyMultiplexer.isInCooldown(probeKey, m));
+      const probeModels = getPreferredModels(!params.ctx.generateFn).filter((m) => !unavailableModels.has(m) && !keyMultiplexer.isInCooldown(probeKey, m));
       if (probeModels.length > 0) {
         const keyIdx = keys.indexOf(probeKey);
         const slotNum = baseSlot + Math.max(0, keyIdx);
@@ -351,6 +354,7 @@ export async function callBenGeminiWithFailover(params: {
             if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
             try {
               const res = await invokeWithTimeout(probeKey, model);
+              if (!params.ctx.generateFn) markBenModelHealthy(model);
               keyMultiplexer.reportSuccess(probeKey);
               if (params.ctx.activeKeyIndex !== keyIdx) {
                 const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
