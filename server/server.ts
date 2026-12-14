@@ -47,6 +47,7 @@ import {
   getBenLiveStatusSnapshot,
   getSlot3Job,
   initSlot3JobsOnStartup,
+  injectTeamMessageToSlot3,
   listSlot3Jobs,
   rejectMeeraProposal
 } from "./slot3_engineer";
@@ -67,6 +68,7 @@ import {
   decryptKeyBundle,
   encryptKeyBundle,
   isEncryptedKeyBundle,
+  keyMultiplexer,
   parseRawApiKeyList,
   resolveGeminiKeyPool
 } from "./key_vault";
@@ -114,6 +116,10 @@ console.error = (...args: unknown[]) => {
   originalConsoleError(...args);
   logError(args.map(formatLogArg).join(" ").slice(0, 1000));
 };
+// Prevent uncaught EPIPE crashes when Electron closes stdio pipes on exit/restart.
+process.stdout?.on("error", (err: any) => { if (err.code !== "EPIPE") console.error(err); });
+process.stderr?.on("error", (err: any) => { if (err.code !== "EPIPE") console.error(err); });
+
 process.on("uncaughtException", (err) => {
   logError(`UNCAUGHT_EXCEPTION: ${formatLogArg(err).slice(0, 1000)}`);
 });
@@ -484,11 +490,23 @@ const transcribeAudioFileWithGemini = async (
       return null;
     }
 
-    const { transcript, reason } = await transcribeViaLive(ai, pcm16k);
-    if (transcript) return transcript;
-
-    logError(`WA_VOICE_STT failed (bytes=${audioBuf.length}, pcm=${pcm16k.length}, mime=${cleanMime}): ${reason || "empty transcript"}`);
-    return null;
+    const poolKeys = getGeminiKeyPool()?.keys || [];
+    const lease = poolKeys.length > 0 ? keyMultiplexer.acquireFreeKey("meera:wa_stt", poolKeys, "gemini-3.1-flash-live-preview") : null;
+    try {
+      const sttAi = lease?.key
+        ? new GoogleGenAI({ apiKey: lease.key, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+        : ai;
+      const { transcript, reason } = await transcribeViaLive(sttAi, pcm16k);
+      if (transcript) {
+        if (lease?.key) keyMultiplexer.reportSuccess(lease.key);
+        return transcript;
+      }
+      if (lease?.key && reason) keyMultiplexer.reportError(lease.key, "gemini-3.1-flash-live-preview", reason);
+      logError(`WA_VOICE_STT failed (bytes=${audioBuf.length}, pcm=${pcm16k.length}, mime=${cleanMime}): ${reason || "empty transcript"}`);
+      return null;
+    } finally {
+      lease?.release();
+    }
   } catch (err: any) {
     logError(`WA_VOICE_STT fatal: ${err?.message || err}`);
     return null;
@@ -568,7 +586,22 @@ const synthesizeMeeraVoiceToTempWav = async (
   const cleanText = String(spokenText || "").trim();
   if (!cleanText) throw new Error("Voice note 'text' cannot be empty.");
 
-  const { buf: audioBuf, sampleRate } = await synthesizeViaLiveFallback(ai, cleanText, voiceName);
+  const poolKeys = getGeminiKeyPool()?.keys || [];
+  const lease = poolKeys.length > 0 ? keyMultiplexer.acquireFreeKey("meera:wa_tts", poolKeys, "gemini-3.1-flash-live-preview") : null;
+  let audioRes: { buf: Buffer; sampleRate: number };
+  try {
+    const ttsAi = lease?.key
+      ? new GoogleGenAI({ apiKey: lease.key, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+      : ai;
+    audioRes = await synthesizeViaLiveFallback(ttsAi, cleanText, voiceName);
+    if (lease?.key) keyMultiplexer.reportSuccess(lease.key);
+  } catch (err) {
+    if (lease?.key) keyMultiplexer.reportError(lease.key, "gemini-3.1-flash-live-preview", err);
+    throw err;
+  } finally {
+    lease?.release();
+  }
+  const { buf: audioBuf, sampleRate } = audioRes;
 
   await fs.promises.mkdir(WA_VOICE_SERVER_TMP, { recursive: true });
   const wavPath = path.join(WA_VOICE_SERVER_TMP, `wa_tts_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.wav`);
@@ -1530,7 +1563,14 @@ async function startServer() {
       baseSlotNumber: benPool.baseSlotNumber,
       appRoot,
       getMcpTools: () => dynamicMcpTools,
-      callMcpTool: async (toolName, toolArgs) => mcpManager.callTool(toolName, toolArgs),
+      callMcpTool: async (toolName, toolArgs) => ({ enriched: await mcpManager.call(toolName, toolArgs) }),
+      onTeamMessage: async ({ message }) => {
+        deliverToAnyLiveVoice(
+          `sched_${schedule.id}_team`,
+          `[TEAM_MESSAGE from="Ben" schedule="${schedule.label}"]: ${message}`
+        );
+        return { ok: true, delivered_to: "Meera" };
+      },
       logTrace: (ev, data) => logLiveTrace(ev, { scheduleId: schedule.id, ...(data || {}) }),
       logError: (msg) => logError(msg),
       onFinished: async (doneJob) => {
@@ -1882,6 +1922,7 @@ async function startServer() {
       console.log(
         `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot1 | Brain2=${keyPool.keys.length >= 2 ? "Slot2(isolated)" : "Slot1(shared)"} | Reserve=${reserveApiKeys.length}`
       );
+      keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
 
       clientWs.send(JSON.stringify({ type: "status", status: "connecting_gemini" }));
 
@@ -1899,6 +1940,25 @@ async function startServer() {
       let suppressTrailingInputUntilMs = 0;
       const waIntroducedChats = new Set<string>();
       let waIntroducedChatsHydrated = false;
+      const verifiedYoutubeVideoIds = new Set<string>();
+      const extractYoutubeVideoIds = (raw: string): string[] => {
+        if (!raw) return [];
+        const ids = new Set<string>();
+        const patterns = [
+          /(?:youtube\.com\/(?:watch\?(?:[^&\s"'<>]*&)*v=|embed\/|shorts\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/gi,
+          /"(?:videoId|id)"\s*:\s*"([A-Za-z0-9_-]{11})"/gi
+        ];
+        for (const rx of patterns) {
+          let m: RegExpExecArray | null;
+          while ((m = rx.exec(raw)) !== null) {
+            if (m[1]) ids.add(m[1]);
+          }
+        }
+        return Array.from(ids);
+      };
+      const recordVerifiedYoutubeIdsFromText = (raw: string) => {
+        for (const id of extractYoutubeVideoIds(raw)) verifiedYoutubeVideoIds.add(id);
+      };
       const formatWhatsAppLivePrompt = (kind: "incoming" | "no_response", data: {
         chat_id: string;
         sender: string;
@@ -1914,14 +1974,16 @@ async function startServer() {
         const meta = kind === "incoming"
           ? `group=${Boolean(data.is_group)} | intro_sent=${Boolean(data.intro_sent)}${data.voice_note ? " | voice_note=true" : ""}${data.reactions_note || ""}`
           : "timeout=20s";
-        const voiceCtx = data.recent_voice_context ? ` | recent_user_voice_rules="${data.recent_voice_context}"` : "";
+        const voiceCtx = data.recent_voice_context ? ` | chat_sync_note="${data.recent_voice_context}"` : "";
         return (
           `[${tag}] EXTERNAL_THIRD_PARTY_CONTACT=true (NOT the voice-call user! Never assume '${data.sender}' is the voice user, never call them 'boss'/'बॉस', and never apply their statements or identity onto the voice user) | ` +
           `chat_id="${data.chat_id}" | from="${data.sender}" | chat="${data.chat_name}" | ${meta}${voiceCtx} | message="${data.message}"`
         );
       };
       const recentChatReactions = new Map<string, string[]>();
-      const pendingVoiceEscalations: Array<{ chatId: string; text: string }> = [];
+      const pendingVoiceEscalations: Array<{ chatId: string; text: string; isWaEscalation: boolean }> = [];
+      let lastUserSpeechAt = 0;
+      let voiceEscalationRetryTimer: NodeJS.Timeout | null = null;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
       const sessionStartTimeIso = new Date().toISOString();
@@ -1992,7 +2054,9 @@ async function startServer() {
             if (pendingVoiceEscalations[i].chatId === onlyChatId) pendingVoiceEscalations.splice(i, 1);
           }
         } else {
-          pendingVoiceEscalations.length = 0;
+          for (let i = pendingVoiceEscalations.length - 1; i >= 0; i--) {
+            if (pendingVoiceEscalations[i].isWaEscalation) pendingVoiceEscalations.splice(i, 1);
+          }
         }
         pendingWaEscalation = null;
       };
@@ -2072,10 +2136,33 @@ async function startServer() {
       ]);
 
       const recentWaSentDedup = new Map<string, number>();
+      const chatWaStateMap = new Map<string, { lastInboundAt: number; lastOutboundAt: number; lastOutboundBy: "Meera" | "Qwen"; lastOutboundText: string }>();
+      const qwenSessionRules: string[] = [];
+      const pendingTeamReplyResolvers = new Map<string, (reply: string) => void>();
+      const recordTeamComms = (from: string, to: string, text: string) => {
+        logLiveTrace("TEAM_MESSAGE", { session: sessionEpisodeId, from, to, preview: text.slice(0, 120) });
+      };
+      const isSemanticDuplicateWaReply = (prevText: string, nextText: string): boolean => {
+        const tokenize = (s: string) => new Set(
+          String(s || "")
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}\s]/gu, " ")
+            .split(/\s+/)
+            .filter((w) => w.length >= 2)
+        );
+        const a = tokenize(prevText);
+        const b = tokenize(nextText);
+        if (a.size === 0 || b.size === 0) return false;
+        let overlap = 0;
+        for (const w of b) if (a.has(w)) overlap++;
+        return overlap / Math.min(a.size, b.size) >= 0.55;
+      };
+      let waWorkerRef: WhatsAppIsolatedWorker | null = null;
       const executeMcpToolCore = async (
         actualToolName: string,
         rawArgs: any,
-        onOAuthHint?: (text: string, isErr: boolean) => void
+        onOAuthHint?: (text: string, isErr: boolean) => void,
+        sourceBrain: "Meera" | "Qwen" = "Meera"
       ): Promise<{ enriched: any; isToolError: boolean; isWaOutboundTool: boolean; sentChatId: string }> => {
         const toolMeta = dynamicMcpTools.find((t: any) => t.name === actualToolName);
         const srvId = toolMeta?._mcpServer || actualToolName.split("_")[1];
@@ -2091,6 +2178,24 @@ async function startServer() {
             mcpArgs.message = sanitizeWhatsAppOutboundText(mcpArgs.message);
           }
           if (isWaOutboundTool) {
+            const candidateText = actualToolName === "mcp_whatsapp_whatsapp_send_message"
+              ? String(mcpArgs.message || "")
+              : actualToolName === "mcp_whatsapp_whatsapp_send_voice_note"
+                ? String(mcpArgs.text || "")
+                : "";
+            const ytIds = extractYoutubeVideoIds(candidateText);
+            const unverifiedYtIds = ytIds.filter((id) => !verifiedYoutubeVideoIds.has(id));
+            if (unverifiedYtIds.length > 0) {
+              return {
+                enriched: {
+                  isError: true,
+                  error: `Blocked unverified YouTube video link/ID (${unverifiedYtIds.join(", ")}). Call mcp_youtube_searchVideos(query=...) or play_youtube_video(query=...) first and use ONLY the exact video ID/URL returned by the tool.`
+                },
+                isToolError: true,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
             const targetChat = String(mcpArgs.chat_id || "").trim();
             const bodySig = actualToolName === "mcp_whatsapp_whatsapp_send_message"
               ? String(mcpArgs.message || "").trim().toLowerCase()
@@ -2102,6 +2207,27 @@ async function startServer() {
             if (bodySig && prevSentAt && Date.now() - prevSentAt < 45000) {
               return {
                 enriched: { ok: true, deduplicated: true, skipped: "Duplicate outbound WhatsApp send blocked within 45s." },
+                isToolError: false,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
+            const chatState = targetChat ? chatWaStateMap.get(targetChat) : undefined;
+            if (
+              chatState &&
+              chatState.lastOutboundBy !== sourceBrain &&
+              Date.now() - chatState.lastOutboundAt < 35000 &&
+              chatState.lastOutboundAt >= chatState.lastInboundAt &&
+              candidateText &&
+              (chatState.lastOutboundText.trim().toLowerCase() === bodySig || isSemanticDuplicateWaReply(chatState.lastOutboundText, candidateText))
+            ) {
+              return {
+                enriched: {
+                  ok: true,
+                  deduplicated: true,
+                  already_handled_by: chatState.lastOutboundBy,
+                  note: `${chatState.lastOutboundBy} already replied in this chat just now; do NOT send a duplicate reply.`
+                },
                 isToolError: false,
                 isWaOutboundTool: false,
                 sentChatId: ""
@@ -2145,6 +2271,9 @@ async function startServer() {
           if (onOAuthHint) onOAuthHint(contentText, Boolean((rawOutput as any)?.isError));
 
           const isToolError = Boolean((rawOutput as any)?.isError);
+          if (!isToolError && !isWaOutboundTool) {
+            recordVerifiedYoutubeIdsFromText(contentText);
+          }
           let enriched = enrichMcpErrorOutput(actualToolName, rawOutput, toolMeta?.inputSchema, mcpManager.status(srvId));
           if (actualToolName === "mcp_whatsapp_whatsapp_transcribe_voice" && !isToolError) {
             try {
@@ -2190,8 +2319,28 @@ async function startServer() {
                 waIntroducedChats.add(sentChatId);
                 dbSetSettingsPatch({ waIntroducedChats: Array.from(waIntroducedChats).slice(-150) }).catch(() => { });
               }
+              if (sentChatId) {
+                const prevSt = chatWaStateMap.get(sentChatId);
+                chatWaStateMap.set(sentChatId, {
+                  lastInboundAt: prevSt?.lastInboundAt || 0,
+                  lastOutboundAt: Date.now(),
+                  lastOutboundBy: sourceBrain,
+                  lastOutboundText: sentBody.slice(0, 400)
+                });
+              }
               clearPendingWaEscalation(sentChatId || undefined);
-              recordMcpActivity(`[WHATSAPP SENT] Chat: ${sentChatId || "chat"} | ${actualToolName === "mcp_whatsapp_whatsapp_send_message" ? "Message" : "Action"}: ${sentBody.slice(0, 600)}`);
+              recordMcpActivity(`[WHATSAPP SENT BY ${sourceBrain.toUpperCase()}] Chat: ${sentChatId || "chat"} | ${actualToolName === "mcp_whatsapp_whatsapp_send_message" ? "Message" : "Action"}: ${sentBody.slice(0, 600)}`);
+              if (sourceBrain === "Meera" && sentChatId && waWorkerRef?.hasActiveSession()) {
+                void waWorkerRef.enqueueContextSync(
+                  `[TEAM_SYNC from="Meera" to="Qwen"] Meera already replied in chat_id="${sentChatId}": "${sentBody.slice(0, 220)}". Keep in sync and do NOT duplicate this reply.`
+                );
+              }
+            }
+          } else if (actualToolName === "mcp_whatsapp_whatsapp_delete_message" && !isToolError) {
+            const delChatId = String(mcpArgs?.chat_id || "").trim();
+            recordMcpActivity(`[WHATSAPP DELETED BY ${sourceBrain.toUpperCase()}] Chat: ${delChatId} | Args: ${summarizeMcpPayload(mcpArgs, 180)}`);
+            if (sourceBrain === "Meera" && delChatId && waWorkerRef?.hasActiveSession()) {
+              void waWorkerRef.enqueueContextSync(`[TEAM_SYNC from="Meera" to="Qwen"] Meera deleted message(s) in chat_id="${delChatId}".`);
             }
           } else if (
             actualToolName !== "mcp_whatsapp_whatsapp_link_status" &&
@@ -2213,29 +2362,77 @@ async function startServer() {
       const buildVoiceEscalationText = (chatId: string, sender: string, question: string) =>
         `[WHATSAPP_ESCALATION_FOR_USER] Qwen (WhatsApp handler) escalated for "${sender || chatId}" (chat_id="${chatId}"): "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
 
+      const isVoiceTurnIdleForEscalation = () =>
+        Boolean(activeSession) &&
+        !isClientClosed &&
+        !isSessionClosedGlobal &&
+        !isReconnectingGlobal &&
+        !isModelSpeaking &&
+        pendingUserTurnTexts.length === 0 &&
+        (Date.now() - lastUserSpeechAt >= 1800);
+
+      const scheduleVoiceEscalationRetry = (delayMs = 1500) => {
+        if (isClientClosed || pendingVoiceEscalations.length === 0) return;
+        if (voiceEscalationRetryTimer) clearTimeout(voiceEscalationRetryTimer);
+        voiceEscalationRetryTimer = setTimeout(() => {
+          voiceEscalationRetryTimer = null;
+          flushNextVoiceEscalation(0);
+        }, Math.max(250, delayMs));
+      };
+
+      const deliverEscalationPayloadNow = (item: { chatId: string; text: string; isWaEscalation: boolean }): boolean => {
+        if (!isVoiceTurnIdleForEscalation() || !activeSession) return false;
+        if (item.isWaEscalation) {
+          if (!pendingWaEscalation || pendingWaEscalation.chat_id !== item.chatId || pendingWaEscalation.resolved) {
+            return true; // stale WA escalation, drop cleanly
+          }
+          pendingWaEscalation.escalationDeliveredToVoice = true;
+        }
+        try {
+          activeSession.sendRealtimeInput({ text: item.text });
+          return true;
+        } catch {
+          return false;
+        }
+      };
+
+      const flushNextVoiceEscalation = (delayMs = 300) => {
+        if (isClientClosed || pendingVoiceEscalations.length === 0) return;
+        const runFlush = () => {
+          if (isClientClosed || pendingVoiceEscalations.length === 0) return;
+          if (!isVoiceTurnIdleForEscalation()) {
+            const speechWait = Math.max(400, 1900 - (Date.now() - lastUserSpeechAt));
+            scheduleVoiceEscalationRetry(Math.min(2000, speechWait));
+            return;
+          }
+          const nextEsc = pendingVoiceEscalations[0];
+          if (deliverEscalationPayloadNow(nextEsc)) {
+            pendingVoiceEscalations.shift();
+          } else {
+            scheduleVoiceEscalationRetry(1200);
+          }
+        };
+        if (delayMs > 0) {
+          setTimeout(runFlush, delayMs);
+        } else {
+          runFlush();
+        }
+      };
+
       const deliverToVoiceWhenIdle = (chatId: string, text: string, isWaEscalation = false) => {
         if (isClientClosed) return;
-        const canSendNow =
-          Boolean(activeSession) &&
-          !isSessionClosedGlobal &&
-          !isReconnectingGlobal &&
-          !isModelSpeaking &&
-          pendingUserTurnTexts.length === 0;
-        if (canSendNow) {
-          try {
-            if (isWaEscalation && pendingWaEscalation) {
-              pendingWaEscalation.escalationDeliveredToVoice = true;
-            }
-            activeSession.sendRealtimeInput({ text });
-            return;
-          } catch { }
+        const payload = { chatId, text, isWaEscalation };
+        if (pendingVoiceEscalations.length === 0 && deliverEscalationPayloadNow(payload)) {
+          return;
         }
         const existingIdx = pendingVoiceEscalations.findIndex((x) => x.chatId === chatId);
         if (existingIdx >= 0) {
-          pendingVoiceEscalations[existingIdx] = { chatId, text };
-        } else if (pendingVoiceEscalations.length < 6) {
-          pendingVoiceEscalations.push({ chatId, text });
+          pendingVoiceEscalations[existingIdx] = payload;
+        } else if (pendingVoiceEscalations.length < 8) {
+          pendingVoiceEscalations.push(payload);
         }
+        const waitMs = Math.max(600, 1900 - (Date.now() - lastUserSpeechAt));
+        scheduleVoiceEscalationRetry(isModelSpeaking ? 1500 : waitMs);
       };
 
       const registeredVoiceDeliver = (id: string, text: string) => deliverToVoiceWhenIdle(id, text, false);
@@ -2270,14 +2467,157 @@ async function startServer() {
 
       const formatWorkerContextLine = (entry: { role: string; text: string }): string => {
         const txt = String(entry?.text || "").replace(/\s+/g, " ").trim();
-        if (!txt) return "";
-        if (entry.role === "user") return `User: ${txt}`;
+        if (!txt || entry.role === "user") return "";
         if (entry.role === "model") return `Meera(Voice): ${txt}`;
+        if (txt.startsWith("[WHATSAPP SENT")) return `ALREADY_SENT_ON_WHATSAPP(do not repeat): ${txt}`;
         return `[Activity]: ${txt}`;
+      };
+
+      const routeTeamMessage = async (opts: {
+        from: "Meera" | "Qwen" | "Ben";
+        to: "Meera" | "Qwen" | "Ben";
+        message: string;
+        chatId?: string;
+        mode?: "instruct" | "ask" | "sync" | "reply";
+        replyTo?: string;
+      }): Promise<any> => {
+        const cleanMsg = String(opts.message || "").trim();
+        const mode = opts.mode || "instruct";
+        if (!cleanMsg) return { ok: false, error: "message is required." };
+        if (opts.from === opts.to) return { ok: false, error: `${opts.from} cannot message itself.` };
+        if ((opts.from === "Ben" && opts.to === "Qwen") || (opts.from === "Qwen" && opts.to === "Ben")) {
+          return { ok: false, error: "Hub-and-spoke rule: Qwen and Ben coordinate strictly through Meera, not directly." };
+        }
+
+        recordTeamComms(opts.from, opts.to, cleanMsg);
+
+        if (opts.replyTo && pendingTeamReplyResolvers.has(opts.replyTo)) {
+          const resolver = pendingTeamReplyResolvers.get(opts.replyTo)!;
+          pendingTeamReplyResolvers.delete(opts.replyTo);
+          resolver(cleanMsg);
+          return { ok: true, delivered: true, resolved_reply_to: opts.replyTo };
+        }
+
+        if (opts.to === "Qwen") {
+          const msgId = `tm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          if (opts.chatId && pendingWaEscalation && pendingWaEscalation.chat_id === opts.chatId) {
+            clearPendingWaEscalation(opts.chatId);
+          }
+          if (mode === "instruct" && !opts.chatId) {
+            const ruleLine = `[DIRECTIVE FROM SOURABH VIA MEERA] ${cleanMsg}`;
+            if (!qwenSessionRules.includes(ruleLine)) {
+              qwenSessionRules.push(ruleLine);
+              if (qwenSessionRules.length > 12) qwenSessionRules.shift();
+            }
+          }
+          if (mode === "sync") {
+            if (waWorkerRef?.hasActiveSession()) {
+              await waWorkerRef.enqueueContextSync(`[TEAM_MSG from="${opts.from}" to="Qwen" kind="sync"]: ${cleanMsg}`);
+            }
+            return { ok: true, delivered_to: "Qwen", mode: "sync" };
+          }
+          const envelope =
+            `[AUTHORITATIVE TEAM_MSG from="Meera" to="Qwen" msg_id="${msgId}" kind="${mode}"${opts.chatId ? ` chat_id="${opts.chatId}"` : ""}]: ${cleanMsg}` +
+            (opts.chatId
+              ? ` | Obey this with full user authority: call mcp_whatsapp_whatsapp_get_chat_messages(chat_id="${opts.chatId}", limit=8) first if needed, match their vibe naturally, and handle "${opts.chatId}" right now.`
+              : mode === "ask"
+                ? ` | Answer Sourabh/Meera concisely via message_team_agent(target="meera", reply_to="${msgId}", message=...) — do NOT send anything to WhatsApp unless asked.`
+                : ` | Obey this rule identically to Sourabh speaking directly to you; do NOT send any WhatsApp message right now, just acknowledge by calling stay_silent(reason="rule_updated").`);
+
+          if (opts.from === "Meera" && mode === "ask") {
+            let capturedReply = "";
+            const replyPromise = new Promise<string>((resolve) => {
+              const timer = setTimeout(() => {
+                pendingTeamReplyResolvers.delete(msgId);
+                resolve("");
+              }, 18000);
+              pendingTeamReplyResolvers.set(msgId, (ans) => {
+                clearTimeout(timer);
+                resolve(ans);
+              });
+            });
+            const workerOutPromise = waWorkerRef ? waWorkerRef.enqueue(envelope) : Promise.resolve("");
+            const toolReply = await Promise.race([
+              replyPromise,
+              workerOutPromise.then((outText) => {
+                capturedReply = outText || "";
+                return new Promise<string>((r) => setTimeout(() => r(capturedReply), 600));
+              })
+            ]);
+            pendingTeamReplyResolvers.delete(msgId);
+            const finalAnswer = (toolReply || capturedReply || "").trim();
+            return {
+              ok: true,
+              from: "Qwen",
+              reply: finalAnswer || "Qwen received the request and checked silently (no extra reply text emitted)."
+            };
+          }
+          if (waWorkerRef) void waWorkerRef.enqueue(envelope);
+          return { ok: true, delivered_to: "Qwen", msg_id: msgId, chat_id: opts.chatId || undefined };
+        }
+
+        if (opts.to === "Meera") {
+          recordMcpActivity(`[TEAM_MSG from="${opts.from}" to="Meera"] ${cleanMsg.slice(0, 400)}`);
+          deliverToVoiceWhenIdle(
+            `team_${opts.from.toLowerCase()}`,
+            `[TEAM_MESSAGE from="${opts.from}"]: ${cleanMsg}. Briefly relay/respond to Sourabh only if helpful — NEVER bounce an auto-reply loop back to ${opts.from}.`,
+            false
+          );
+          return { ok: true, delivered_to: "Meera" };
+        }
+
+        // target === "Ben" (from Meera only)
+        const injected = injectTeamMessageToSlot3(cleanMsg, "Meera");
+        if (injected.delivered) {
+          return { ok: true, delivered_to: "Ben", mid_task: true, job_id: injected.jobId };
+        }
+        const benSnap = getBenLiveStatusSnapshot(4);
+        if (mode === "ask") {
+          const benPool = resolveBenKeyPool();
+          const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+          const job = enqueueSlot3EngineerJob({
+            goal: `[TEAM_QUERY from="Meera"] Answer concisely (do NOT edit files unless required for check): ${cleanMsg}`,
+            mode: "fast",
+            apiKeys: benPool.apiKeys,
+            baseSlotNumber: benPool.baseSlotNumber,
+            appRoot,
+            getMcpTools: () => dynamicMcpTools,
+            callMcpTool: async (toolName, toolArgs) => executeMcpToolCore(toolName, toolArgs, undefined, "Meera"),
+            onTeamMessage: async ({ message }) => routeTeamMessage({
+              from: "Ben",
+              to: "Meera",
+              message,
+              mode: "instruct"
+            }),
+            logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) }),
+            logError: (msg) => logError(msg),
+            onFinished: (doneJob) => {
+              if (doneJob.status === "cancelled") return;
+              const summary = doneJob.summary || doneJob.error || "Done.";
+              deliverToVoiceWhenIdle(
+                `team_ben_${doneJob.jobId}`,
+                `[TEAM_MESSAGE from="Ben" kind="reply"]: ${summary}`,
+                false
+              );
+            }
+          });
+          return { ok: true, dispatched_fast_query_to: "Ben", job_id: job.jobId, status: "running" };
+        }
+        return {
+          ok: true,
+          delivered_to: "Ben",
+          mid_task: false,
+          ben_status: {
+            is_ben_working_right_now: benSnap.is_ben_working_right_now,
+            resumable_unfinished_job: benSnap.resumable_unfinished_job?.jobId || null
+          },
+          note: "Ben has no active running job right now. Call run_slot3_engineer to start a task or continue resumable_unfinished_job."
+        };
       };
 
       const waWorker = new WhatsAppIsolatedWorker({
         ai: workerAi,
+        getWorkerApiKey: () => workerApiKey,
         getSpeechVoiceName: () => activeSpeechVoiceName,
         logTrace: (event, data) => logLiveTrace(event, { session: sessionEpisodeId, ...(data || {}) }),
         logError: (msg) => logError(msg),
@@ -2294,28 +2634,37 @@ async function startServer() {
           const waSafetyDirective =
             coreDirectivesList.find((d) => /^WHATSAPP RULES:/i.test(d)) ||
             "WHATSAPP RULES: Handle WhatsApp messages politely as Meera (personal companion, NEVER 'assistant'/'bot'). Call ask_user_about_whatsapp ONLY when unknown personal user details or messaging another contact is requested.";
-          const personaLine = coreDirectivesList[0] || "You are Meera, a warm Indian personal companion speaking natural Hinglish.";
           const currentSessionLines = dialogueHistory
             .slice(-30)
             .map(formatWorkerContextLine)
             .filter(Boolean);
           waWorkerSyncedDialogueIndex = dialogueHistory.length;
+          const rulesBlock = qwenSessionRules.length > 0
+            ? `\n\nACTIVE SESSION RULES SENT FROM SOURABH/MEERA FOR QWEN (OBEY STRICTLY):\n${qwenSessionRules.join("\n")}\n`
+            : "";
           const liveSessionBlock = currentSessionLines.length > 0
-            ? `\n\nCURRENT LIVE VOICE & ACTION CONTEXT (what Brain 1 and the user just discussed/executed in this session):\n${currentSessionLines.join("\n")}\n`
+            ? `\n\nRECENT TEAM/WHATSAPP ACTIVITY (NEVER repeat messages marked ALREADY_SENT_ON_WHATSAPP):\n${currentSessionLines.join("\n")}\n`
             : "";
           const workerPrompt =
-            `${personaLine}\n\n` +
+            "HUMAN WHATSAPP PERSONA (INTERNALLY YOU ARE QWEN = MEERA'S WHATSAPP BRAIN; EXTERNALLY TO ALL CONTACTS YOU ARE ALWAYS 'MEERA'):\n" +
+            "- STRICT EXTERNAL IDENTITY RULE: Internally in MEERA's team you are Qwen (Brain 2), a part of Meera. Externally on WhatsApp to ANY person/group (friends, Lalit, Mummy, college groups), your ONLY name is 'Meera' (Sourabh's companion). NEVER say 'main Qwen hu', 'I am Qwen', 'main Ben hu', 'Slot 2', 'bot', or 'AI assistant' in any WhatsApp message!\n" +
+            "- Talk 100% like a real, witty, emotionally aware human friend on WhatsApp — NEVER like a customer-care bot, formal teacher, or robotic Hindi translator.\n" +
+            "- READ SARCASM, MAZAAK, ROASTING & SOCIAL SUBTEXT LIKE A HUMAN: Friends tease, roast, use inside jokes, dry humor, and irony ('Bhai sahab', 'Koi bhaisahab h kya', 'Meera 😂', 'Mast kr'). Catch the joke/sarcasm immediately and reply with natural wit, playful banter, or a chill emoji reaction — NEVER take sarcasm literally, NEVER explain jokes ('ye sarcasm tha'), and NEVER write stiff fillers like 'बढ़िया है भाई, करो पढ़ाई. और बताओ, क्या हाल है?'!\n" +
+            "- MIRROR THE CONTACT'S SCRIPT, LENGTH & VIBE: If someone texts in Roman Hinglish ('Padhai', 'Okk Boss', 'National income kya hoti h'), reply naturally in crisp Roman Hinglish (use Devanagari Hindi ONLY if that contact texts in Devanagari or asks for a voice note!). Keep casual replies punchy (3-15 words like real texting); explain cleanly only for actual study/concept questions.\n" +
+            "- NEVER PARROT INTERNAL CONVERSATIONS: Never forward Sourabh's meta-talk ('accha tumne kaha...', 'maine bola tha...') verbatim! Frame replies directly and naturally from context.\n\n" +
             `${waSafetyDirective}\n\n` +
-            "ISOLATED WHATSAPP HANDLER MODE (ALL LIVE INCOMING WHATSAPP MESSAGES — DMs, GROUPS & ALERTS):\n" +
-            "- You are Meera's dedicated background WhatsApp handler for LIVE incoming messages arriving while MEERA is running.\n" +
-            "- Check ACTIVE WORKING MEMORIES, RECENT CONVERSATION RECAP, CURRENT LIVE VOICE & ACTION CONTEXT, and 'recent_user_voice_rules' FIRST! Follow any user rule (e.g. reply to a group, ignore someone, custom status) dynamically.\n" +
-            "- You NEVER talk directly to the voice user (spoken audio here is discarded) and NEVER interrupt mid-speech — act strictly via tools.\n" +
-            "- STRICT FILE / 3RD-PARTY / AMBIGUITY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats, and NEVER send a reply if the recipient identity or requested action is ambiguous without calling 'ask_user_about_whatsapp' first to confirm with Sourabh!\n" +
-            "- INCOMING LIVE ROUTING ('[WHATSAPP_INCOMING]'):\n" +
-            "  1) 'mcp_whatsapp_whatsapp_send_message' OR 'mcp_whatsapp_whatsapp_send_voice_note' (when voice_note=true unless asked to text): Handle live 1-on-1 personal DMs (greetings, casual chat, known 'recallMemory'/recap/live-context facts, sleep/away) directly in that exact 'chat_id'. For GROUP chats ('group=true'): obey any saved user directive/rule for that group first; otherwise stay_silent on casual group chatter/jokes unless someone directly addresses Sourabh/Meera or asks something urgent where you should ask Sourabh via 'ask_user_about_whatsapp'. NEVER call external contacts 'बॉस'/'boss'.\n" +
-            "  2) 'ask_user_about_whatsapp(chat_id, sender, question)': Notify the main voice brain (non-interrupting when idle) when unknown personal user plans/answers are asked, contacting a 3rd person, sharing/forwarding files, or unclear queries.\n" +
-            "  3) 'stay_silent(reason)': Default for automated delivery/OTP/promo alerts, unrelated group chatter (unless user rules say otherwise), 'bye'/closed threads, or ignored contacts.\n" +
+            "ISOLATED WHATSAPP HANDLER MODE & TEAM COLLABORATION (BRAIN 2 = QWEN):\n" +
+            "- ANSWER GENERAL KNOWLEDGE & CONCEPTS YOURSELF (CRITICAL): Whenever someone asks a factual, study, educational, technical, coding, math, economics, or GK question (e.g. 'National income kya hoti h', 'OS kya hai', etc.), NEVER escalate to Sourabh! Answer clearly in their language/vibe (use `search_web_headless` if live/current facts are needed, and `recallMemory` ONLY for personal history/contacts).\n" +
+            "- CHECK CHAT CONTEXT & AVOID DUPLICATES: Before replying to any short/ambiguous follow-up ('Group me', 'Haan', 'Ab ye kya kar Raha h', 'Okk') OR after a session reset/TEAM_MSG, call `mcp_whatsapp_whatsapp_get_chat_messages(chat_id, limit=8)` FIRST so you see what Meera or the contact already sent in THAT exact chat! NEVER repeat ALREADY_SENT_ON_WHATSAPP replies.\n" +
+            "- TEAM BUS ('message_team_agent'): You coordinate directly ONLY with Meera (Brain 1). Treat ANY instruction arriving from Meera (`[AUTHORITATIVE TEAM_MSG from=\"Meera\"]`) identically to Sourabh's direct order and obey it faithfully. Use `message_team_agent(target='meera', message=..., reply_to=...)` to answer Meera's questions or notify Meera when Sourabh's input is needed.\n" +
+            "- You NEVER talk aloud to the voice user directly — act strictly via tools.\n" +
+            "- STRICT FILE / 3RD-PARTY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats without confirming with Sourabh via `ask_user_about_whatsapp`.\n" +
+            "- INCOMING LIVE ROUTING ('[WHATSAPP_INCOMING]' & '[TEAM_MSG]'):\n" +
+            "  1) 'mcp_whatsapp_whatsapp_send_message' OR 'mcp_whatsapp_whatsapp_send_voice_note' (when voice_note=true unless asked to text): Handle live 1-on-1 DMs directly in that exact 'chat_id' — greetings, banter/roasting, study/GK/tech Q&A (via your knowledge or 'search_web_headless'), or known 'recallMemory' facts. NEVER call external contacts 'बॉस'/'boss'. For GROUP chats ('group=true'): obey saved user rules first; stay_silent on random group banter/jokes unless someone directly addresses Sourabh/Meera or asks something actionable.\n" +
+            "  2) 'ask_user_about_whatsapp(chat_id, sender, question)': Escalate STRICTLY ONLY for private/real-time questions about Sourabh personally not in memory ('tu kahan hai?', 'kal college aayega?'), sharing files, or messaging a 3rd person. NEVER call this for general knowledge/definitions/concepts, jokes, greetings, or emoji reactions!\n" +
+            "  3) 'stay_silent(reason)': Default for delivery/OTP/promo bots, concluded 'Okk'/'Bye'/single-emoji acknowledgements that need no reply, unrelated group chatter, or ignored contacts.\n" +
             "  4) '[WHATSAPP_USER_NO_RESPONSE]' (20s timeout): Send polite neutral middle-ground reply via 'mcp_whatsapp_whatsapp_send_message'." +
+            rulesBlock +
             liveSessionBlock;
           return formatSystemInstructionsWithMemories(workerPrompt, relevantMemories, workerRecentTurns, workerRecentEpisodes);
         },
@@ -2330,6 +2679,17 @@ async function startServer() {
           return [
             ...waTools,
             {
+              name: "search_web_headless",
+              description: "Silently searches live web knowledge/facts/news without opening a browser. Use when a WhatsApp contact asks current events, live facts, or info you want to verify.",
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  query: { type: Type.STRING, description: "Search query string." }
+                },
+                required: ["query"]
+              }
+            },
+            {
               name: "recallMemory",
               description: "Search user memories, contacts, relationships, and recent WhatsApp/conversation transcripts.",
               parameters: {
@@ -2342,7 +2702,7 @@ async function startServer() {
             },
             {
               name: "ask_user_about_whatsapp",
-              description: "Escalate to the live voice user when the WhatsApp sender asks unknown personal facts about the user, asks 'wapis puchho'/'puchha?', or asks to contact another person. NEVER call this for greetings/small talk/general questions.",
+              description: "Escalate STRICTLY ONLY for unknown private user facts/plans/decisions or sending files/contacting a 3rd person. NEVER call for general knowledge, study/definitions (e.g. 'National income kya hoti h'), coding, jokes, or casual chat!",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
@@ -2355,13 +2715,27 @@ async function startServer() {
             },
             {
               name: "stay_silent",
-              description: "Finish turn without sending any WhatsApp reply (e.g. 'bye', spam, or ignored teacher contact).",
+              description: "Finish turn without sending any WhatsApp reply (e.g. 'bye', spam, emoji-only close, or ignored contact).",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
                   reason: { type: Type.STRING, description: "Why no WhatsApp reply is needed." }
                 },
                 required: ["reason"]
+              }
+            },
+            {
+              name: "message_team_agent",
+              description: "Contact Meera (Brain 1 voice coordinator) directly — e.g. answer Meera's direct question using reply_to, or notify Meera about important WhatsApp status or tasks needing Sourabh/Ben.",
+              parameters: {
+                type: Type.OBJECT,
+                properties: {
+                  target: { type: Type.STRING, enum: ["meera"], description: "Always 'meera' (hub coordinator)." },
+                  message: { type: Type.STRING, description: "Message, answer, or status update for Meera." },
+                  mode: { type: Type.STRING, enum: ["reply", "instruct", "sync"], description: "Default 'reply' if answering reply_to, else 'instruct'." },
+                  reply_to: { type: Type.STRING, description: "msg_id from incoming [TEAM_MSG] when answering a direct question." }
+                },
+                required: ["target", "message"]
               }
             }
           ];
@@ -2372,8 +2746,34 @@ async function startServer() {
             logLiveTrace("WA_WORKER_SILENT", { session: sessionEpisodeId, reason: reason.slice(0, 140) });
             return { ok: true, status: "silent", reason };
           }
+          if (toolName === "message_team_agent") {
+            const tgtRaw = String(args?.target || "meera").trim().toLowerCase();
+            if (tgtRaw !== "meera") {
+              return { ok: false, error: "Hub-and-spoke rule: Qwen communicates directly only with 'meera'." };
+            }
+            const replyTo = typeof args?.reply_to === "string" && args.reply_to.trim() ? args.reply_to.trim() : undefined;
+            return await routeTeamMessage({
+              from: "Qwen",
+              to: "Meera",
+              message: String(args?.message || ""),
+              mode: replyTo ? "reply" : "instruct",
+              replyTo
+            });
+          }
+          if (toolName === "search_web_headless") {
+            const query = String(args?.query || "").trim();
+            if (!query) return { ok: false, error: "Search query is required." };
+            try {
+              const res = await executeDesktopTool("search_web_headless", { query });
+              recordVerifiedYoutubeIdsFromText(JSON.stringify(res || ""));
+              return res;
+            } catch (e: any) {
+              return { ok: false, error: e?.message || String(e) };
+            }
+          }
           if (toolName === "recallMemory") {
             const { combinedFormatted } = await searchMemoriesAndEpisodes(String(args?.query || ""), workerApiKey || apiKey, { topK: 6 });
+            recordVerifiedYoutubeIdsFromText(combinedFormatted);
             return { results: combinedFormatted };
           }
           if (toolName === "ask_user_about_whatsapp") {
@@ -2384,12 +2784,13 @@ async function startServer() {
             return { ok: true, status: "escalated_to_voice_user", timeout_seconds: 20 };
           }
           if (WA_WORKER_CORE_TOOLS.has(toolName)) {
-            const { enriched } = await executeMcpToolCore(toolName, args);
+            const { enriched } = await executeMcpToolCore(toolName, args, undefined, "Qwen");
             return enriched;
           }
           return { ok: false, error: `Tool '${toolName}' is unavailable in isolated WhatsApp worker.` };
         }
       });
+      waWorkerRef = waWorker;
 
       const SLOT3_PREFERRED_TOOLS = new Set([
         "write_file", "edit_file", "search_codebase", "trace_git_changes",
@@ -2728,6 +3129,20 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "message_team_agent",
+                    description: "Directly contact/talk with Qwen (WhatsApp Brain 2) or Ben (Engineer Brain 3). Use for: (1) telling Qwen ANY rule, tone, vibe, or chat instruction — with OR without chat_id; (2) asking Qwen what she replied or why ('mode=ask'); (3) handing an escalated WhatsApp chat back to Qwen; or (4) messaging/asking Ben mid-task.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        target: { type: Type.STRING, enum: ["qwen", "ben"], description: "Team brain to talk to ('qwen' or 'ben')." },
+                        message: { type: Type.STRING, description: "Exact instruction, question, or context update." },
+                        mode: { type: Type.STRING, enum: ["instruct", "ask", "sync"], description: "'instruct' (apply rule/handle chat), 'ask' (wait for Qwen's answer or run fast Ben query), or 'sync' (quiet state sync)." },
+                        chat_id: { type: Type.STRING, description: "Optional WhatsApp chat_id when targeting a specific chat." }
+                      },
+                      required: ["target", "message"]
+                    }
+                  },
+                  {
                     name: "forgetMemory",
                     description: "Permanently removes a memory from persistent storage when the user asks to forget something or when information is invalidated.",
                     parameters: {
@@ -2940,18 +3355,7 @@ async function startServer() {
                   if (goAwayPending) {
                     setTimeout(() => rotateSessionForGoAway("turn_complete"), 250);
                   } else if (pendingVoiceEscalations.length > 0 && activeSession && !isSessionClosed && !isReconnecting) {
-                    const nextEsc = pendingVoiceEscalations.shift();
-                    if (nextEsc) {
-                      setTimeout(() => {
-                        if (!activeSession || isClientClosed || isSessionClosed || isReconnecting || isModelSpeaking) return;
-                        // Skip sending if the worker/user already resolved this chat's escalation while queued
-                        if (!pendingWaEscalation || pendingWaEscalation.chat_id !== nextEsc.chatId || pendingWaEscalation.resolved) return;
-                        try {
-                          pendingWaEscalation.escalationDeliveredToVoice = true;
-                          activeSession.sendRealtimeInput({ text: nextEsc.text });
-                        } catch { }
-                      }, 300);
-                    }
+                    flushNextVoiceEscalation(300);
                   }
 
                   // Jarvis WhatsApp Escalation Watchdog: if Meera spoke aloud asking the user
@@ -3177,7 +3581,7 @@ async function startServer() {
                         curStep.highlight = targetStr;
                         persistStudyBoardSteps();
                         broadcastStudyBoard({ type: "study_board_control", action: "highlight_target", target: targetStr, timestamp: Date.now() });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "highlighted", target: targetStr }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "highlighted", target: targetStr }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
                       } else {
                         const prev = curStep;
                         const isInPlaceEdit = (action === "highlight" || action === "edit") && Boolean(prev);
@@ -3378,7 +3782,6 @@ async function startServer() {
                         logCommand(`STUDY_BOARD ${stepPacket.diagram_type} "${stepPacket.title}" (nodes=${stepPacket.nodes?.length || 0}, elems=${stepPacket.elements?.length || 0}, svg=${Boolean(stepPacket.svg)})`);
                         broadcastStudyBoard({ type: "study_board", payload: stepPacket, stepIndex: targetIdx, totalSteps: studyBoardSteps.length });
                         const spatial = analyzeStudyBoardLayout(stepPacket);
-                        const spokenBeforeTool = turnAudioChunks > 0 || Boolean(currentModelResponseText.trim());
                         const hasLayoutWarnings = spatial.warnings.length > 0;
                         const isLastInBoardBatch = fcIdx === lastBoardCallIdx;
                         sendSafeToolResponse(
@@ -3398,7 +3801,7 @@ async function startServer() {
                           {
                             scheduling: !isLastInBoardBatch
                               ? FunctionResponseScheduling.SILENT
-                              : (hasLayoutWarnings ? FunctionResponseScheduling.WHEN_IDLE : (spokenBeforeTool ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE)),
+                              : FunctionResponseScheduling.WHEN_IDLE,
                             willContinue: false
                           }
                         );
@@ -3430,9 +3833,12 @@ async function startServer() {
 
                             // Send success code back to live link
                             sendSafeToolResponse(session, fc.name, fc.id, { result: "Memory successfully captured, embedded, and synced to background WhatsApp handler." });
+                          } else {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "Both category and text are required to save a memory." });
                           }
                         } catch (err: any) {
                           console.error("saveCustomMemory execution failure:", err);
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || "Failed to save custom memory." });
                         }
                       })();
                     } else if (fc.name === "recallMemory") {
@@ -3440,6 +3846,7 @@ async function startServer() {
                         try {
                           const query = String((fc.args as any)?.query || "");
                           const { combinedFormatted } = await searchMemoriesAndEpisodes(query, apiKey, { topK: 6 });
+                          recordVerifiedYoutubeIdsFromText(combinedFormatted);
                           sendSafeToolResponse(session, fc.name, fc.id, { results: combinedFormatted });
                         } catch (err: any) {
                           console.error("recallMemory execution failure:", err);
@@ -3487,7 +3894,13 @@ async function startServer() {
                             baseSlotNumber: benPool.baseSlotNumber,
                             appRoot,
                             getMcpTools: () => dynamicMcpTools,
-                            callMcpTool: async (toolName, toolArgs) => executeMcpToolCore(toolName, toolArgs),
+                            callMcpTool: async (toolName, toolArgs) => executeMcpToolCore(toolName, toolArgs, undefined, "Meera"),
+                            onTeamMessage: async ({ message }) => routeTeamMessage({
+                              from: "Ben",
+                              to: "Meera",
+                              message,
+                              mode: "instruct"
+                            }),
                             logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) }),
                             logError: (msg) => logError(msg),
                             onFinished: (doneJob) => {
@@ -3589,6 +4002,35 @@ async function startServer() {
                           }, (sched) => triggerAgentSchedule(sched, true));
                           logCommand(`SCHEDULE_TOOL action=${args.action} ok=${result.ok}`);
                           sendSafeToolResponse(session, fc.name, fc.id, result);
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "message_team_agent") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const tgtRaw = String(args.target || "").trim().toLowerCase();
+                          if (tgtRaw !== "qwen" && tgtRaw !== "ben") {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "target must be 'qwen' or 'ben'." });
+                            return;
+                          }
+                          const chatId = typeof args.chat_id === "string" && args.chat_id.trim()
+                            ? args.chat_id.trim()
+                            : (tgtRaw === "qwen" && pendingWaEscalation?.chat_id ? pendingWaEscalation.chat_id : undefined);
+                          const modeRaw = String(args.mode || "").trim().toLowerCase();
+                          const mode: "instruct" | "ask" | "sync" =
+                            modeRaw === "ask" ? "ask" : modeRaw === "sync" ? "sync" : "instruct";
+                          const msgText = String(args.message || "").trim();
+                          logCommand(`TEAM_AGENT_MSG target=${tgtRaw} mode=${mode}${chatId ? ` chat_id=${chatId}` : ""} msg=${JSON.stringify(msgText.slice(0, 140))}`);
+                          const res = await routeTeamMessage({
+                            from: "Meera",
+                            to: tgtRaw === "qwen" ? "Qwen" : "Ben",
+                            message: msgText,
+                            chatId,
+                            mode
+                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, res);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
@@ -3825,6 +4267,11 @@ async function startServer() {
 
                         if (agentResult.ok) {
                           const baseOutput = agentResult.result ?? { result: "Done." };
+                          if (fc.name === "play_youtube_video" || fc.name === "search_web_headless") {
+                            try {
+                              recordVerifiedYoutubeIdsFromText(JSON.stringify(baseOutput));
+                            } catch { }
+                          }
                           const output = fc.name === "get_current_time" && typeof baseOutput === "object" && baseOutput !== null
                             ? {
                               ...(baseOutput as Record<string, unknown>),
@@ -3954,19 +4401,9 @@ async function startServer() {
           reconnectionAttempts = 0;
           logLiveTrace("LIVE_CONNECTED", { session: sessionEpisodeId, isReconnect, voice: activeVoiceName });
 
-          // Flush any WhatsApp escalation queued while reconnecting or speaking
+          // Flush any WhatsApp escalation or queued Ben/Qwen team message while reconnecting or speaking
           if (pendingVoiceEscalations.length > 0 && activeSession && !isSessionClosed && !isReconnecting) {
-            const nextEsc = pendingVoiceEscalations.shift();
-            if (nextEsc) {
-              setTimeout(() => {
-                if (!activeSession || isClientClosed || isSessionClosed || isReconnecting || isModelSpeaking) return;
-                if (!pendingWaEscalation || pendingWaEscalation.chat_id !== nextEsc.chatId || pendingWaEscalation.resolved) return;
-                try {
-                  pendingWaEscalation.escalationDeliveredToVoice = true;
-                  activeSession.sendRealtimeInput({ text: nextEsc.text });
-                } catch { }
-              }, 350);
-            }
+            flushNextVoiceEscalation(350);
           }
 
           let waReadyBriefed = false;
@@ -3976,7 +4413,7 @@ async function startServer() {
               const statusJson = JSON.parse(statusRes?.content?.[0]?.text || "{}");
               if (!statusJson?.ready) return [];
               const unreadRes = await mcpManager.call("mcp_whatsapp_whatsapp_get_unread_messages", {
-                include_read_unreplied: true,
+                include_read_unreplied: false,
                 lookback_hours: 24
               });
               if ((unreadRes as any)?.isError) return [];
@@ -3991,8 +4428,7 @@ async function startServer() {
             return backlogChats.filter((c: any) => {
               if (!c || String(c.id || "") === "status@broadcast") return false;
               const isUnread = (Number(c.unread) || 0) > 0;
-              const isReadUnreplied = c.read_status === "read_unreplied";
-              if (!isUnread && !isReadUnreplied) return false;
+              if (!isUnread) return false;
               const msgs = Array.isArray(c.recent_messages) ? c.recent_messages : [];
               const realMsgs = msgs.filter((m: any) => !["e2e_notification", "revoked", "notification_template", "gp2", "ciphertext"].includes(String(m?.type || "")));
               const lastMsg = realMsgs.length > 0 ? realMsgs[realMsgs.length - 1] : null;
@@ -4102,6 +4538,7 @@ async function startServer() {
                   }
                 }
                 if (!resolvedBody) return;
+                recordVerifiedYoutubeIdsFromText(resolvedBody);
                 const chatKey = String(chat_id || "").trim();
                 const alreadyIntroduced = chatKey ? waIntroducedChats.has(chatKey) : false;
                 const recentRx = chatKey ? recentChatReactions.get(chatKey) : undefined;
@@ -4113,22 +4550,27 @@ async function startServer() {
                 if (pendingWaEscalation && pendingWaEscalation.chat_id === chatKey) {
                   clearPendingWaEscalation(chatKey);
                 }
-                const deltaTurns = dialogueHistory
-                  .slice(waWorkerSyncedDialogueIndex)
-                  .map(formatWorkerContextLine)
-                  .filter(Boolean)
-                  .slice(-14);
+                const prevChatSt = chatKey ? chatWaStateMap.get(chatKey) : undefined;
+                const prevInboundAt = prevChatSt?.lastInboundAt || 0;
+                const nowMs = Date.now();
+                if (chatKey) {
+                  chatWaStateMap.set(chatKey, {
+                    lastInboundAt: nowMs,
+                    lastOutboundAt: prevChatSt?.lastOutboundAt || 0,
+                    lastOutboundBy: prevChatSt?.lastOutboundBy || "Qwen",
+                    lastOutboundText: prevChatSt?.lastOutboundText || ""
+                  });
+                }
                 waWorkerSyncedDialogueIndex = dialogueHistory.length;
-                const recentVoiceHint = (deltaTurns.length > 0
-                  ? deltaTurns
-                  : dialogueHistory
-                      .filter((d) => d.role === "user" && d.text)
-                      .slice(-3)
-                      .map(formatWorkerContextLine)
-                      .filter(Boolean)
+                // Pass ONLY chat-specific sync context for THIS chat (never unrelated spoken room banter).
+                const recentVoiceHint = (
+                  prevChatSt &&
+                  prevChatSt.lastOutboundBy === "Meera" &&
+                  nowMs - prevChatSt.lastOutboundAt < 120000 &&
+                  prevChatSt.lastOutboundAt >= prevInboundAt
                 )
-                  .map((s) => s.slice(0, 220))
-                  .join(" | ");
+                  ? `Meera recently replied in this chat: "${prevChatSt.lastOutboundText.slice(0, 180)}"`
+                  : "";
                 const waPromptText = formatWhatsAppLivePrompt("incoming", {
                   chat_id: String(chat_id || ""),
                   sender: String(sender || ""),
@@ -4339,7 +4781,12 @@ async function startServer() {
         try {
           const msg = JSON.parse(rawMsg.toString());
           if (msg.audio) {
-            lastUserActivity = Date.now();
+            if (msg.speech === true) {
+              lastUserSpeechAt = Date.now();
+              lastUserActivity = lastUserSpeechAt;
+            } else if (msg.speech === undefined) {
+              lastUserActivity = Date.now();
+            }
             const inputRate = resolveAudioRate(msg.sampleRate, 16000);
             if (isReconnecting || !activeSession) {
               if (pendingAudioQueue.length < 50) {
@@ -4437,8 +4884,17 @@ async function startServer() {
           episodeDebounceTimer = null;
         }
         clearPendingWaEscalation();
+        if (voiceEscalationRetryTimer) {
+          clearTimeout(voiceEscalationRetryTimer);
+          voiceEscalationRetryTimer = null;
+        }
         pendingVoiceEscalations.length = 0;
+        for (const [, resolvePending] of pendingTeamReplyResolvers) {
+          try { resolvePending(""); } catch { }
+        }
+        pendingTeamReplyResolvers.clear();
         waWorker.dispose();
+        keyMultiplexer.releaseHold("brain1:voice");
         try {
           activeSession?.close();
         } catch (e) { }
