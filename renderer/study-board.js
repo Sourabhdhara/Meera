@@ -3351,28 +3351,10 @@
       return;
     }
     if (isDrawingInk && currentInkPath && currentInkPath.tool === "highlighter" && currentIndex >= 0 && steps[currentIndex]) {
+      // Keep the user's exact translucent highlighter brush stroke instead of wrapping the entire block in a big rectangle!
       const step = steps[currentIndex];
-      const arr = inkPathsPerStep.get(step.id) || [];
-      const pts = currentInkPath.points || [];
-      if (pts.length > 0) {
-        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-        for (const p of pts) {
-          if (p.x < minX) minX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y > maxY) maxY = p.y;
-        }
-        const rx = minX, ry = minY, rw = Math.max(8, maxX - minX), rh = Math.max(8, maxY - minY);
-        const matched = findElementsInRect(step, rx, ry, rw, rh);
-        if (arr[arr.length - 1] === currentInkPath) arr.pop();
-        if (matched.length > 0) {
-          for (const m of matched) arr.push({ ...m, color: markColor });
-        } else if (rw > 14 || rh > 14) {
-          arr.push({ tool: "highlight_shape", kind: "rect", x: rx, y: ry, w: rw, h: rh, label: "", color: markColor });
-        }
-        redrawInk();
-        syncHighlightsToServer(step);
-      }
+      redrawInk();
+      syncHighlightsToServer(step);
     }
     if (isDrawingInk && currentInkPath && currentInkPath.tool === "pen" && currentIndex >= 0 && steps[currentIndex]) {
       const isWritingCtx = hasRecentNearbyPenInk(steps[currentIndex], currentInkPath, currentInkPath.points);
@@ -4067,8 +4049,8 @@
       }
     }
     const boxes = getSceneElementBoxes(step);
-    const penPaths = paths.filter((p) => p && p.tool === "pen" && Array.isArray(p.points) && p.points.length > 0);
-    for (const p of penPaths) {
+    const strokePaths = paths.filter((p) => p && (p.tool === "pen" || p.tool === "highlighter") && Array.isArray(p.points) && p.points.length > 0);
+    for (const p of strokePaths) {
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (const pt of p.points) {
         if (pt.x < minX) minX = pt.x;
@@ -4076,8 +4058,19 @@
         if (pt.x > maxX) maxX = pt.x;
         if (pt.y > maxY) maxY = pt.y;
       }
+      const pad = p.tool === "highlighter" ? 10 : 16;
       for (const b of boxes) {
-        if (b.label && b.minX <= maxX + 16 && b.maxX >= minX - 16 && b.minY <= maxY + 16 && b.maxY >= minY - 16 && !hits.includes(b.label)) {
+        if (!b.label || b.minX > maxX + pad || b.maxX < minX - pad || b.minY > maxY + pad || b.maxY < minY - pad) continue;
+        const lines = String(b.label).split(/\r?\n/);
+        if (lines.length > 1) {
+          const totalH = Math.max(1, b.maxY - b.minY);
+          const lineH = totalH / lines.length;
+          const startIdx = Math.max(0, Math.floor((minY - b.minY) / lineH));
+          const endIdx = Math.min(lines.length - 1, Math.floor((maxY - b.minY) / lineH));
+          const sliceTxt = lines.slice(startIdx, endIdx + 1).map((s) => s.trim()).filter(Boolean).join(" / ");
+          const labelHit = sliceTxt || b.label;
+          if (!hits.includes(labelHit)) hits.push(labelHit);
+        } else if (!hits.includes(b.label)) {
           hits.push(b.label);
         }
       }

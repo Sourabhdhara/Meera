@@ -826,14 +826,79 @@ async function startServer() {
   };
   const parseStudyBoardElem = (raw: any) => {
     if (typeof raw !== "string") return null;
-    const parts = raw.split("|").map((s) => s.trim());
+    const rawParts = raw.split("|").map((s) => s.trim());
+    let groupId = "";
+    const parts: string[] = [];
+    for (const part of rawParts) {
+      const gm = part.match(/^group=([^|\s]+)$/i);
+      if (gm) { groupId = gm[1]; continue; }
+      parts.push(part);
+    }
     const head = parts[0] || "";
     const sp = head.search(/\s/);
     const origKind = sp >= 0 ? head.slice(0, sp) : head;
     const kind = origKind.toLowerCase();
     const coords = sp >= 0 ? head.slice(sp + 1).trim() : "";
     const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
-    return { raw, parts, origKind, kind, coords, nums };
+    return { raw, parts, groupId, origKind, kind, coords, nums };
+  };
+  const measureServerTextBox = (x: number, y: number, label: string, sz: number, maxW: number) => {
+    const rawLines = String(label || "").split(/\r?\n/);
+    let totalLines = 0;
+    let widest = 50;
+    const safeMax = Math.max(180, maxW);
+    for (const ln of rawLines) {
+      const est = Math.max(24, ln.length * sz * 0.62);
+      widest = Math.max(widest, Math.min(est, safeMax));
+      totalLines += Math.max(1, Math.ceil(est / safeMax));
+    }
+    totalLines = Math.max(1, totalLines);
+    return {
+      x1: x,
+      y1: y,
+      x2: x + Math.min(widest, safeMax),
+      y2: y + totalLines * Math.round(sz * 1.44)
+    };
+  };
+  const getStudyBoardElemBox = (raw: any, textMaxWOverride?: number) => {
+    const p = parseStudyBoardElem(raw);
+    if (!p) return null;
+    const { parts, kind, coords, nums } = p;
+    let x1 = 0, y1 = 0, x2 = 100, y2 = 40;
+    const label = parts[1] || kind;
+    if (kind === "text" || kind === "label") {
+      x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
+      const sz = parseFloat(parts[2] || "") || 16;
+      const maxW = textMaxWOverride ?? Math.max(220, 900 - x1 - 28);
+      const tb = measureServerTextBox(x1, y1, parts[1] || "", sz, maxW);
+      x2 = tb.x2; y2 = tb.y2;
+    } else if (kind === "rect" || kind === "box") {
+      x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
+      x2 = x1 + (nums[2] ?? 120); y2 = y1 + (nums[3] ?? 60);
+    } else if (kind === "circle") {
+      const cx = nums[0] ?? 450, cy = nums[1] ?? 280, r = nums[2] ?? 45;
+      x1 = cx - r; y1 = cy - r; x2 = cx + r; y2 = cy + r;
+    } else if (kind === "ellipse" || kind === "oval") {
+      const cx = nums[0] ?? 450, cy = nums[1] ?? 280, rx = nums[2] ?? 80, ry = nums[3] ?? 50;
+      x1 = cx - rx; y1 = cy - ry; x2 = cx + rx; y2 = cy + ry;
+    } else if (kind === "diamond") {
+      const cx = nums[0] ?? 450, cy = nums[1] ?? 260, w = nums[2] ?? 120, h = nums[3] ?? 70;
+      x1 = cx - w / 2; y1 = cy - h / 2; x2 = cx + w / 2; y2 = cy + h / 2;
+    } else if (kind === "line" || kind === "arrow") {
+      const ax = nums[0] ?? 100, ay = nums[1] ?? 100, bx = nums[2] ?? 300, by = nums[3] ?? 100;
+      x1 = Math.min(ax, bx); y1 = Math.min(ay, by); x2 = Math.max(ax, bx); y2 = Math.max(ay, by);
+    } else if (kind === "curve") {
+      const ax = nums[0] ?? 100, ay = nums[1] ?? 260, cx = nums[2] ?? 260, cy = nums[3] ?? 120, bx = nums[4] ?? 420, by = nums[5] ?? 260;
+      x1 = Math.min(ax, cx, bx); y1 = Math.min(ay, cy, by); x2 = Math.max(ax, cx, bx); y2 = Math.max(ay, cy, by);
+    } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
+      const prs = coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2 && Number.isFinite(pt[0]) && Number.isFinite(pt[1]));
+      if (prs.length < 2) return null;
+      x1 = Math.min(...prs.map((pt) => pt[0])); y1 = Math.min(...prs.map((pt) => pt[1]));
+      x2 = Math.max(...prs.map((pt) => pt[0])); y2 = Math.max(...prs.map((pt) => pt[1]));
+    } else {
+      return null;
+    }
+    return { kind, label, hasInnerLabel: Boolean(parts[1] && parts[1].trim()), x1, y1, x2, y2 };
   };
   const shiftStudyBoardElemY = (raw: any, dy: number): any => {
     if (!dy || typeof raw !== "string") return raw;
@@ -919,7 +984,6 @@ async function startServer() {
     const useLeftColumnWrap = Number.isFinite(rawShapeMinX) && rawShapeMinX >= 440;
     // 2. Cascade multi-line wrapped pre-shape prose text boxes cleanly so text lines never overlap each other
     const proseBoxes: Array<{ idx: number; x1: number; y1: number; x2: number; y2: number }> = [];
-    let lastText: { x1: number; y1: number; x2: number; y2: number } | null = null;
     for (let i = 0; i < proseLimit; i++) {
       const p = parseStudyBoardElem(out[i]);
       if (!p || (p.kind !== "text" && p.kind !== "label")) continue;
@@ -930,55 +994,33 @@ async function startServer() {
       const maxW = useLeftColumnWrap && x <= 140 && y > 68
         ? Math.max(220, rawShapeMinX - x - 28)
         : Math.max(220, 900 - x - 28);
-      const estW = Math.max(40, label.length * sz * 0.62);
-      const lines = Math.max(1, Math.ceil(estW / maxW));
-      const h = lines * Math.round(sz * 1.44);
-      if (lastText && Math.abs(x - lastText.x1) < 260 && y < lastText.y2 + 10) {
-        const dy = Math.round(lastText.y2 + 10 - y);
-        y += dy;
-        out[i] = shiftStudyBoardElemY(out[i], dy);
+      let tb = measureServerTextBox(x, y, label, sz, maxW);
+      let conflictY2 = -Infinity;
+      for (const prevBox of proseBoxes) {
+        const horizOverlap = tb.x1 <= prevBox.x2 + 16 && tb.x2 >= prevBox.x1 - 16;
+        if (horizOverlap && tb.y1 < prevBox.y2 + 10 && tb.y2 > prevBox.y1 - 4 && prevBox.y2 > conflictY2) {
+          conflictY2 = prevBox.y2;
+        }
       }
-      const box = { idx: i, x1: x, y1: y, x2: x + Math.min(estW, maxW), y2: y + h };
-      proseBoxes.push(box);
-      lastText = box;
+      if (Number.isFinite(conflictY2)) {
+        const dy = Math.round(conflictY2 + 12 - y);
+        if (dy > 0) {
+          y += dy;
+          out[i] = shiftStudyBoardElemY(out[i], dy);
+          tb = measureServerTextBox(x, y, label, sz, maxW);
+        }
+      }
+      proseBoxes.push({ idx: i, ...tb });
     }
     // 3. Push diagram shape group cleanly below any horizontally-overlapping prose block above/near it
     if (firstShapeIdx >= 0 && proseBoxes.length > 0) {
       let sMinX = Infinity, sMaxX = -Infinity, sMinY = Infinity;
       for (let i = firstShapeIdx; i < out.length; i++) {
-        const p = parseStudyBoardElem(out[i]);
-        if (!p || !shapeKinds.has(p.kind)) continue;
-        const n = p.nums;
-        let x1 = 0, x2 = 0, y1 = 0;
-        if (p.kind === "rect" || p.kind === "box") {
-          x1 = n[0] ?? 100; y1 = n[1] ?? 100; x2 = x1 + (n[2] ?? 120);
-        } else if (p.kind === "circle") {
-          const cx = n[0] ?? 450, cy = n[1] ?? 280, r = n[2] ?? 30;
-          x1 = cx - r; x2 = cx + r; y1 = cy - r;
-        } else if (p.kind === "ellipse" || p.kind === "oval") {
-          const cx = n[0] ?? 450, cy = n[1] ?? 280, rx = n[2] ?? 80, ry = n[3] ?? 50;
-          x1 = cx - rx; x2 = cx + rx; y1 = cy - ry;
-        } else if (p.kind === "diamond") {
-          const cx = n[0] ?? 450, cy = n[1] ?? 260, w = n[2] ?? 120, h = n[3] ?? 70;
-          x1 = cx - w / 2; x2 = cx + w / 2; y1 = cy - h / 2;
-        } else if (p.kind === "line" || p.kind === "arrow") {
-          x1 = Math.min(n[0] ?? 100, n[2] ?? 300); x2 = Math.max(n[0] ?? 100, n[2] ?? 300);
-          y1 = Math.min(n[1] ?? 100, n[3] ?? 100);
-        } else if (p.kind === "curve") {
-          x1 = Math.min(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
-          x2 = Math.max(n[0] ?? 100, n[2] ?? 260, n[4] ?? 420);
-          y1 = Math.min(n[1] ?? 260, n[3] ?? 120, n[5] ?? 260);
-        } else if (p.kind === "poly" || p.kind === "polygon" || p.kind === "polyline") {
-          const prs = p.coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((pt) => pt.length >= 2);
-          if (prs.length >= 2) {
-            x1 = Math.min(...prs.map((pt) => pt[0]));
-            x2 = Math.max(...prs.map((pt) => pt[0]));
-            y1 = Math.min(...prs.map((pt) => pt[1]));
-          }
-        }
-        if (Number.isFinite(x1) && x1 < sMinX) sMinX = x1;
-        if (Number.isFinite(x2) && x2 > sMaxX) sMaxX = x2;
-        if (Number.isFinite(y1) && y1 < sMinY) sMinY = y1;
+        const b = getStudyBoardElemBox(out[i]);
+        if (!b || !shapeKinds.has(b.kind)) continue;
+        if (b.x1 < sMinX) sMinX = b.x1;
+        if (b.x2 > sMaxX) sMaxX = b.x2;
+        if (b.y1 < sMinY) sMinY = b.y1;
       }
       if (Number.isFinite(sMinY)) {
         let maxProseOverlapY2 = -Infinity;
@@ -996,11 +1038,35 @@ async function startServer() {
         }
       }
     }
+    // 4. Also resolve collisions among post-shape text elements (e.g. multi-section labels)
+    if (firstShapeIdx >= 0) {
+      const seenTexts: Array<{ x1: number; y1: number; x2: number; y2: number }> = proseBoxes.map(({ x1, y1, x2, y2 }) => ({ x1, y1, x2, y2 }));
+      for (let i = firstShapeIdx; i < out.length; i++) {
+        const b = getStudyBoardElemBox(out[i]);
+        if (!b || (b.kind !== "text" && b.kind !== "label")) continue;
+        let maxCollY2 = -Infinity;
+        for (const st of seenTexts) {
+          if (b.x1 <= st.x2 + 12 && b.x2 >= st.x1 - 12 && b.y1 < st.y2 + 8 && b.y2 > st.y1 - 4 && st.y2 > maxCollY2) {
+            maxCollY2 = st.y2;
+          }
+        }
+        if (Number.isFinite(maxCollY2)) {
+          const dy = Math.round(maxCollY2 + 10 - b.y1);
+          if (dy > 0) {
+            out[i] = shiftStudyBoardElemY(out[i], dy);
+            const moved = getStudyBoardElemBox(out[i]);
+            if (moved) seenTexts.push({ x1: moved.x1, y1: moved.y1, x2: moved.x2, y2: moved.y2 });
+            continue;
+          }
+        }
+        seenTexts.push({ x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 });
+      }
+    }
     return out;
   };
   const analyzeStudyBoardLayout = (step: any) => {
     const elems = Array.isArray(step?.elements) ? step.elements : [];
-    const boxes: Array<{ idx: number; kind: string; label: string; x1: number; y1: number; x2: number; y2: number; region: string }> = [];
+    const boxes: Array<{ idx: number; kind: string; label: string; hasInnerLabel: boolean; x1: number; y1: number; x2: number; y2: number; region: string }> = [];
     const warnings: string[] = [];
     const toRegion = (cx: number, cy: number) => {
       const v = cy < 185 ? "top" : (cy < 375 ? "middle" : "bottom");
@@ -1008,54 +1074,16 @@ async function startServer() {
       return `${v}-${h}`;
     };
     elems.forEach((raw: any, idx: number) => {
-      if (typeof raw !== "string") return;
-      const parts = raw.split("|").map((s) => s.trim());
-      const head = parts[0] || "";
-      const sp = head.search(/\s/);
-      const kind = (sp >= 0 ? head.slice(0, sp) : head).toLowerCase();
-      const coords = sp >= 0 ? head.slice(sp + 1).trim() : "";
-      const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
-      let x1 = 0, y1 = 0, x2 = 100, y2 = 40, label = parts[1] || kind;
-      if (kind === "text" || kind === "label") {
-        x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
-        const sz = parseFloat(parts[2] || "") || 16;
-        const maxW = Math.max(220, 900 - x1 - 28);
-        const estW = Math.max(50, label.length * sz * 0.62);
-        const lines = Math.max(1, Math.ceil(estW / maxW));
-        x2 = x1 + Math.min(estW, maxW);
-        y2 = y1 + lines * Math.round(sz * 1.44);
-      } else if (kind === "rect" || kind === "box") {
-        x1 = nums[0] ?? 100; y1 = nums[1] ?? 100;
-        x2 = x1 + (nums[2] ?? 120); y2 = y1 + (nums[3] ?? 60);
-      } else if (kind === "circle") {
-        const cx = nums[0] ?? 450, cy = nums[1] ?? 280, r = nums[2] ?? 45;
-        x1 = cx - r; y1 = cy - r; x2 = cx + r; y2 = cy + r;
-      } else if (kind === "ellipse" || kind === "oval") {
-        const cx = nums[0] ?? 450, cy = nums[1] ?? 280, rx = nums[2] ?? 80, ry = nums[3] ?? 50;
-        x1 = cx - rx; y1 = cy - ry; x2 = cx + rx; y2 = cy + ry;
-      } else if (kind === "diamond") {
-        const cx = nums[0] ?? 450, cy = nums[1] ?? 260, w = nums[2] ?? 120, h = nums[3] ?? 70;
-        x1 = cx - w / 2; y1 = cy - h / 2; x2 = cx + w / 2; y2 = cy + h / 2;
-      } else if (kind === "line" || kind === "arrow") {
-        const ax = nums[0] ?? 100, ay = nums[1] ?? 100, bx = nums[2] ?? 300, by = nums[3] ?? 100;
-        x1 = Math.min(ax, bx); y1 = Math.min(ay, by); x2 = Math.max(ax, bx); y2 = Math.max(ay, by);
-      } else if (kind === "poly" || kind === "polygon" || kind === "polyline") {
-        const prs = coords.split(";").map((pr) => pr.trim().split(/[,\s]+/).map(Number)).filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]));
-        if (prs.length >= 2) {
-          x1 = Math.min(...prs.map((p) => p[0])); y1 = Math.min(...prs.map((p) => p[1]));
-          x2 = Math.max(...prs.map((p) => p[0])); y2 = Math.max(...prs.map((p) => p[1]));
-        }
-      } else {
-        return;
-      }
-      const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
-      const box = { idx, kind, label: label.slice(0, 48), x1: Math.round(x1), y1: Math.round(y1), x2: Math.round(x2), y2: Math.round(y2), region: toRegion(cx, cy) };
+      const b = getStudyBoardElemBox(raw);
+      if (!b) return;
+      const cx = (b.x1 + b.x2) / 2, cy = (b.y1 + b.y2) / 2;
+      const box = { idx, kind: b.kind, label: b.label.slice(0, 48), hasInnerLabel: b.hasInnerLabel, x1: Math.round(b.x1), y1: Math.round(b.y1), x2: Math.round(b.x2), y2: Math.round(b.y2), region: toRegion(cx, cy) };
       boxes.push(box);
       if (box.x1 < 5 || box.y1 < 5) {
-        warnings.push(`OUT_OF_BOUNDS: [${idx}] ${kind} "${box.label}" (${box.x1},${box.y1}) clips off top-left edge (<5).`);
+        warnings.push(`OUT_OF_BOUNDS: [${idx}] ${b.kind} "${box.label}" (${box.x1},${box.y1}) clips off top-left edge (<5).`);
       }
     });
-    const solidKinds = new Set(["text", "label", "rect", "box", "circle", "ellipse", "oval", "diamond"]);
+    const solidKinds = new Set(["text", "label", "rect", "box", "circle", "ellipse", "oval", "diamond", "poly", "polygon"]);
     for (let i = 0; i < boxes.length; i++) {
       if (!solidKinds.has(boxes[i].kind)) continue;
       for (let j = i + 1; j < boxes.length; j++) {
@@ -3296,11 +3324,11 @@ async function startServer() {
                   {
                     name: "draw_study_board",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Single INFINITE interactive teacher whiteboard (circle, ellipse, rect, diamond, line, arrow, curve, poly, text, svg). GUARDRAILS: (1) ONE INFINITE BOARD BY DEFAULT (NOT A4 slides): keep building/adding onto the SAME active board using append=true below existing content (freeSpace) or on the right column — NEVER create extra slides unless user explicitly asks for a new slide/A4 page! (2) Structure notes cleanly: 1. Heading (LEFT-aligned at x=40, y=32 or y=lastBottom+44, #fbbf24, size 24 — NEVER x=450), 2. Definition, 3. Explanation / Example. Place compact notes on LEFT (x=40..440) and Diagram on RIGHT (x=480..860) OR stack diagram cleanly below text on the infinite canvas. (3) To fix/update anything on active board, ALWAYS use action='edit' (either full updated 'elements' including heading+body OR 'target'+'replacement') — partial edit arrays preserve untouched items, NEVER use action='draw' or 'clear' for fixes! (4) Call action='read' FIRST when asked what user highlighted or what is currently on board. (5) NEVER call action='theme' unless user asks to switch whiteboard/chalkboard.",
+                    description: "Single INFINITE interactive teacher whiteboard (rect, circle, ellipse, diamond, poly/triangle, line, arrow, curve, text with \\n, svg). USER TOOLS AVAILABLE ON BOARD: Pen + Smart Shape/Handwriting OCR, Basic Shapes tool, Fill bucket (stores '|fill'), Direct multi-line Text tool, Mark highlighter (sends userHighlighted), Select/Group/Ungroup, Left-Click-Hold Grab & Move, Copy-Paste (Ctrl+C/V), and 'Show Meera' (sends board JPEG snapshot). TEACHING GUARDRAILS: (1) Teach step-by-step on ONE INFINITE BOARD using append=true below freeSpace (y > lastBottom+44) or on the right column — NEVER create extra slides unless asked! (2) Structure cleanly: Heading (LEFT x=40, y=32 or lastBottom+44, #fbbf24, size 24), Definition, Explanation/Example on LEFT (x=40..420) and color-coded filled Diagram on RIGHT (x=480..860) OR stacked cleanly below. (3) Use translucent fills like '|rgba(56,189,248,0.28)' inside rect/circle/ellipse/diamond/poly so diagrams look like a real teacher's colored board. (4) Use action='edit' to fix overlaps/updates in-place without wiping untouched items. (5) Call action='read' FIRST when user marks something or asks about board contents; if user refers to unconverted freehand pen ink not visible in elements, ask them to click 'Show Meera'. (6) NEVER call action='theme' unless user asks.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
-                        action: { type: Type.STRING, enum: ["draw", "read", "edit", "erase", "move", "highlight", "undo", "clear_ink", "clear", "new_slide", "delete_slide", "prev_slide", "next_slide", "goto_slide", "zoom", "center", "pan", "font_size", "theme", "export_png", "close"], description: "WHEN TO USE: draw=new topic (MUST pass append=true when adding a child node/branch onto current diagram so parent nodes don't vanish; NEVER put generic 'Node'/'Left' inside circle AND duplicate 'text' at same center—put the value directly like 'circle 450,150,40|10'); read=inspect slide + userHighlighted; edit=in-place fix; erase/move/highlight/undo/clear_ink/clear/nav/view." },
+                        action: { type: Type.STRING, enum: ["draw", "read", "edit", "erase", "move", "highlight", "undo", "clear_ink", "clear", "new_slide", "delete_slide", "prev_slide", "next_slide", "goto_slide", "zoom", "center", "pan", "font_size", "theme", "export_png", "close"], description: "draw=draw/append step-by-step (pass append=true to build progressively); read=inspect active elements, layoutMap, warnings, freeSpace & userHighlighted (from Mark tool); edit=in-place fix preserving untouched elements; move/erase/highlight/undo/clear_ink/clear/nav/view." },
                         target: { type: Type.STRING, description: "Keyword, label, or numeric index ('0') matching an item on the active slide for edit/erase/move/highlight." },
                         replacement: { type: Type.STRING, description: "Plain text ONLY (e.g. 'BF: +2' or substring 'BF') when editing text/label — do NOT nest 'text x,y|...' unless replacing the entire element spec." },
                         dx: { type: Type.NUMBER, description: "Horizontal pixel delta in 900x560 space for action='move' or screen px for action='pan'." },
@@ -3312,7 +3340,7 @@ async function startServer() {
                         title: { type: Type.STRING, description: "Clear topic/step title (e.g. 'Ohm Law Circuit', 'Binary Tree Insertion', 'AVL LL Rotation')." },
                         diagram_type: { type: Type.STRING, enum: ["scene", "notes", "tree", "linked_list", "array", "flow", "compare", "math", "code_trace"], description: "Prefer 'scene' with elements/svg to draw freely with circles, arrows, boxes, curves, and labels! Use 'notes' for pure text/definitions." },
                         font_style: { type: Type.STRING, enum: ["handwritten", "normal", "serif", "mono"], description: "Default 'handwritten' (teacher pen style). Use 'serif' or 'normal' (Times New Roman) ONLY when the user explicitly asks for normal/computer/Times New Roman text." },
-                        elements: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Freehand/vector primitives in 900x560 world coords (for diagram_type='scene' or overlay): 'rect x,y,w,h|label|color', 'circle cx,cy,r|label|color', 'ellipse cx,cy,rx,ry|label|color', 'diamond cx,cy,w,h|label|color', 'line x1,y1,x2,y2|color|dashed', 'arrow x1,y1,x2,y2|label|color', 'curve x1,y1,cx,cy,x2,y2|label|color', 'poly x1,y1;x2,y2;x3,y3|label|color', 'text x,y|content|size|color'." },
+                        elements: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Vector primitives in 900x560 world coords (for diagram_type='scene' or overlay). Supports optional translucent fill as p3: 'rect x,y,w,h|label|stroke|fill', 'circle cx,cy,r|label|stroke|fill', 'ellipse cx,cy,rx,ry|label|stroke|fill', 'diamond cx,cy,w,h|label|stroke|fill', 'poly x1,y1;x2,y2;x3,y3|label|stroke|fill' (triangles/polygons), 'line x1,y1,x2,y2|color|dashed', 'arrow x1,y1,x2,y2|label|color', 'curve x1,y1,cx,cy,x2,y2|label|color', 'text x,y|line1\\nline2|size|color'. Example filled box: 'rect 480,100,150,64|Root|#38bdf8|rgba(56,189,248,0.28)'." },
                         svg: { type: Type.STRING, description: "Optional raw <svg viewBox='0 0 900 560'>...</svg> markup for ANY complex diagram (circuits, organic rings, waveforms, math graphs, ER/UML, axes, custom sketches) on transparent background using bright colors (#f8fafc, #38bdf8, #fbbf24, #fb7185)." },
                         nodes: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Structured template items. Tree: ['30 [BF:+2]', '20->30.L']. LinkedList: ['10*', '20', 'NULL']. Array: ['50*', '30', '10^']. Flow: ['A->B']. Compare: ['Col1|Col2']." },
                         notes: { type: Type.ARRAY, items: { type: Type.STRING }, description: "Teacher board notes: definitions, rules, properties, formulas, or exam points rendered cleanly word-wrapped." },
@@ -3802,29 +3830,12 @@ async function startServer() {
                               const getBoxBounds = (list: any[]) => {
                                 let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
                                 for (const el of list) {
-                                  const sp = parseStudyBoardElem(el);
-                                  if (!sp) continue;
-                                  const n = sp.nums;
-                                  let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-                                  if (sp.kind === "text" || sp.kind === "label") {
-                                    x1 = n[0] ?? 40; y1 = n[1] ?? 40;
-                                    const sz = parseFloat(sp.parts[2] || "") || 16;
-                                    const estW = Math.max(40, (sp.parts[1] || "").length * sz * 0.62);
-                                    const maxW = Math.max(220, 900 - x1 - 28);
-                                    const lines = Math.max(1, Math.ceil(estW / maxW));
-                                    x2 = x1 + Math.min(estW, maxW); y2 = y1 + lines * Math.round(sz * 1.44);
-                                  } else if (sp.kind === "circle") {
-                                    const r = n[2] ?? 30; x1 = (n[0] ?? 0) - r; x2 = (n[0] ?? 0) + r; y1 = (n[1] ?? 0) - r; y2 = (n[1] ?? 0) + r;
-                                  } else if (sp.kind === "rect" || sp.kind === "box") {
-                                    x1 = n[0] ?? 0; y1 = n[1] ?? 0; x2 = x1 + (n[2] ?? 100); y2 = y1 + (n[3] ?? 60);
-                                  } else if (sp.kind === "ellipse" || sp.kind === "oval") {
-                                    x1 = (n[0] ?? 0) - (n[2] ?? 60); x2 = (n[0] ?? 0) + (n[2] ?? 60); y1 = (n[1] ?? 0) - (n[3] ?? 40); y2 = (n[1] ?? 0) + (n[3] ?? 40);
-                                  } else if (sp.kind === "diamond") {
-                                    x1 = (n[0] ?? 0) - (n[2] ?? 100) / 2; x2 = (n[0] ?? 0) + (n[2] ?? 100) / 2; y1 = (n[1] ?? 0) - (n[3] ?? 60) / 2; y2 = (n[1] ?? 0) + (n[3] ?? 60) / 2;
-                                  } else if (sp.kind === "line" || sp.kind === "arrow") {
-                                    x1 = Math.min(n[0] ?? 0, n[2] ?? 0); x2 = Math.max(n[0] ?? 0, n[2] ?? 0); y1 = Math.min(n[1] ?? 0, n[3] ?? 0); y2 = Math.max(n[1] ?? 0, n[3] ?? 0);
-                                  } else continue;
-                                  if (x1 < minX) minX = x1; if (y1 < minY) minY = y1; if (x2 > maxX) maxX = x2; if (y2 > maxY) maxY = y2;
+                                  const b = getStudyBoardElemBox(el);
+                                  if (!b) continue;
+                                  if (b.x1 < minX) minX = b.x1;
+                                  if (b.y1 < minY) minY = b.y1;
+                                  if (b.x2 > maxX) maxX = b.x2;
+                                  if (b.y2 > maxY) maxY = b.y2;
                                 }
                                 return { minX, minY, maxX, maxY };
                               };
