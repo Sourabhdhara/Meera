@@ -140,7 +140,7 @@ class MeeraLiveClient {
                   this.sendDiag('worklet_underrun', { count: d.count });
                 } else if (d.type === 'drained') {
                   if (!this.serverTurnActive && this.currentState === 'speaking') {
-                    this.echoGraceUntil = Date.now() + 240;
+                    this.echoGraceUntil = Date.now() + 340;
                     this._pendingPcmByte = null;
                     this.setState('listening');
                   }
@@ -225,19 +225,24 @@ class MeeraLiveClient {
               : (this.activeSources.length > 0);
             const isAudioStreaming =
               hasQueuedAudio ||
-              (this.serverTurnActive && (Date.now() - this._lastAudioChunkAt < 350));
+              (this.serverTurnActive && (Date.now() - this._lastAudioChunkAt < 1200));
             const isEchoProtected =
               this.currentState === 'speaking' ||
               isAudioStreaming ||
               Date.now() < this.echoGraceUntil;
 
+            const bargeInRmsThreshold = Math.max(0.045, this._noiseFloorRms * 3.8);
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
-                this._bargeInHoldFrames--;
-              } else if (rms >= 0.030) {
+                if (rms >= 0.024) {
+                  this._bargeInHoldFrames--;
+                } else {
+                  this._bargeInHoldFrames = Math.max(0, this._bargeInHoldFrames - 2);
+                }
+              } else if (rms >= bargeInRmsThreshold) {
                 this._bargeInStreak++;
-                if (this._bargeInStreak >= 2) {
-                  // Sustained close-mic user speech detected -> allow barge-in for next ~400ms
+                if (this._bargeInStreak >= 4) {
+                  // Sustained ~256ms close-mic user speech detected -> allow deliberate barge-in
                   this._bargeInHoldFrames = 6;
                 } else {
                   return;
@@ -298,11 +303,13 @@ class MeeraLiveClient {
               this._preSpeechFrame = null;
             }
 
+            const isActiveSpeechFrame = isEchoProtected || frameToSend === inputData;
             if (preBufferToSend && this.ws && this.ws.readyState === WebSocket.OPEN) {
               const prePcm = floatTo16BitPCM(preBufferToSend);
               this.ws.send(JSON.stringify({
                 audio: arrayBufferToBase64(prePcm),
-                sampleRate: this.inputAudioCtx?.sampleRate || 16000
+                sampleRate: this.inputAudioCtx?.sampleRate || 16000,
+                speech: true
               }));
             }
 
@@ -311,7 +318,8 @@ class MeeraLiveClient {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
               this.ws.send(JSON.stringify({
                 audio: base64Audio,
-                sampleRate: this.inputAudioCtx?.sampleRate || 16000
+                sampleRate: this.inputAudioCtx?.sampleRate || 16000,
+                speech: isActiveSpeechFrame
               }));
             }
           };
@@ -375,7 +383,7 @@ class MeeraLiveClient {
             } else {
               setTimeout(() => {
                 if (!this.serverTurnActive && this.activeSources.length === 0 && this.currentState === 'speaking') {
-                  this.echoGraceUntil = Date.now() + 240;
+                  this.echoGraceUntil = Date.now() + 340;
                   this.nextStartTime = 0;
                   this._pendingPcmByte = null;
                   this.setState('listening');
@@ -547,7 +555,7 @@ class MeeraLiveClient {
           // Wait for server turnComplete before opening mic gate, plus 220ms room echo decay grace.
           setTimeout(() => {
             if (!this.serverTurnActive && this.activeSources.length === 0 && this.currentState === 'speaking') {
-              this.echoGraceUntil = Date.now() + 220;
+              this.echoGraceUntil = Date.now() + 340;
               this.setState('listening');
               this.nextStartTime = 0;
               this._pendingPcmByte = null;

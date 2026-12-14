@@ -14,8 +14,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
     this.flushing = false;
     this.underrunCount = 0;
     this.turnHadUnderrun = false;
-    this.prebufferSec = 1.80; // Initial cushion absorbs ~14s Gemini generation pauses; short turns flush immediately on turnComplete
-    this.resumePrebufferSec = 0.35; // Fast recovery after mid-turn underrun so playback doesn't stall for 2s+
+    this.prebufferSec = 0.95; // ~0.95s cushion absorbs 600-950ms Gemini stream gaps; short turns flush immediately on turnComplete
+    this.resumePrebufferSec = 0.95; // Rebuild ~0.95s cushion after an underrun so playback doesn't stutter repeatedly every 300ms
     this.fadeInLeft = 0;
 
     this.port.onmessage = (event) => {
@@ -55,8 +55,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
             this.fadeInLeft = 96;
           }
         } else {
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.40) {
-            this.prebufferSec = Math.max(1.40, this.prebufferSec - 0.10);
+          if (!this.turnHadUnderrun && this.prebufferSec > 0.85) {
+            this.prebufferSec = Math.max(0.85, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -95,8 +95,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.flushing = false;
-          if (!this.turnHadUnderrun && this.prebufferSec > 1.40) {
-            this.prebufferSec = Math.max(1.40, this.prebufferSec - 0.10);
+          if (!this.turnHadUnderrun && this.prebufferSec > 0.85) {
+            this.prebufferSec = Math.max(0.85, this.prebufferSec - 0.10);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({ type: 'drained' });
@@ -108,7 +108,7 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.writePos = 0;
           this.started = false;
           this.turnHadUnderrun = true;
-          this.prebufferSec = Math.min(2.50, this.prebufferSec + 0.30);
+          this.prebufferSec = Math.min(1.80, this.prebufferSec + 0.25);
           this.underrunCount++;
           this.port.postMessage({ type: 'underrun', count: this.underrunCount, prebufferMs: Math.round(this.prebufferSec * 1000) });
         }

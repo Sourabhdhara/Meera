@@ -25,7 +25,7 @@ import {
 } from "./server_db";
 import { DATA_DIR } from "./server_paths";
 import { manageSchedulesAction } from "./cron_scheduler";
-import { maskApiKey } from "./key_vault";
+import { keyMultiplexer, maskApiKey } from "./key_vault";
 
 const execFileAsync = promisify(execFile);
 
@@ -115,13 +115,7 @@ export interface BenFailoverContext {
   generateFn?: (apiKey: string, model: string, contents: any[], systemInstruction?: string, tools?: any[]) => Promise<any>;
 }
 
-const keyModelCooldowns = new Map<string, number>();
 const aiClientsByKey = new Map<string, GoogleGenAI>();
-let globalBenKeyCursor = 0;
-
-function getKeyCooldownId(apiKey: string): string {
-  return crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
-}
 
 function getBenAiClient(apiKey: string): GoogleGenAI {
   let client = aiClientsByKey.get(apiKey);
@@ -135,27 +129,6 @@ function getBenAiClient(apiKey: string): GoogleGenAI {
   return client;
 }
 
-type BenErrorKind = "rpd_quota" | "rpm_quota" | "transient" | "auth" | "model_not_found" | "other";
-
-function classifyBenApiError(err: any): BenErrorKind {
-  const msg = String(err?.message || err || "");
-  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily/i.test(msg)) return "rpd_quota";
-  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|PerMinute/i.test(msg)) return "rpm_quota";
-  if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
-  if (/404|not found|is not supported/i.test(msg)) return "model_not_found";
-  if (/\b500\b|\b502\b|\b503\b|\b504\b|UNAVAILABLE|INTERNAL|overloaded|high demand|fetch failed|ECONNRESET|ETIMEDOUT|timeout/i.test(msg)) {
-    return "transient";
-  }
-  return "other";
-}
-
-function getCooldownDurationMs(kind: BenErrorKind): number {
-  if (kind === "rpd_quota" || kind === "auth") return 30 * 60 * 1000;
-  if (kind === "rpm_quota") return 65 * 1000;
-  if (kind === "transient") return 15 * 1000;
-  return 0;
-}
-
 async function callBenGeminiWithFailover(params: {
   ctx: BenFailoverContext;
   models: string[];
@@ -167,27 +140,17 @@ async function callBenGeminiWithFailover(params: {
   if (keys.length === 0) throw new Error("No Gemini API key available for Ben.");
 
   const baseSlot = Number(params.ctx.baseSlotNumber) || 3;
-  const startIdx = Math.max(0, Number(params.ctx.activeKeyIndex) || 0) % keys.length;
-  const now = Date.now();
   let lastErr: any = null;
 
   const tryLoop = async (respectCooldowns: boolean) => {
     for (const model of params.models) {
       let modelUnavailableEverywhere = false;
-      for (let offset = 0; offset < keys.length; offset++) {
-        const keyIdx = (startIdx + offset) % keys.length;
-        const key = keys[keyIdx];
+      const orderedKeys = keyMultiplexer.rankCandidates(keys, model, "brain3:ben", respectCooldowns);
+      for (const key of orderedKeys) {
+        const keyIdx = keys.indexOf(key);
         const mask = maskApiKey(key);
-        const keyId = getKeyCooldownId(key);
-        const cdKey = `${keyId}::${model}`;
-        const authCdKey = `${keyId}::__AUTH__`;
-
-        if (respectCooldowns) {
-          if ((keyModelCooldowns.get(authCdKey) || 0) > now) continue;
-          if ((keyModelCooldowns.get(cdKey) || 0) > now) continue;
-        }
-
-        const slotNum = baseSlot + keyIdx;
+        const slotNum = baseSlot + Math.max(0, keyIdx);
+        const releaseLease = keyMultiplexer.acquireSpecificLease("brain3:ben", key);
         try {
           const res = params.ctx.generateFn
             ? await params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
@@ -204,6 +167,7 @@ async function callBenGeminiWithFailover(params: {
                   : {})
               });
 
+          keyMultiplexer.reportSuccess(key);
           if (params.ctx.activeKeyIndex !== keyIdx) {
             const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
             if (params.ctx.activeKeyIndex !== undefined) {
@@ -219,14 +183,9 @@ async function callBenGeminiWithFailover(params: {
           return { res, modelUsed: model, keySlotUsed: slotNum };
         } catch (err: any) {
           lastErr = err;
-          const kind = classifyBenApiError(err);
+          const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
           const msg = String(err?.message || err);
-          const cooldownMs = getCooldownDurationMs(kind);
-          if (kind === "auth") {
-            keyModelCooldowns.set(authCdKey, Date.now() + cooldownMs);
-          } else if (cooldownMs > 0) {
-            keyModelCooldowns.set(cdKey, Date.now() + cooldownMs);
-          } else if (kind === "model_not_found") {
+          if (kind === "model_not_found") {
             modelUnavailableEverywhere = true;
             params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
               slot: slotNum,
@@ -245,7 +204,9 @@ async function callBenGeminiWithFailover(params: {
             keyMask: mask,
             error: msg.slice(0, 140)
           });
-          console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating...`);
+          console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating via multiplexer...`);
+        } finally {
+          releaseLease();
         }
       }
       if (modelUnavailableEverywhere) continue;
@@ -256,9 +217,8 @@ async function callBenGeminiWithFailover(params: {
   const firstAttempt = await tryLoop(true);
   if (firstAttempt) return firstAttempt;
 
-  // If cached cooldowns skipped entries, clear stale cooldowns and try one fresh pass before giving up.
-  if (keyModelCooldowns.size > 0) {
-    keyModelCooldowns.clear();
+  if (keyMultiplexer.hasCooldowns()) {
+    keyMultiplexer.clearAllCooldowns();
     const retryAttempt = await tryLoop(false);
     if (retryAttempt) return retryAttempt;
   }
@@ -401,10 +361,20 @@ function registerBrowserExitHook() {
   });
 }
 
+function isBrowserSessionAlive(entry: BrowserSessionEntry): boolean {
+  try {
+    if (entry.browser && entry.browser.connected === false) return false;
+    if (entry.page && typeof entry.page.isClosed === "function" && entry.page.isClosed()) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function pruneIdleBrowserSessions() {
   const now = Date.now();
   for (const [id, entry] of browserSessions.entries()) {
-    if (now - entry.lastUsedAt > BROWSER_SESSION_IDLE_MS) {
+    if (!isBrowserSessionAlive(entry) || now - entry.lastUsedAt > BROWSER_SESSION_IDLE_MS) {
       browserSessions.delete(id);
       await closeBrowserEntrySafely(entry);
     }
@@ -618,6 +588,11 @@ async function inspectWebUiWithPuppeteer(
     const sid = String(params.sessionId || "").trim();
     const entry = browserSessions.get(sid);
     if (!entry) return { ok: false, error: `Browser session '${sid}' not found (it may have timed out or closed).` };
+    if (!isBrowserSessionAlive(entry)) {
+      browserSessions.delete(sid);
+      await closeBrowserEntrySafely(entry);
+      return { ok: false, error: `Browser session '${sid}' was closed or disconnected.` };
+    }
     entry.lastUsedAt = Date.now();
     let navigateUrl: string | undefined;
     if (params.url && params.url.trim()) {
@@ -741,6 +716,12 @@ function killProcessTreeSync(pid: number) {
   } catch {}
 }
 
+function isDirectShellWriteToMeeraSource(commandOrScript: string): boolean {
+  return /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?(?:[^'"]*[\\/])?(server|renderer|electron|WhatsApp_MCP_New)[\\/]/i.test(
+    String(commandOrScript || "")
+  );
+}
+
 async function manageBackgroundProcess(
   params: {
     action: string;
@@ -838,7 +819,7 @@ async function manageBackgroundProcess(
   if (action === "start") {
     const cmdText = String(params.command || "").trim();
     if (!cmdText) return { ok: false, error: "command is required for action='start'." };
-    if (/(?:>|Set-Content|Add-Content|Out-File)\s+['"]?[^'"]*\\(server|renderer|electron|WhatsApp_MCP_New)\\/i.test(cmdText)) {
+    if (isDirectShellWriteToMeeraSource(cmdText)) {
       return { ok: false, blocked: true, error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead." };
     }
     const activeCount = Array.from(bgProcesses.values()).filter((p) => p.alive).length;
@@ -1181,6 +1162,7 @@ export interface Slot3Checkpoint {
   completedSteps: string[];
   filesTouched: string[];
   remainingWork: string;
+  autoApplyAfterVerify?: boolean;
 }
 
 export interface Slot3JobRecord {
@@ -1190,6 +1172,9 @@ export interface Slot3JobRecord {
   status: "running" | "completed" | "awaiting_approval" | "paused_checkpoint" | "interrupted" | "cancelled" | "failed";
   phase?: number;
   parentJobId?: string;
+  autoApplyAfterVerify?: boolean;
+  appliedProposalId?: string;
+  rolledBackProposalId?: string;
   startedAt: string;
   finishedAt?: string;
   steps: string[];
@@ -1234,6 +1219,7 @@ function dbToJobRecord(row: AgentJobDbRecord): Slot3JobRecord {
     status: (row.status as Slot3JobRecord["status"]) || "completed",
     phase: Number(row.phase) || 1,
     ...(row.parent_job_id ? { parentJobId: row.parent_job_id } : {}),
+    ...(checkpoint?.autoApplyAfterVerify ? { autoApplyAfterVerify: true } : {}),
     startedAt: row.started_at,
     ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
     steps: Array.isArray(steps) ? steps : [],
@@ -1485,7 +1471,7 @@ function buildSlot3ToolDeclarations() {
     },
     {
       name: "propose_meera_update",
-      description: "Stage a verified code change proposal for MEERA's own codebase (server/, renderer/, WhatsApp_MCP_New/) so Sourabh can approve before applying. Validates all edits exist verbatim on disk first.",
+      description: "Stage (and ALWAYS pre-test inside an isolated sandbox copy first!) a code change proposal for MEERA's own codebase (server/, renderer/, WhatsApp_MCP_New/). Validates snippets, runs syntax/JSON checks + `npm run build` + optional `test_command` in an isolated sandbox BEFORE touching live files. If `auto_apply=true` (ONLY valid when Sourabh explicitly gave permission in this task) and sandbox tests pass, applies + builds + commits to live repo so you can immediately run post-apply trace/verification (and call `rollback_meera_update` if anything breaks).",
       parameters: {
         type: Type.OBJECT,
         properties: {
@@ -1495,9 +1481,41 @@ function buildSlot3ToolDeclarations() {
           edits_json: {
             type: Type.STRING,
             description: "JSON array of objects: [{\"action\":\"edit\",\"path\":\"server/foo.ts\",\"target\":\"exact text\",\"replacement\":\"new text\"}] or action='write' with 'content'."
+          },
+          test_command: {
+            type: Type.STRING,
+            description: "Optional PowerShell/Node verification command to run inside the isolated sandbox copy AFTER edits + build succeed (e.g. unit/smoke script verifying the fix before applying live)."
+          },
+          auto_apply: {
+            type: Type.BOOLEAN,
+            description: "Set true ONLY when the task grants explicit permission to implement live after sandbox tests verify passing. Still blocked automatically if pre-apply sandbox tests fail or task is not pre-authorized."
           }
         },
         required: ["title", "why", "plan", "edits_json"]
+      }
+    },
+    {
+      name: "rollback_meera_update",
+      description: "Immediately reverts an applied MEERA update proposal using its saved pre-apply snapshot, rebuilds `dist/server.cjs`, commits the clean revert in Git, marks the proposal `rolled_back`, and records what went wrong. Call whenever post-apply tracing/verification shows a regression or failure.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          proposal_id: { type: Type.STRING, description: "Applied proposal_id to revert." },
+          reason: { type: Type.STRING, description: "Exact observed regression, error, or failed check triggering rollback." }
+        },
+        required: ["proposal_id", "reason"]
+      }
+    },
+    {
+      name: "message_team_agent",
+      description: "Send a direct update, blocker, or question mid-task to Meera (Brain 1 voice companion, hub coordinator).",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          target: { type: Type.STRING, enum: ["meera"], description: "Always 'meera' (hub coordinator)." },
+          message: { type: Type.STRING, description: "Clear update or question for Meera / Sourabh." }
+        },
+        required: ["target", "message"]
       }
     }
   ];
@@ -1517,11 +1535,161 @@ async function generateSlot3StepWithFallback(
 
 async function runCommandChecked(cmd: string, args: string[], cwd: string, timeoutMs = 90000): Promise<{ ok: boolean; out: string }> {
   try {
-    const { stdout, stderr } = await execFileAsync(cmd, args, { cwd, windowsHide: true, timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
+    // Node.js 22+ on Windows rejects .cmd/.bat with EINVAL unless shell: true is enabled.
+    const needsWinShell = process.platform === "win32" && /\.(cmd|bat)$/i.test(cmd);
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      cwd,
+      windowsHide: true,
+      timeout: timeoutMs,
+      maxBuffer: 2 * 1024 * 1024,
+      ...(needsWinShell ? { shell: true } : {})
+    });
     return { ok: true, out: `${stdout || ""}\n${stderr || ""}`.trim() };
   } catch (err: any) {
     const out = `${err?.stdout || ""}\n${err?.stderr || ""}\n${err?.message || err}`.trim();
     return { ok: false, out };
+  }
+}
+
+interface StoredRollbackEntry {
+  relPath: string;
+  existed: boolean;
+  contentB64?: string;
+}
+
+interface StoredRollbackBundle {
+  proposalId: string;
+  commitHash: string;
+  relPaths: string[];
+  entries: StoredRollbackEntry[];
+  createdAt: string;
+}
+
+const ROLLBACK_DIR = path.join(DATA_DIR, "agent_rollbacks");
+const SANDBOX_SKIP_DIRS = new Set(["node_modules", ".git", "dist", "agent_screenshots", "agent_browser_profile", ".gemini"]);
+
+function copyDirLightSync(srcDir: string, dstDir: string) {
+  if (!fs.existsSync(srcDir)) return;
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (SANDBOX_SKIP_DIRS.has(entry.name)) continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      copyDirLightSync(srcPath, dstPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function applyNormalizedEditsToRoot(normalized: Slot3StagedEdit[], targetRoot: string): string[] {
+  const touchedRel: string[] = [];
+  const seen = new Set<string>();
+  for (const item of normalized) {
+    const absPath = resolvePathAgainstRoot(item.path, targetRoot);
+    if (item.action === "edit") {
+      const current = fs.readFileSync(absPath, "utf-8");
+      if (!current.includes(item.target!)) {
+        throw new Error(`Target snippet drifted before apply in '${item.path}'.`);
+      }
+      fs.writeFileSync(absPath, current.replace(item.target!, () => item.replacement!), "utf-8");
+    } else {
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, item.content!, "utf-8");
+    }
+    if (!seen.has(item.path)) {
+      seen.add(item.path);
+      touchedRel.push(item.path);
+    }
+  }
+  return touchedRel;
+}
+
+async function verifyTouchedFileSyntaxInRoot(relPaths: string[], rootDir: string): Promise<void> {
+  for (const relPath of relPaths) {
+    const absPath = resolvePathAgainstRoot(relPath, rootDir);
+    if (/\.(js|mjs|cjs)$/i.test(absPath)) {
+      const syn = await runCommandChecked(process.execPath, ["--check", absPath], rootDir, 20000);
+      if (!syn.ok) {
+        throw new Error(`Syntax check failed for ${relPath}: ${syn.out}`);
+      }
+    } else if (/\.json$/i.test(absPath)) {
+      try {
+        JSON.parse(fs.readFileSync(absPath, "utf-8"));
+      } catch (jsonErr: any) {
+        throw new Error(`JSON syntax check failed for ${relPath}: ${jsonErr?.message || jsonErr}`);
+      }
+    }
+  }
+}
+
+export async function runPreApplySandboxVerify(
+  sandboxId: string,
+  normalized: Slot3StagedEdit[],
+  appRoot: string,
+  testCommand?: string
+): Promise<{ ok: boolean; verifySummary?: string; error?: string }> {
+  const cleanTestCmd = String(testCommand || "").trim();
+  if (cleanTestCmd && isDirectShellWriteToMeeraSource(cleanTestCmd)) {
+    return { ok: false, error: "Sandbox test_command cannot write into real MEERA source paths." };
+  }
+  const sandboxDir = path.join(DATA_DIR, "agent_sandbox", sandboxId);
+  const nmLink = path.join(sandboxDir, "node_modules");
+  try {
+    fs.rmSync(sandboxDir, { recursive: true, force: true });
+    fs.mkdirSync(sandboxDir, { recursive: true });
+
+    for (const dirName of ["server", "renderer", "electron", "scripts", "WhatsApp_MCP_New"]) {
+      const src = path.join(appRoot, dirName);
+      if (fs.existsSync(src)) copyDirLightSync(src, path.join(sandboxDir, dirName));
+    }
+    for (const rootFile of ["package.json", "tsconfig.json"]) {
+      const srcFile = path.join(appRoot, rootFile);
+      if (fs.existsSync(srcFile)) fs.copyFileSync(srcFile, path.join(sandboxDir, rootFile));
+    }
+    // Ensure any custom non-standard relative file in edits also exists inside sandboxDir
+    for (const item of normalized) {
+      const srcPath = resolvePathAgainstRoot(item.path, appRoot);
+      const dstPath = resolvePathAgainstRoot(item.path, sandboxDir);
+      if (fs.existsSync(srcPath) && !fs.existsSync(dstPath)) {
+        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+        fs.copyFileSync(srcPath, dstPath);
+      }
+    }
+    const realNm = path.join(appRoot, "node_modules");
+    if (fs.existsSync(realNm)) {
+      fs.symlinkSync(realNm, nmLink, process.platform === "win32" ? "junction" : "dir");
+    }
+
+    const touchedRel = applyNormalizedEditsToRoot(normalized, sandboxDir);
+    await verifyTouchedFileSyntaxInRoot(touchedRel, sandboxDir);
+
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    const buildRes = await runCommandChecked(npmCmd, ["run", "build"], sandboxDir, 90000);
+    if (!buildRes.ok) {
+      return { ok: false, error: `Sandbox build failed: ${buildRes.out.slice(-800)}` };
+    }
+
+    let testNote = "syntax + sandbox npm run build passed";
+    if (cleanTestCmd) {
+      const shellCmd = process.platform === "win32" ? "powershell.exe" : "sh";
+      const shellArgs = process.platform === "win32"
+        ? ["-NoProfile", "-NonInteractive", "-Command", cleanTestCmd]
+        : ["-c", cleanTestCmd];
+      const testRes = await runCommandChecked(shellCmd, shellArgs, sandboxDir, 45000);
+      if (!testRes.ok) {
+        return { ok: false, error: `Sandbox test_command failed: ${testRes.out.slice(-900)}` };
+      }
+      testNote = `${testNote} + test_command passed (${testRes.out.slice(0, 180) || "OK"})`;
+    }
+    return { ok: true, verifySummary: testNote };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || String(err) };
+  } finally {
+    // Unlink node_modules junction BEFORE recursive rmSync so real node_modules is never walked/deleted!
+    try { if (fs.existsSync(nmLink)) fs.rmSync(nmLink, { recursive: false }); } catch {}
+    try { fs.rmSync(sandboxDir, { recursive: true, force: true }); } catch {}
   }
 }
 
@@ -1554,6 +1722,7 @@ export async function approveAndApplyMeeraProposal(
   const backupDir = path.join(DATA_DIR, "agent_backups", proposal.id);
   fs.mkdirSync(backupDir, { recursive: true });
   const backupEntries: Array<{ absPath: string; relPath: string; existed: boolean; backupFile?: string }> = [];
+  const rollbackEntries: StoredRollbackEntry[] = [];
   const seenFiles = new Set<string>();
 
   for (const item of checked.normalized) {
@@ -1565,6 +1734,9 @@ export async function approveAndApplyMeeraProposal(
     if (existed) {
       backupFile = path.join(backupDir, `${backupEntries.length}_${path.basename(absPath)}.bak`);
       fs.copyFileSync(absPath, backupFile);
+      rollbackEntries.push({ relPath: item.path, existed: true, contentB64: fs.readFileSync(absPath).toString("base64") });
+    } else {
+      rollbackEntries.push({ relPath: item.path, existed: false });
     }
     backupEntries.push({ absPath, relPath: item.path, existed, backupFile });
   }
@@ -1582,29 +1754,8 @@ export async function approveAndApplyMeeraProposal(
   };
 
   try {
-    for (const item of checked.normalized) {
-      const absPath = resolvePathAgainstRoot(item.path, appRoot);
-      if (item.action === "edit") {
-        const current = fs.readFileSync(absPath, "utf-8");
-        if (!current.includes(item.target!)) {
-          throw new Error(`Target snippet drifted before apply in '${item.path}'.`);
-        }
-        fs.writeFileSync(absPath, current.replace(item.target!, item.replacement!), "utf-8");
-      } else {
-        fs.mkdirSync(path.dirname(absPath), { recursive: true });
-        fs.writeFileSync(absPath, item.content!, "utf-8");
-      }
-    }
-
-    // Syntax check touched JS/MJS/CJS files before build
-    for (const entry of backupEntries) {
-      if (/\.(js|mjs|cjs)$/i.test(entry.absPath)) {
-        const syn = await runCommandChecked(process.execPath, ["--check", entry.absPath], appRoot, 20000);
-        if (!syn.ok) {
-          throw new Error(`Syntax check failed for ${entry.relPath}: ${syn.out}`);
-        }
-      }
-    }
+    const relPaths = applyNormalizedEditsToRoot(checked.normalized, appRoot);
+    await verifyTouchedFileSyntaxInRoot(relPaths, appRoot);
 
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
     const buildRes = await runCommandChecked(npmCmd, ["run", "build"], appRoot, 90000);
@@ -1613,7 +1764,6 @@ export async function approveAndApplyMeeraProposal(
     }
 
     // Scoped Git Commit containing ONLY files touched by this proposal
-    const relPaths = backupEntries.map((e) => e.relPath);
     let commitHash = "";
     const addRes = await runCommandChecked("git", ["add", "--", ...relPaths], appRoot, 20000);
     if (addRes.ok) {
@@ -1632,12 +1782,38 @@ export async function approveAndApplyMeeraProposal(
       }
     }
 
+    // Save persistent rollback snapshot so post-apply tracing can revert cleanly anytime
+    try {
+      fs.mkdirSync(ROLLBACK_DIR, { recursive: true });
+      const bundle: StoredRollbackBundle = {
+        proposalId: proposal.id,
+        commitHash,
+        relPaths,
+        entries: rollbackEntries,
+        createdAt: new Date().toISOString()
+      };
+      fs.writeFileSync(path.join(ROLLBACK_DIR, `${proposal.id}.json`), JSON.stringify(bundle), "utf-8");
+    } catch {}
+
     proposal.status = "applied";
     proposal.commit_hash = commitHash;
     proposal.verify_summary = `Syntax + npm run build passed (${relPaths.length} file(s))`;
     proposal.error = "";
     proposal.updated_at = new Date().toISOString();
     await dbUpsertAgentProposal(proposal);
+
+    // Clear superseded pending_approval drafts from the same job so stale duplicates aren't left clickable in UI
+    try {
+      const existingProposals = await dbListAgentProposals(30);
+      for (const other of existingProposals) {
+        if (other.id !== proposal.id && other.job_id === proposal.job_id && other.status === "pending_approval") {
+          other.status = "rejected";
+          other.error = `Superseded automatically after '${proposal.id}' applied cleanly.`;
+          other.updated_at = new Date().toISOString();
+          await dbUpsertAgentProposal(other);
+        }
+      }
+    } catch {}
 
     await dbInsertAgentLearning({
       topic: proposal.title,
@@ -1658,7 +1834,92 @@ export async function approveAndApplyMeeraProposal(
     proposal.updated_at = new Date().toISOString();
     await dbUpsertAgentProposal(proposal);
     return { ok: false, rolledBack: true, proposal, error: errMsg };
+  } finally {
+    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
   }
+}
+
+export async function rollbackMeeraProposal(
+  proposalId: string,
+  appRoot: string,
+  reason = "Post-apply verification failed or regressed."
+): Promise<{ ok: boolean; proposal?: AgentProposalRecord; revertCommitHash?: string; restoredFiles?: string[]; error?: string }> {
+  const cleanId = String(proposalId || "").trim();
+  const cleanReason = String(reason || "Post-apply verification failed.").trim().slice(0, 500);
+  const proposal = await dbGetAgentProposal(cleanId);
+  if (!proposal) return { ok: false, error: `Proposal '${cleanId}' not found.` };
+  if (proposal.status !== "applied") {
+    return { ok: false, error: `Proposal '${cleanId}' status is '${proposal.status}', only 'applied' proposals can be rolled back.` };
+  }
+
+  const bundlePath = path.join(ROLLBACK_DIR, `${cleanId}.json`);
+  if (!fs.existsSync(bundlePath)) {
+    return { ok: false, error: `Rollback snapshot missing for '${cleanId}'.` };
+  }
+
+  let bundle: StoredRollbackBundle;
+  try {
+    bundle = JSON.parse(fs.readFileSync(bundlePath, "utf-8"));
+  } catch {
+    return { ok: false, error: `Corrupt rollback snapshot for '${cleanId}'.` };
+  }
+
+  const restoredFiles: string[] = [];
+  for (const entry of bundle.entries || []) {
+    const absPath = resolvePathAgainstRoot(entry.relPath, appRoot);
+    if (entry.existed && typeof entry.contentB64 === "string") {
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, Buffer.from(entry.contentB64, "base64"));
+    } else if (!entry.existed && fs.existsSync(absPath)) {
+      fs.unlinkSync(absPath);
+    }
+    restoredFiles.push(entry.relPath);
+  }
+
+  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+  const buildRes = await runCommandChecked(npmCmd, ["run", "build"], appRoot, 90000);
+  let revertCommitHash = "";
+  const relPaths = bundle.relPaths || restoredFiles;
+  if (relPaths.length > 0) {
+    const addRes = await runCommandChecked("git", ["add", "--", ...relPaths], appRoot, 20000);
+    if (addRes.ok) {
+      const revertMsg = [
+        `revert(slot3): rollback ${proposal.title.slice(0, 64)}`,
+        "",
+        `Original-Proposal: ${proposal.id}`,
+        `Original-Commit: ${bundle.commitHash || proposal.commit_hash || "none"}`,
+        `Reason: ${cleanReason}`
+      ].join("\n");
+      const commitRes = await runCommandChecked("git", ["commit", "-m", revertMsg, "--", ...relPaths], appRoot, 20000);
+      if (commitRes.ok) {
+        const rev = await runCommandChecked("git", ["rev-parse", "--short", "HEAD"], appRoot, 10000);
+        if (rev.ok) revertCommitHash = rev.out.trim();
+      }
+    }
+  }
+
+  proposal.status = "rolled_back";
+  proposal.error = `Rolled back: ${cleanReason}`.slice(0, 800);
+  proposal.verify_summary = `Rolled back (${restoredFiles.length} file(s), build=${buildRes.ok ? "ok" : "warn"})`;
+  proposal.updated_at = new Date().toISOString();
+  await dbUpsertAgentProposal(proposal);
+
+  await dbInsertAgentLearning({
+    topic: `Rollback: ${proposal.title}`,
+    problem: cleanReason,
+    root_cause: `Post-apply verification failed after ${proposal.commit_hash || proposal.id}`,
+    solution_pattern: `Rolled back ${restoredFiles.join(", ")} cleanly to restore healthy state.`,
+    verified_cmd: "rollback + npm run build",
+    files_touched: restoredFiles.join(", "),
+    commit_hash: revertCommitHash
+  }).catch(() => {});
+
+  return {
+    ok: true,
+    proposal,
+    revertCommitHash,
+    restoredFiles
+  };
 }
 
 export async function rejectMeeraProposal(proposalId: string): Promise<{ ok: boolean; proposal?: AgentProposalRecord; error?: string }> {
@@ -1678,18 +1939,71 @@ export function getSlot3Job(jobId: string): Slot3JobRecord | undefined {
   return slot3Jobs.find((j) => j.jobId === jobId);
 }
 
+const activeSlot3Inbox: Array<{ jobId?: string; from: string; text: string }> = [];
+
+const clearSlot3InboxForJob = (jobId: string) => {
+  for (let idx = activeSlot3Inbox.length - 1; idx >= 0; idx--) {
+    if (activeSlot3Inbox[idx].jobId === jobId) {
+      activeSlot3Inbox.splice(idx, 1);
+    }
+  }
+};
+
+export function injectTeamMessageToSlot3(
+  message: string,
+  from: "Meera" = "Meera",
+  targetJobId?: string
+): { delivered: boolean; jobId?: string } {
+  const running = targetJobId
+    ? slot3Jobs.find((j) => j.jobId === targetJobId && j.status === "running")
+    : slot3Jobs.find((j) => j.status === "running");
+  if (!running) {
+    return { delivered: false };
+  }
+  activeSlot3Inbox.push({ jobId: running.jobId, from, text: String(message || "").trim() });
+  return { delivered: true, jobId: running.jobId };
+}
+
+const isSupersededSlot3Job = (jobId: string): boolean => {
+  return slot3Jobs.some((other) => other.parentJobId === jobId);
+};
+
 export function getBenLiveStatusSnapshot(limit = 8) {
   const recent = listSlot3Jobs(limit);
   const activeRunning = slot3Jobs.find((j) => j.status === "running") || null;
   const resumable = [...slot3Jobs]
     .reverse()
-    .find((j) => j.status === "paused_checkpoint" || j.status === "interrupted") || null;
+    .find((j) => (j.status === "paused_checkpoint" || j.status === "interrupted") && !isSupersededSlot3Job(j.jobId)) || null;
   return {
     is_ben_working_right_now: Boolean(activeRunning),
     active_running_job: activeRunning,
     resumable_unfinished_job: resumable,
     recent_jobs: recent
   };
+}
+
+async function discardParentChain(startJob: Slot3JobRecord) {
+  const visited = new Set<string>([startJob.jobId]);
+  let curParentId = startJob.parentJobId;
+  while (curParentId && !visited.has(curParentId)) {
+    visited.add(curParentId);
+    let parent = getSlot3Job(curParentId);
+    if (!parent) {
+      const dbRow = await dbGetAgentJob(curParentId).catch(() => null);
+      if (dbRow) {
+        parent = dbToJobRecord(dbRow);
+        slot3Jobs.push(parent);
+      }
+    }
+    if (!parent) break;
+    if (parent.status === "paused_checkpoint" || parent.status === "interrupted") {
+      parent.status = "cancelled";
+      parent.finishedAt = parent.finishedAt || new Date().toISOString();
+      parent.summary = parent.summary || `Discarded with continuation job '${startJob.jobId}'.`;
+      await persistSlot3Job(parent);
+    }
+    curParentId = parent.parentJobId;
+  }
 }
 
 export async function cancelOrDiscardSlot3Job(
@@ -1712,7 +2026,7 @@ export async function cancelOrDiscardSlot3Job(
     }
   } else {
     target = slot3Jobs.find((j) => j.status === "running")
-      || [...slot3Jobs].reverse().find((j) => j.status === "paused_checkpoint" || j.status === "interrupted");
+      || [...slot3Jobs].reverse().find((j) => (j.status === "paused_checkpoint" || j.status === "interrupted") && !isSupersededSlot3Job(j.jobId));
     if (!target) {
       return { ok: true, action_taken: "none", message: "No active, paused, or interrupted Ben task exists right now." };
     }
@@ -1725,6 +2039,7 @@ export async function cancelOrDiscardSlot3Job(
     target.finishedAt = new Date().toISOString();
     target.summary = `Cancelled immediately at user's request (closed ${cleaned.closedBrowsers} browser(s), stopped ${cleaned.stoppedProcesses} process(es)).`;
     await persistSlot3Job(target);
+    await discardParentChain(target);
     return {
       ok: true,
       action_taken: "cancelled_running",
@@ -1741,6 +2056,7 @@ export async function cancelOrDiscardSlot3Job(
     target.finishedAt = target.finishedAt || new Date().toISOString();
     target.summary = "Discarded/dropped unfinished task at user's request.";
     await persistSlot3Job(target);
+    await discardParentChain(target);
     return {
       ok: true,
       action_taken: "discarded_unfinished",
@@ -1764,28 +2080,40 @@ export function enqueueSlot3EngineerJob(params: {
   mode?: "deep" | "fast";
   targetDir?: string;
   continueJobId?: string;
+  freshStart?: boolean;
+  autoApplyAfterVerify?: boolean;
   apiKey?: string;
   apiKeys?: string[];
   baseSlotNumber?: number;
   appRoot: string;
   getMcpTools?: () => any[];
   callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
+  onTeamMessage?: (msg: { to: "meera"; message: string }) => Promise<any> | any;
   logTrace: (event: string, data?: Record<string, any>) => void;
   logError: (msg: string) => void;
   onFinished: (job: Slot3JobRecord) => void;
 }): Slot3JobRecord {
   const explicitContinueId = String(params.continueJobId || "").trim();
-  const priorJob = explicitContinueId
+  const requestedMode = params.mode === "fast" ? "fast" : "deep";
+  let priorJob = explicitContinueId
     ? getSlot3Job(explicitContinueId)
     : undefined;
+  if (!explicitContinueId && requestedMode !== "fast" && !params.freshStart) {
+    const autoResumable = getBenLiveStatusSnapshot(25).resumable_unfinished_job;
+    if (autoResumable && !cancelledJobIds.has(autoResumable.jobId)) {
+      priorJob = autoResumable;
+    }
+  }
+  const effectiveContinueId = explicitContinueId || priorJob?.jobId || "";
   const phase = priorJob ? (priorJob.phase || 1) + 1 : 1;
   const job: Slot3JobRecord = {
     jobId: `s3_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     goal: String(params.goal || "").trim(),
-    mode: params.mode === "fast" ? "fast" : "deep",
+    mode: requestedMode,
     status: "running",
     phase,
-    ...(priorJob ? { parentJobId: priorJob.jobId } : explicitContinueId ? { parentJobId: explicitContinueId } : {}),
+    autoApplyAfterVerify: Boolean(params.autoApplyAfterVerify || priorJob?.autoApplyAfterVerify),
+    ...(priorJob ? { parentJobId: priorJob.jobId } : effectiveContinueId ? { parentJobId: effectiveContinueId } : {}),
     startedAt: new Date().toISOString(),
     steps: []
   };
@@ -1821,12 +2149,14 @@ async function runSlot3JobInternal(
     mode?: "deep" | "fast";
     targetDir?: string;
     continueJobId?: string;
+    autoApplyAfterVerify?: boolean;
     apiKey?: string;
     apiKeys?: string[];
     baseSlotNumber?: number;
     appRoot: string;
     getMcpTools?: () => any[];
     callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
+    onTeamMessage?: (msg: { to: "meera"; message: string }) => Promise<any> | any;
     logTrace: (event: string, data?: Record<string, any>) => void;
     logError: (msg: string) => void;
     onFinished: (job: Slot3JobRecord) => void;
@@ -1841,6 +2171,8 @@ async function runSlot3JobInternal(
       job.parentJobId = priorJob.jobId;
     }
   }
+  const autoApplyPermission = Boolean(params.autoApplyAfterVerify || job.autoApplyAfterVerify || priorJob?.autoApplyAfterVerify);
+  job.autoApplyAfterVerify = autoApplyPermission;
   if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
     job.status = "cancelled";
     job.finishedAt = job.finishedAt || new Date().toISOString();
@@ -1874,10 +2206,14 @@ async function runSlot3JobInternal(
     "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
     "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file complete production-ready code cleanly, verify with a real execution check, and stop temporary background servers when done.",
     "   - UI & WEB VERIFICATION: When verifying a web UI/app, batch actions into 1 `inspect_web_ui` call (`visual_check=true` on the final UI verification pass, `visual_check=false` on intermediate script checks) so layout quality is checked visually without wasting extra vision calls.",
-    "   - MEERA's OWN source code (server/, renderer/, WhatsApp_MCP_New/, electron/, package.json): NEVER directly edit or overwrite! Read-only inspect, verify exact target snippets, then call `propose_meera_update(title, why, plan, edits_json)` so Sourabh can approve cleanly.",
+    "   - MEERA's OWN source code (server/, renderer/, WhatsApp_MCP_New/, electron/, package.json): NEVER directly edit or overwrite! Read-only inspect, verify exact target snippets, then call `propose_meera_update(title, why, plan, edits_json, test_command?, auto_apply?)` (which ALWAYS builds & verifies your changes inside an isolated sandbox copy first!).",
+    autoApplyPermission
+      ? "   - PRE-AUTHORIZED SANDBOX->IMPLEMENT->TRACE->ROLLBACK MODE IS ACTIVE: (a) Test & verify thoroughly BEFORE applying live by passing a real `test_command` in `propose_meera_update(..., auto_apply=true)`; (b) once applied to the live codebase, MANDATORILY trace & verify the live changes (`trace_git_changes`, `inspect_runtime_logs`, `inspect_web_ui`, or smoke test) to confirm expected behavior; (c) if ANY post-apply check or log reveals broken/regressed behavior, IMMEDIATELY call `rollback_meera_update(proposal_id, reason)` to restore the previous working codebase!"
+      : "   - APPROVAL REQUIRED FOR LIVE APPLY: Stage your tested changes via `propose_meera_update(title, why, plan, edits_json, test_command?)` with `auto_apply=false` so Sourabh can approve before live apply.",
     "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, rg, ast-grep, gh, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
     "6. SELF-LEARNING: Check prior learnings below first; after solving a non-trivial bug, finding a deleted file pattern, or verifying a new workflow, call `save_learning(...)` once.",
     "7. STRICT HONESTY: State ONLY file paths, symbols, git commits, and command outputs directly observed in tool outputs.",
+    "8. TEAM COORDINATION: Report urgent progress or questions directly to Meera via `message_team_agent(target='meera', message=...)`, and follow any `[TEAM MESSAGE from Meera]` injected mid-task immediately.",
     "",
     "PRIOR AGENT LEARNINGS:",
     learningsBlock
@@ -1890,11 +2226,9 @@ async function runSlot3JobInternal(
         .filter(Boolean)
     )
   );
-  const startKeyIndex = keyPoolList.length > 0 ? (globalBenKeyCursor++ % keyPoolList.length) : 0;
   const failoverCtx: BenFailoverContext = {
     apiKeys: keyPoolList,
     baseSlotNumber: params.baseSlotNumber || 3,
-    activeKeyIndex: startKeyIndex,
     logTrace: params.logTrace
   };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
@@ -1977,6 +2311,16 @@ async function runSlot3JobInternal(
           files_touched: String(tArgs.files_touched || "")
         });
         output = { ok: true, id: saved.id };
+      } else if (tName === "message_team_agent") {
+        const targetRaw = String(tArgs.target || "meera").trim().toLowerCase();
+        const msg = String(tArgs.message || "").trim();
+        if (targetRaw !== "meera" || !msg) {
+          output = { ok: false, error: "Ben only communicates with 'meera'; target must be 'meera' and message is required." };
+        } else if (!params.onTeamMessage) {
+          output = { ok: false, error: "Team communication bus unavailable." };
+        } else {
+          output = await params.onTeamMessage({ to: "meera", message: msg });
+        }
       } else if (tName === "propose_meera_update") {
         let parsedEdits: Slot3StagedEdit[];
         try {
@@ -1986,33 +2330,95 @@ async function runSlot3JobInternal(
             output = { ok: false, error: validation.error };
           } else {
             const now = new Date().toISOString();
-            const proposal: AgentProposalRecord = {
-              id: `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-              job_id: job.jobId,
-              title: String(tArgs.title || "MEERA Update").slice(0, 140),
-              why: String(tArgs.why || "").slice(0, 800),
-              plan: String(tArgs.plan || "").slice(0, 1000),
-              edits_json: JSON.stringify(validation.normalized),
-              status: "pending_approval",
-              created_at: now,
-              updated_at: now
-            };
-            await dbUpsertAgentProposal(proposal);
-            job.proposalId = proposal.id;
-            job.status = "awaiting_approval";
-            params.logTrace("SLOT3_PROPOSAL_CREATED", { jobId: job.jobId, proposalId: proposal.id, title: proposal.title });
-            output = {
-              ok: true,
-              proposal_id: proposal.id,
-              status: "pending_approval",
-              files: validation.normalized.map((e) => e.path),
-              note: "Staged for user confirmation. Ask Sourabh before applying."
-            };
-            for (const f of validation.normalized) filesTouched.add(f.path);
+            const propId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            const testCmd = typeof tArgs.test_command === "string" ? tArgs.test_command.trim() : "";
+            const sandboxRes = await runPreApplySandboxVerify(propId, validation.normalized, params.appRoot, testCmd);
+            if (!sandboxRes.ok) {
+              params.logTrace("SLOT3_SANDBOX_VERIFY_FAILED", { jobId: job.jobId, proposalId: propId, error: String(sandboxRes.error || "").slice(0, 200) });
+              output = {
+                ok: false,
+                sandbox_verified: false,
+                error: sandboxRes.error || "Pre-apply sandbox verification failed.",
+                hint: "Live codebase was NOT modified. Inspect the error, fix edits_json or test_command, and retry propose_meera_update."
+              };
+            } else {
+              const proposal: AgentProposalRecord = {
+                id: propId,
+                job_id: job.jobId,
+                title: String(tArgs.title || "MEERA Update").slice(0, 140),
+                why: String(tArgs.why || "").slice(0, 800),
+                plan: String(tArgs.plan || "").slice(0, 1000),
+                edits_json: JSON.stringify(validation.normalized),
+                status: "pending_approval",
+                verify_summary: sandboxRes.verifySummary || "Sandbox syntax + build passed",
+                created_at: now,
+                updated_at: now
+              };
+              await dbUpsertAgentProposal(proposal);
+              for (const f of validation.normalized) filesTouched.add(f.path);
+
+              const canAutoApplyNow = autoApplyPermission && Boolean(tArgs.auto_apply);
+              if (canAutoApplyNow) {
+                const applyRes = await approveAndApplyMeeraProposal(proposal.id, params.appRoot);
+                if (!applyRes.ok) {
+                  output = {
+                    ok: false,
+                    sandbox_verified: true,
+                    applied: false,
+                    rolled_back_pre_commit: Boolean(applyRes.rolledBack),
+                    error: applyRes.error || "Live apply failed and rolled back cleanly."
+                  };
+                } else {
+                  job.appliedProposalId = proposal.id;
+                  job.proposalId = undefined;
+                  if (job.status !== "cancelled") job.status = "running";
+                  params.logTrace("SLOT3_PROPOSAL_AUTO_APPLIED", {
+                    jobId: job.jobId,
+                    proposalId: proposal.id,
+                    commitHash: applyRes.commitHash || ""
+                  });
+                  output = {
+                    ok: true,
+                    sandbox_verified: true,
+                    sandbox_summary: sandboxRes.verifySummary,
+                    applied: true,
+                    proposal_id: proposal.id,
+                    commit_hash: applyRes.commitHash || "",
+                    files: validation.normalized.map((e) => e.path),
+                    NEXT_STEP_MANDATORY: `Now trace and verify the applied changes in '${params.appRoot}' (trace_git_changes, inspect_runtime_logs, inspect_web_ui or verification test). If anything broke or misbehaves, call rollback_meera_update(proposal_id="${proposal.id}", reason="...") immediately!`
+                  };
+                }
+              } else {
+                job.proposalId = proposal.id;
+                job.status = "awaiting_approval";
+                params.logTrace("SLOT3_PROPOSAL_CREATED", { jobId: job.jobId, proposalId: proposal.id, title: proposal.title, sandboxVerified: true });
+                output = {
+                  ok: true,
+                  sandbox_verified: true,
+                  sandbox_summary: sandboxRes.verifySummary,
+                  proposal_id: proposal.id,
+                  status: "pending_approval",
+                  files: validation.normalized.map((e) => e.path),
+                  note: autoApplyPermission
+                    ? "Verified in sandbox and staged. Re-run with auto_apply=true to apply + post-trace cleanly, or ask Sourabh."
+                    : "Verified in isolated sandbox and staged for Sourabh's approval."
+                };
+              }
+            }
           }
         } catch {
           output = { ok: false, error: "Invalid JSON in edits_json." };
         }
+      } else if (tName === "rollback_meera_update") {
+        const propId = String(tArgs.proposal_id || job.appliedProposalId || "").trim();
+        const reason = String(tArgs.reason || "Post-apply verification detected unexpected behavior.").trim();
+        const rbRes = await rollbackMeeraProposal(propId, params.appRoot, reason);
+        if (rbRes.ok) {
+          job.rolledBackProposalId = propId;
+          if (job.proposalId === propId) job.proposalId = undefined;
+          params.logTrace("SLOT3_PROPOSAL_ROLLED_BACK", { jobId: job.jobId, proposalId: propId, revertCommit: rbRes.revertCommitHash || "", reason: reason.slice(0, 140) });
+        }
+        output = rbRes;
       } else if (tName === "inspect_media") {
         const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
         output = await inspectMediaWithGemini(failoverCtx, models, mediaPath, String(tArgs.question || ""));
@@ -2068,7 +2474,7 @@ async function runSlot3JobInternal(
           };
         } else if (
           (tName === "execute_command" || tName === "execute_powershell_script") &&
-          /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?[^'"]*\\(server|renderer|electron|WhatsApp_MCP_New)\\/i.test(String(tArgs.command || tArgs.script || ""))
+          isDirectShellWriteToMeeraSource(String(tArgs.command || tArgs.script || ""))
         ) {
           output = {
             ok: false,
@@ -2097,6 +2503,7 @@ async function runSlot3JobInternal(
   };
 
   let finalReply = "";
+  try {
   for (let round = 0; round < MAX_ROUNDS; round++) {
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
       await cleanupActiveBenResources();
@@ -2107,6 +2514,20 @@ async function runSlot3JobInternal(
       params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
       params.onFinished(job);
       return;
+    }
+
+    // Drain any mid-task messages sent by Meera into Ben's active context
+    const pendingForJob: string[] = [];
+    for (let idx = activeSlot3Inbox.length - 1; idx >= 0; idx--) {
+      const item = activeSlot3Inbox[idx];
+      if (!item.jobId || item.jobId === job.jobId) {
+        pendingForJob.unshift(`[TEAM MESSAGE from ${item.from}]: ${item.text}`);
+        activeSlot3Inbox.splice(idx, 1);
+      }
+    }
+    if (pendingForJob.length > 0) {
+      contents.push({ role: "user", parts: [{ text: pendingForJob.join("\n") }] });
+      params.logTrace("SLOT3_TEAM_INBOX_DELIVERED", { jobId: job.jobId, count: pendingForJob.length });
     }
 
     const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
@@ -2184,14 +2605,17 @@ async function runSlot3JobInternal(
       phase: job.phase || 1,
       completedSteps: job.steps.slice(-20),
       filesTouched: Array.from(filesTouched),
-      remainingWork: `Completed ${job.steps.length} step(s) across ${round + 1} round(s). Inspect modified files in '${workingDir}' and finish any remaining verification.`
+      remainingWork: `Completed ${job.steps.length} step(s) across ${round + 1} round(s). Inspect modified files in '${workingDir}' and finish any remaining verification.`,
+      ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {})
     };
     await persistSlot3Job(job);
   }
 
   if (!finalReply) {
     if (job.proposalId) {
-      finalReply = `Ben staged MEERA update proposal ${job.proposalId} and is awaiting Sourabh's approval.`;
+      finalReply = `Ben verified in sandbox and staged MEERA update proposal ${job.proposalId} (awaiting Sourabh's approval).`;
+    } else if (job.rolledBackProposalId) {
+      finalReply = `Ben tested, applied, traced an issue, and safely rolled back proposal ${job.rolledBackProposalId}.`;
     } else {
       let checkpointSummary = `Completed ${job.steps.length} step(s) in phase ${job.phase || 1}; step limit reached cleanly.`;
       try {
@@ -2208,14 +2632,21 @@ async function runSlot3JobInternal(
         phase: job.phase || 1,
         completedSteps: job.steps.slice(-20),
         filesTouched: Array.from(filesTouched),
-        remainingWork: checkpointSummary
+        remainingWork: job.appliedProposalId
+          ? `Applied ${job.appliedProposalId} — verify/trace live behavior in next phase.\n${checkpointSummary}`
+          : checkpointSummary,
+        ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {})
       };
       job.status = "paused_checkpoint";
       finalReply = `Phase ${job.phase || 1} reached the 14-step checkpoint safely. ${checkpointSummary}`;
     }
   }
 
-  if (job.status === "running") {
+  if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+    job.status = "cancelled";
+    await cleanupActiveBenResources();
+    if (!finalReply) finalReply = "Task was cancelled by user/Meera.";
+  } else if (job.status === "running") {
     job.status = job.proposalId ? "awaiting_approval" : "completed";
   }
   job.summary = finalReply.slice(0, 1500);
@@ -2223,4 +2654,7 @@ async function runSlot3JobInternal(
   await persistSlot3Job(job);
   params.logTrace("SLOT3_JOB_FINISHED", { jobId: job.jobId, status: job.status, phase: job.phase || 1, proposalId: job.proposalId, steps: job.steps.length });
   params.onFinished(job);
+  } finally {
+    clearSlot3InboxForJob(job.jobId);
+  }
 }

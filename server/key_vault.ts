@@ -186,3 +186,259 @@ export function resolveGeminiKeyPool(rawStoredOrInput: string | undefined | null
     slots: buildSlotAssignments(keys)
   };
 }
+
+export type GeminiApiErrorKind = "rpd_quota" | "rpm_quota" | "transient" | "auth" | "model_not_found" | "other";
+
+export function classifyGeminiApiError(err: any): GeminiApiErrorKind {
+  const msg = String(err?.message || err || "");
+  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily/i.test(msg)) return "rpd_quota";
+  if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|PerMinute/i.test(msg)) return "rpm_quota";
+  if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
+  if (/404|not found|is not supported/i.test(msg)) return "model_not_found";
+  if (/\b500\b|\b502\b|\b503\b|\b504\b|UNAVAILABLE|INTERNAL|overloaded|high demand|fetch failed|ECONNRESET|ETIMEDOUT|timeout/i.test(msg)) {
+    return "transient";
+  }
+  return "other";
+}
+
+export function getGeminiErrorCooldownMs(kind: GeminiApiErrorKind): number {
+  if (kind === "rpd_quota" || kind === "auth") return 30 * 60 * 1000;
+  if (kind === "rpm_quota") return 65 * 1000;
+  if (kind === "transient") return 15 * 1000;
+  return 0;
+}
+
+interface MultiplexKeyState {
+  lastUsedAt: number;
+  holders: Set<string>;
+  recentCallTimestamps: number[]; // sliding 60s window for RPM protection
+  dayCount: number; // activity count in current 24h PT reset window
+  dayWindowId: string; // YYYY-MM-DD in Pacific Time (Gemini RPD reset zone)
+  authCooldownUntil: number;
+  modelCooldowns: Map<string, number>;
+}
+
+const getGeminiPacificDayId = (nowMs = Date.now()): string => {
+  // Gemini free-tier RPD quotas reset at midnight Pacific Time (UTC-8 / UTC-7).
+  return new Date(nowMs - 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+};
+
+/**
+ * Shared Quota-Optimal Lease-Based API Key Multiplexer across all MEERA brains & background tasks.
+ * Priority when selecting among eligible (non-cooldown) keys:
+ * 1) Never pick a key currently held by another brain/worker while any unheld key exists.
+ * 2) Prefer keys with lowest recent RPM burst (0 calls in the last 60s beats hot keys).
+ * 3) Prefer keys with lowest total activity in the current 24h reset window (equal RPD wear).
+ * 4) Tie-break by oldest lastUsedAt (longest cooling / idle rest time).
+ */
+class GeminiKeyMultiplexer {
+  private readonly states = new Map<string, MultiplexKeyState>();
+  private readonly pinnedKeys = new Map<string, string>();
+
+  private getKeyId(apiKey: string): string {
+    return crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
+  }
+
+  private getState(apiKey: string, now = Date.now()): MultiplexKeyState {
+    const id = this.getKeyId(apiKey);
+    const todayId = getGeminiPacificDayId(now);
+    let st = this.states.get(id);
+    if (!st) {
+      st = {
+        lastUsedAt: 0,
+        holders: new Set<string>(),
+        recentCallTimestamps: [],
+        dayCount: 0,
+        dayWindowId: todayId,
+        authCooldownUntil: 0,
+        modelCooldowns: new Map<string, number>()
+      };
+      this.states.set(id, st);
+    } else if (st.dayWindowId !== todayId) {
+      st.dayWindowId = todayId;
+      st.dayCount = 0;
+    }
+    return st;
+  }
+
+  private countRecentRpmCalls(st: MultiplexKeyState, now = Date.now()): number {
+    const cutoff = now - 60 * 1000;
+    while (st.recentCallTimestamps.length > 0 && st.recentCallTimestamps[0] < cutoff) {
+      st.recentCallTimestamps.shift();
+    }
+    return st.recentCallTimestamps.length;
+  }
+
+  private recordActivity(st: MultiplexKeyState, now = Date.now()): void {
+    const todayId = getGeminiPacificDayId(now);
+    if (st.dayWindowId !== todayId) {
+      st.dayWindowId = todayId;
+      st.dayCount = 0;
+    }
+    st.lastUsedAt = now;
+    st.dayCount += 1;
+    st.recentCallTimestamps.push(now);
+    if (st.recentCallTimestamps.length > 64) st.recentCallTimestamps.shift();
+  }
+
+  setPinnedHold(holderId: string, apiKey?: string | null): void {
+    const prevKey = this.pinnedKeys.get(holderId);
+    if (prevKey && prevKey !== apiKey) {
+      const prevSt = this.getState(prevKey);
+      prevSt.holders.delete(holderId);
+    }
+    const clean = String(apiKey || "").trim();
+    if (!clean) {
+      this.pinnedKeys.delete(holderId);
+      return;
+    }
+    const now = Date.now();
+    this.pinnedKeys.set(holderId, clean);
+    const st = this.getState(clean, now);
+    st.holders.add(holderId);
+    this.recordActivity(st, now);
+  }
+
+  releaseHold(holderId: string, apiKey?: string | null): void {
+    const clean = String(apiKey || "").trim();
+    if (clean) {
+      this.getState(clean).holders.delete(holderId);
+      if (this.pinnedKeys.get(holderId) === clean) {
+        this.pinnedKeys.delete(holderId);
+      }
+      return;
+    }
+    const prev = this.pinnedKeys.get(holderId);
+    if (prev) {
+      this.getState(prev).holders.delete(holderId);
+      this.pinnedKeys.delete(holderId);
+    }
+    for (const st of this.states.values()) {
+      st.holders.delete(holderId);
+    }
+  }
+
+  isInCooldown(apiKey: string, model?: string, now = Date.now()): boolean {
+    const st = this.getState(apiKey, now);
+    if (st.authCooldownUntil > now) return true;
+    if (model && (st.modelCooldowns.get(model) || 0) > now) return true;
+    return false;
+  }
+
+  private countOtherHolders(apiKey: string, selfHolderId?: string): number {
+    const holders = this.getState(apiKey).holders;
+    if (!selfHolderId) return holders.size;
+    let count = 0;
+    for (const h of holders) {
+      if (h !== selfHolderId && !h.startsWith(`${selfHolderId}:`)) count++;
+    }
+    return count;
+  }
+
+  rankCandidates(
+    candidateKeys: string[],
+    model?: string,
+    selfHolderId?: string,
+    respectCooldowns = true
+  ): string[] {
+    const unique = parseRawApiKeyList(candidateKeys);
+    if (unique.length === 0) return [];
+    const now = Date.now();
+    const eligible = respectCooldowns
+      ? unique.filter((k) => !this.isInCooldown(k, model, now))
+      : unique;
+    if (eligible.length === 0) return [];
+    return eligible.sort((a, b) => {
+      const aHeld = this.countOtherHolders(a, selfHolderId);
+      const bHeld = this.countOtherHolders(b, selfHolderId);
+      const aFreeBucket = aHeld === 0 ? 0 : 1;
+      const bFreeBucket = bHeld === 0 ? 0 : 1;
+      if (aFreeBucket !== bFreeBucket) return aFreeBucket - bFreeBucket;
+      if (aHeld !== bHeld) return aHeld - bHeld;
+
+      const stA = this.getState(a, now);
+      const stB = this.getState(b, now);
+      const rpmA = this.countRecentRpmCalls(stA, now);
+      const rpmB = this.countRecentRpmCalls(stB, now);
+      if (rpmA !== rpmB) return rpmA - rpmB;
+
+      if (stA.dayCount !== stB.dayCount) return stA.dayCount - stB.dayCount;
+      return stA.lastUsedAt - stB.lastUsedAt;
+    });
+  }
+
+  acquireSpecificLease(holderId: string, apiKey: string): () => void {
+    const clean = String(apiKey || "").trim();
+    if (!clean) return () => { };
+    const now = Date.now();
+    const st = this.getState(clean, now);
+    st.holders.add(holderId);
+    this.recordActivity(st, now);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      st.holders.delete(holderId);
+    };
+  }
+
+  acquireFreeKey(
+    holderId: string,
+    candidateKeys: string[],
+    model?: string
+  ): { key: string; release: () => void } | null {
+    let ranked = this.rankCandidates(candidateKeys, model, holderId, true);
+    if (ranked.length === 0) {
+      ranked = this.rankCandidates(candidateKeys, model, holderId, false);
+    }
+    const chosen = ranked[0];
+    if (!chosen) return null;
+    return {
+      key: chosen,
+      release: this.acquireSpecificLease(holderId, chosen)
+    };
+  }
+
+  reportSuccess(apiKey: string): void {
+    const clean = String(apiKey || "").trim();
+    if (!clean) return;
+    this.getState(clean).lastUsedAt = Date.now();
+  }
+
+  reportError(apiKey: string, model: string | undefined, err: any): { kind: GeminiApiErrorKind; cooldownMs: number } {
+    const kind = classifyGeminiApiError(err);
+    const cooldownMs = getGeminiErrorCooldownMs(kind);
+    const clean = String(apiKey || "").trim();
+    if (clean && cooldownMs > 0) {
+      const st = this.getState(clean);
+      const until = Date.now() + cooldownMs;
+      if (kind === "auth" || kind === "rpd_quota" || !model) {
+        st.authCooldownUntil = Math.max(st.authCooldownUntil, until);
+      }
+      if (model) {
+        st.modelCooldowns.set(model, Math.max(st.modelCooldowns.get(model) || 0, until));
+      }
+    }
+    return { kind, cooldownMs };
+  }
+
+  clearAllCooldowns(): void {
+    for (const st of this.states.values()) {
+      st.authCooldownUntil = 0;
+      st.modelCooldowns.clear();
+    }
+  }
+
+  hasCooldowns(): boolean {
+    const now = Date.now();
+    for (const st of this.states.values()) {
+      if (st.authCooldownUntil > now) return true;
+      for (const until of st.modelCooldowns.values()) {
+        if (until > now) return true;
+      }
+    }
+    return false;
+  }
+}
+
+export const keyMultiplexer = new GeminiKeyMultiplexer();

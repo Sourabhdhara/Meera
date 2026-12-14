@@ -1,7 +1,9 @@
 import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
+import { keyMultiplexer } from "./key_vault";
 
 export interface WhatsAppWorkerDeps {
   ai: GoogleGenAI;
+  getWorkerApiKey?: () => string | undefined;
   getSystemInstruction: () => Promise<string>;
   getToolDeclarations: () => any[];
   executeToolCall: (name: string, args: any, ctx?: { prompt?: string }) => Promise<any>;
@@ -23,7 +25,6 @@ export class WhatsAppIsolatedWorker {
   private readonly deps: WhatsAppWorkerDeps;
   private session: any = null;
   private connectPromise: Promise<any> | null = null;
-  private queue: Promise<void> = Promise.resolve();
   private disposed = false;
   private goAwayPending = false;
   private activeTurnFinish: (() => void) | null = null;
@@ -31,25 +32,51 @@ export class WhatsAppIsolatedWorker {
   private activeToolCount = 0;
   private turnToolCallsCount = 0;
   private currentPromptText = "";
+  private currentTurnOutputText = "";
+  private pendingSyncNotes: string[] = [];
+  private queue: Promise<any> = Promise.resolve();
 
   constructor(deps: WhatsAppWorkerDeps) {
     this.deps = deps;
   }
 
-  enqueue(promptText: string): Promise<void> {
-    if (this.disposed || !promptText.trim()) return Promise.resolve();
-    this.queue = this.queue
+  hasActiveSession(): boolean {
+    return Boolean(!this.disposed && this.session && !this.goAwayPending);
+  }
+
+  enqueue(promptText: string): Promise<string> {
+    if (this.disposed || !promptText.trim()) return Promise.resolve("");
+    const run = this.queue
       .then(() => this.runTurn(promptText))
       .catch((err: any) => {
         this.deps.logError(`WA_WORKER queue error: ${err?.message || err}`);
+        return "";
       });
-    return this.queue;
+    this.queue = run;
+    return run;
+  }
+
+  /**
+   * Queues compact sync updates safely in memory and injects them atomically into Qwen's
+   * very next active turn without risking turnComplete=false Live WebSocket protocol errors.
+   */
+  enqueueContextSync(syncText: string): Promise<void> {
+    const clean = String(syncText || "").trim();
+    if (this.disposed || !clean || !this.session || this.goAwayPending) {
+      return Promise.resolve();
+    }
+    this.pendingSyncNotes.push(clean);
+    if (this.pendingSyncNotes.length > 10) this.pendingSyncNotes.shift();
+    this.deps.logTrace("WA_WORKER_CONTEXT_SYNCED", { preview: clean.slice(0, 120) });
+    return Promise.resolve();
   }
 
   resetSession(): void {
     const old = this.session;
     this.session = null;
     this.goAwayPending = false;
+    this.pendingSyncNotes = [];
+    keyMultiplexer.releaseHold("brain2:qwen");
     if (old) {
       try { old.close(); } catch { }
     }
@@ -82,10 +109,12 @@ export class WhatsAppIsolatedWorker {
       const tools = this.deps.getToolDeclarations();
       const voiceName = this.deps.getSpeechVoiceName() || "Despina";
 
-      const sess = await this.deps.ai.live.connect({
+      let sess: any = null;
+      sess = await this.deps.ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
         config: {
           responseModalities: [Modality.AUDIO],
+          outputAudioTranscription: {},
           speechConfig: {
             voiceConfig: { prebuiltVoiceConfig: { voiceName } }
           },
@@ -98,7 +127,11 @@ export class WhatsAppIsolatedWorker {
             if ((message as any)?.goAway) {
               this.goAwayPending = true;
             }
-            // Discard modelTurn audio completely — WhatsApp worker is silent on speakers.
+            const outTransText = (message.serverContent as any)?.outputTranscription?.text;
+            if (typeof outTransText === "string" && outTransText.trim()) {
+              this.currentTurnOutputText += outTransText;
+            }
+            // Discard spoken audio — WhatsApp worker stays silent on speakers.
             const calls = message.toolCall?.functionCalls || [];
             if (calls.length > 0 && this.session) {
               this.turnToolCallsCount += calls.length;
@@ -161,7 +194,10 @@ export class WhatsAppIsolatedWorker {
             }
           },
           onclose: (ev: any) => {
-            if (this.session === sess) this.session = null;
+            if (this.session === sess) {
+              this.session = null;
+              keyMultiplexer.releaseHold("brain2:qwen");
+            }
             this.deps.logTrace("WA_WORKER_CLOSED", { code: ev?.code, reason: ev?.reason || "" });
             if (this.activeTurnFinish) {
               const done = this.activeTurnFinish;
@@ -177,6 +213,7 @@ export class WhatsAppIsolatedWorker {
 
       this.session = sess;
       this.goAwayPending = false;
+      keyMultiplexer.setPinnedHold("brain2:qwen", this.deps.getWorkerApiKey?.());
       this.deps.logTrace("WA_WORKER_CONNECTED", { toolCount: tools.length });
       return sess;
     })();
@@ -188,9 +225,14 @@ export class WhatsAppIsolatedWorker {
     }
   }
 
-  private async runTurn(promptText: string): Promise<void> {
-    if (this.disposed) return;
-    this.currentPromptText = promptText;
+  private async runTurn(promptText: string): Promise<string> {
+    if (this.disposed) return "";
+    const drainedNotes = this.pendingSyncNotes.splice(0);
+    const composedPrompt = drainedNotes.length > 0
+      ? `[RECENT MEERA SYNC UPDATES:\n${drainedNotes.join("\n")}\n]\n\n${promptText}`
+      : promptText;
+    this.currentPromptText = composedPrompt;
+    this.currentTurnOutputText = "";
     try {
       for (let attempt = 0; attempt < 2; attempt++) {
         let sess: any;
@@ -199,10 +241,11 @@ export class WhatsAppIsolatedWorker {
         } catch (connErr: any) {
           this.deps.logError(`WA_WORKER connect attempt ${attempt + 1} failed: ${connErr?.message || connErr}`);
           this.resetSession();
-          if (attempt === 1) return;
+          if (attempt === 1) return "";
           continue;
         }
 
+        this.currentTurnOutputText = "";
         const ok = await new Promise<boolean>((resolve) => {
           let settled = false;
           const finish = (success = true) => {
@@ -226,7 +269,7 @@ export class WhatsAppIsolatedWorker {
           try {
             this.turnToolCallsCount = 0;
             sess.sendClientContent({
-              turns: [{ role: "user", parts: [{ text: promptText }] }],
+              turns: [{ role: "user", parts: [{ text: composedPrompt }] }],
               turnComplete: true
             });
           } catch (sendErr: any) {
@@ -237,14 +280,17 @@ export class WhatsAppIsolatedWorker {
         });
 
         if (ok) {
+          const captured = this.currentTurnOutputText.replace(/\s+/g, " ").trim();
           if (this.goAwayPending) {
             this.resetSession();
           }
-          return;
+          return captured;
         }
       }
+      return "";
     } finally {
       this.currentPromptText = "";
+      this.currentTurnOutputText = "";
     }
   }
 }

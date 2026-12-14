@@ -49,7 +49,8 @@ import {
   initSlot3JobsOnStartup,
   injectTeamMessageToSlot3,
   listSlot3Jobs,
-  rejectMeeraProposal
+  rejectMeeraProposal,
+  rollbackMeeraProposal
 } from "./slot3_engineer";
 import { Memory } from "./src/lib/memoryTypes";
 import {
@@ -1681,6 +1682,19 @@ async function startServer() {
     }
   });
 
+  app.post("/api/slot3/proposals/:id/rollback", async (req, res) => {
+    try {
+      const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+      const reason = String((req.body as any)?.reason || "Manual rollback requested.").trim();
+      const result = await rollbackMeeraProposal(String(req.params.id || ""), appRoot, reason);
+      if (!result.ok) return res.status(400).json(result);
+      logCommand(`SLOT3_PROPOSAL_ROLLED_BACK id=${req.params.id} revert=${result.revertCommitHash || "none"}`);
+      res.json(result);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Rollback failed." });
+    }
+  });
+
   // Safe Server-Side Scraper & HTML Proxy endpoint
   app.get("/api/proxy", async (req, res) => {
     try {
@@ -3067,14 +3081,16 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this for apps/games/websites, bugs, multi-step scripts, MEERA fixes, visual image/PDF/audio checks, UI tests, or forensics. If user says 'continue' / 'wahin se aage karo', check check_slot3_status first and pass continue_job_id so Ben resumes from saved SQLite checkpoint even across restarts.",
+                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this for apps/games/websites, bugs, multi-step scripts, MEERA fixes, visual image/PDF/audio checks, UI tests, or forensics. DEFAULT CONTINUITY: Until Sourabh explicitly says 'chhor do' / 'cancel karo' (cancel_slot3_task), any unfinished paused_checkpoint or interrupted Ben task automatically resumes from its exact saved checkpoint! Pass continue_job_id when resuming explicitly, or fresh_start=true ONLY when Sourabh wants an unrelated brand-new task. ONLY set auto_apply_after_verify=true when Sourabh explicitly granted permission to implement after testing/verifying (Ben tests in sandbox first -> applies live -> post-traces -> auto-rollbacks if broken).",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
                         goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Ben." },
                         mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
                         target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
-                        continue_job_id: { type: Type.STRING, description: "Optional paused_checkpoint or interrupted job_id to resume from exact saved progress." }
+                        continue_job_id: { type: Type.STRING, description: "Optional paused_checkpoint or interrupted job_id to resume from exact saved progress." },
+                        auto_apply_after_verify: { type: Type.BOOLEAN, description: "Default false. Set true ONLY when Sourabh explicitly pre-authorized Ben to implement after sandbox testing + post-apply trace/rollback." },
+                        fresh_start: { type: Type.BOOLEAN, description: "Default false. Unfinished Ben tasks auto-resume from saved checkpoint until cancel_slot3_task is called; set true ONLY to start a completely unrelated new task without discarding the old checkpoint." }
                       },
                       required: ["goal"]
                     }
@@ -3101,12 +3117,13 @@ async function startServer() {
                   },
                   {
                     name: "review_meera_update",
-                    description: "Approves (applies + builds + git commits with rollback safety) OR rejects a staged MEERA update proposal ONLY after Sourabh explicitly confirms aloud.",
+                    description: "Approves (applies + builds + git commits with rollback snapshot), rejects, OR rolls back an applied MEERA update proposal when Sourabh confirms or reports an issue.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
                         proposal_id: { type: Type.STRING, description: "Staged proposal_id from Ben's report." },
-                        decision: { type: Type.STRING, enum: ["approve", "reject"], description: "approve or reject based on Sourabh's explicit command." }
+                        decision: { type: Type.STRING, enum: ["approve", "reject", "rollback"], description: "approve, reject, or rollback based on Sourabh's explicit command." },
+                        reason: { type: Type.STRING, description: "Optional reason when rejecting or rolling back." }
                       },
                       required: ["proposal_id", "decision"]
                     }
@@ -3884,12 +3901,16 @@ async function startServer() {
                           const mode = args.mode === "fast" ? "fast" : "deep";
                           const targetDir = typeof args.target_dir === "string" && args.target_dir.trim() ? args.target_dir.trim() : undefined;
                           const continueJobId = typeof args.continue_job_id === "string" && args.continue_job_id.trim() ? args.continue_job_id.trim() : undefined;
-                          logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
+                          const autoApplyAfterVerify = Boolean(args.auto_apply_after_verify);
+                          const freshStart = Boolean(args.fresh_start);
+                          logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           const job = enqueueSlot3EngineerJob({
                             goal,
                             mode,
                             targetDir,
                             continueJobId,
+                            freshStart,
+                            autoApplyAfterVerify,
                             apiKeys: benPool.apiKeys,
                             baseSlotNumber: benPool.baseSlotNumber,
                             appRoot,
@@ -3906,9 +3927,13 @@ async function startServer() {
                             onFinished: (doneJob) => {
                               if (doneJob.status === "cancelled") return;
                               const reportText = doneJob.proposalId
-                                ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Ben staged and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
+                                ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Ben sandbox-tested & staged, and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
                                 : doneJob.status === "paused_checkpoint"
-                                  ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and ask if he wants Ben to continue (pass continue_job_id="${doneJob.jobId}" if he says yes, or cancel_slot3_task if he wants to drop it).`
+                                  ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. IMPORTANT: Ben has PAUSED and is IDLE right now waiting for Sourabh's 'Haan' — NEVER claim Ben is still running until you call run_slot3_engineer(continue_job_id="${doneJob.jobId}"). Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and clearly ask if he says YES to continue (pass continue_job_id="${doneJob.jobId}", or cancel_slot3_task to drop).`
+                                  : doneJob.rolledBackProposalId
+                                    ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | rolled_back_proposal="${doneJob.rolledBackProposalId}". Output: ${doneJob.summary || doneJob.error || "Rolled back safely."}. Tell Sourabh honestly that Ben caught an issue after applying and safely rolled back ${doneJob.rolledBackProposalId}.`
+                                    : doneJob.appliedProposalId
+                                      ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | applied_proposal="${doneJob.appliedProposalId}". Output: ${doneJob.summary || "Tested in sandbox, applied live, and post-apply traced cleanly."}. Briefly report Ben's exact verified changes and post-apply trace results to Sourabh in natural Hinglish.`
                                   : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish.`;
                               deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
                             }
@@ -3922,7 +3947,11 @@ async function startServer() {
                               started: true,
                               job_id: job.jobId,
                               using_key: benPool.usingLabel,
-                              note: "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
+                              resumed_from_job_id: job.parentJobId || null,
+                              phase: job.phase || 1,
+                              note: job.parentJobId
+                                ? `Ben resumed automatically from saved checkpoint '${job.parentJobId}' (Phase ${job.phase || 1}). Tell Sourabh briefly he's continuing from where he left off.`
+                                : "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
                             },
                             { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
                           );
@@ -3972,7 +4001,12 @@ async function startServer() {
                           const proposalId = String(args.proposal_id || "").trim();
                           const decision = String(args.decision || "").trim().toLowerCase();
                           const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
-                          if (decision === "approve") {
+                          if (decision === "rollback") {
+                            const reason = String(args.reason || "Sourabh requested rollback.").trim();
+                            const res = await rollbackMeeraProposal(proposalId, appRoot, reason);
+                            logCommand(`SLOT3_PROPOSAL_VOICE_ROLLBACK id=${proposalId} ok=${res.ok} revert=${res.revertCommitHash || "none"}`);
+                            sendSafeToolResponse(session, fc.name, fc.id, res);
+                          } else if (decision === "approve") {
                             const res = await approveAndApplyMeeraProposal(proposalId, appRoot);
                             logCommand(`SLOT3_PROPOSAL_VOICE_APPROVE id=${proposalId} ok=${res.ok} commit=${res.commitHash || "none"}`);
                             sendSafeToolResponse(session, fc.name, fc.id, res);
@@ -3981,7 +4015,7 @@ async function startServer() {
                             logCommand(`SLOT3_PROPOSAL_VOICE_REJECT id=${proposalId}`);
                             sendSafeToolResponse(session, fc.name, fc.id, res);
                           } else {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "decision must be 'approve' or 'reject'." });
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "decision must be 'approve', 'reject', or 'rollback'." });
                           }
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });

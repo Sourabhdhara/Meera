@@ -1,6 +1,7 @@
 import { GoogleGenAI, Type } from "@google/genai";
 import { Memory, MemoryCategory, MemoryEpisode, MemoryTransaction, SearchOptions } from "./src/lib/memoryTypes";
-import { getGeminiApiKey } from "./server_paths";
+import { getGeminiApiKey, getGeminiKeyPool } from "./server_paths";
+import { keyMultiplexer } from "./key_vault";
 import {
   getDb,
   dbGetAllMemories,
@@ -192,30 +193,48 @@ class MemoryClusterIndex {
 
 const memoryClusterIndex = new MemoryClusterIndex();
 
+function resolveMemoryPoolKeys(fallbackKey?: string): string[] {
+  const pool = getGeminiKeyPool()?.keys || [];
+  const merged = new Set<string>(pool.filter(Boolean));
+  const cleanFallback = String(fallbackKey || "").trim();
+  if (cleanFallback) merged.add(cleanFallback);
+  return Array.from(merged);
+}
+
 /**
  * Generate semantic text embedding vector using Google's flagship gemini-embedding-2 (3072 dims).
  */
 export async function generateEmbedding(apiKey: string, text: string): Promise<number[] | null> {
-  const cleanKey = (apiKey || "").trim();
-  if (!cleanKey || !text || !text.trim()) return null;
-  try {
-    const ai = new GoogleGenAI({
-      apiKey: cleanKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-    });
-    const res = await Promise.race([
-      ai.models.embedContent({
-        model: "gemini-embedding-2",
-        contents: text.trim(),
-      }),
-      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Embedding timeout")), 4500))
-    ]);
-    const values = (res as any)?.embeddings?.[0]?.values || (res as any)?.embedding?.values;
-    if (Array.isArray(values) && values.length > 0) {
-      return values;
+  if (!text || !text.trim()) return null;
+  const poolKeys = resolveMemoryPoolKeys(apiKey);
+  if (poolKeys.length === 0) return null;
+  const candidates = keyMultiplexer.rankCandidates(poolKeys, "gemini-embedding-2", "meera:embed", true);
+  const tryKeys = candidates.length > 0 ? candidates : poolKeys;
+  for (const candidateKey of tryKeys) {
+    const release = keyMultiplexer.acquireSpecificLease("meera:embed", candidateKey);
+    try {
+      const ai = new GoogleGenAI({
+        apiKey: candidateKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const res = await Promise.race([
+        ai.models.embedContent({
+          model: "gemini-embedding-2",
+          contents: text.trim(),
+        }),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Embedding timeout")), 4500))
+      ]);
+      keyMultiplexer.reportSuccess(candidateKey);
+      const values = (res as any)?.embeddings?.[0]?.values || (res as any)?.embedding?.values;
+      if (Array.isArray(values) && values.length > 0) {
+        return values;
+      }
+    } catch (err: any) {
+      keyMultiplexer.reportError(candidateKey, "gemini-embedding-2", err);
+      console.warn("[SQLite VectorMemory] Embedding generation notice:", err?.message || err);
+    } finally {
+      release();
     }
-  } catch (err: any) {
-    console.warn("[SQLite VectorMemory] Embedding generation notice:", err?.message || err);
   }
   return null;
 }
@@ -800,27 +819,46 @@ const GEMINI_TEXT_MODELS = [
 export async function callGeminiWithFallback(
   ai: GoogleGenAI,
   req: { contents: any; config?: any },
-  models: string[] = GEMINI_TEXT_MODELS
+  models: string[] = GEMINI_TEXT_MODELS,
+  holderId = "meera:memory",
+  fallbackKey?: string
 ): Promise<any> {
+  const poolKeys = resolveMemoryPoolKeys(fallbackKey);
   let lastErr: any = null;
   for (const m of models) {
-    try {
-      const res = await ai.models.generateContent({
-        model: m,
-        contents: req.contents,
-        config: req.config
-      });
-      return res;
-    } catch (err: any) {
-      lastErr = err;
-      const status = err?.status || err?.code;
-      console.warn(`[Gemini Fallback] Model ${m} notice (${status || err?.message}). Trying next fallback...`);
+    const orderedKeys = poolKeys.length > 0
+      ? keyMultiplexer.rankCandidates(poolKeys, m, holderId, true)
+      : [];
+    const attemptKeys = orderedKeys.length > 0 ? orderedKeys : ["__default_ai__"];
+    for (const k of attemptKeys) {
+      const release = k !== "__default_ai__" ? keyMultiplexer.acquireSpecificLease(holderId, k) : () => { };
+      try {
+        const client = k === "__default_ai__"
+          ? ai
+          : new GoogleGenAI({ apiKey: k, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+        const res = await client.models.generateContent({
+          model: m,
+          contents: req.contents,
+          config: req.config
+        });
+        if (k !== "__default_ai__") keyMultiplexer.reportSuccess(k);
+        return res;
+      } catch (err: any) {
+        lastErr = err;
+        if (k !== "__default_ai__") keyMultiplexer.reportError(k, m, err);
+        const status = err?.status || err?.code;
+        console.warn(`[Gemini Multiplexer] ${m} notice (${status || err?.message}). Rotating...`);
+      } finally {
+        release();
+      }
     }
   }
-  throw lastErr || new Error("All fallback models exhausted");
+  throw lastErr || new Error("All multiplexed keys and fallback models exhausted");
 }
 
 let isConsolidating = false;
+let consolidationQuotaCooldownUntil = 0;
+let consolidationQuotaCooldownKeyPrefix = "";
 
 export async function processConversationSlice(
   apiKey: string,
@@ -828,6 +866,10 @@ export async function processConversationSlice(
 ): Promise<Memory[] | null> {
   if (isConsolidating) {
     console.log("[SQLite VectorMemory] Consolidation loop busy, skipping slice processing");
+    return null;
+  }
+  const keyPrefix = String(apiKey || "").slice(0, 12);
+  if (keyPrefix === consolidationQuotaCooldownKeyPrefix && Date.now() < consolidationQuotaCooldownUntil) {
     return null;
   }
 
@@ -1033,9 +1075,17 @@ ${dialogueContext}
     }
 
     isConsolidating = false;
+    consolidationQuotaCooldownUntil = 0;
     return await loadMemories(apiKey);
-  } catch (error) {
-    console.error("[SQLite VectorMemory] Consolidation failure:", error);
+  } catch (error: any) {
+    const errMsg = String(error?.message || error || "");
+    if (/429|RESOURCE_EXHAUSTED|quota/i.test(errMsg)) {
+      consolidationQuotaCooldownKeyPrefix = String(apiKey || "").slice(0, 12);
+      consolidationQuotaCooldownUntil = Date.now() + 15 * 60 * 1000;
+      console.warn("[SQLite VectorMemory] Consolidation paused 15m due to 429 quota limit.");
+    } else {
+      console.error("[SQLite VectorMemory] Consolidation failure:", error);
+    }
     isConsolidating = false;
     return null;
   }
@@ -1169,7 +1219,7 @@ Output strictly in JSON:
       config: {
         responseMimeType: "application/json"
       }
-    });
+    }, GEMINI_TEXT_MODELS, "meera:episode", cleanKey);
 
     const rawText = typeof res.text === "function" ? (res as any).text() : res.text;
     const text = rawText?.trim() || "{}";

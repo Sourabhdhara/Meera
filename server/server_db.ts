@@ -845,7 +845,7 @@ export interface AgentProposalRecord {
   why: string;
   plan: string;
   edits_json: string;
-  status: "pending_approval" | "applied" | "rejected" | "failed";
+  status: "pending_approval" | "applied" | "rejected" | "failed" | "rolled_back";
   verify_summary?: string;
   commit_hash?: string;
   error?: string;
