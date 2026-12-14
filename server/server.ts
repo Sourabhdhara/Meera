@@ -1589,10 +1589,22 @@ async function startServer() {
       return;
     }
 
+    const cronGoalPrefix = `[SCHEDULED CRON TASK: ${schedule.label}]`;
+    const activeSnapshot = getBenLiveStatusSnapshot(25);
+    const alreadyQueuedCron = activeSnapshot.recent_jobs.some(
+      (j) => j.status === "running" && String(j.goal || "").startsWith(cronGoalPrefix)
+    );
+    if (alreadyQueuedCron) {
+      logLiveTrace("SCHEDULE_SKIPPED_DUPLICATE", { id: schedule.id, label: schedule.label });
+      return;
+    }
+
     const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+    const cronMode = /^\s*\[DEEP\]/i.test(schedule.prompt) ? "deep" : "fast";
     enqueueSlot3EngineerJob({
-      goal: `[SCHEDULED CRON TASK: ${schedule.label}]\n${schedule.prompt}`,
-      mode: "deep",
+      goal: `${cronGoalPrefix}\n${schedule.prompt}`,
+      mode: cronMode,
+      freshStart: true,
       apiKeys: benPool.apiKeys,
       baseSlotNumber: benPool.baseSlotNumber,
       appRoot,

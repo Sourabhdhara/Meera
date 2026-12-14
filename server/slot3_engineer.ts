@@ -15,17 +15,16 @@ import {
   dbGetAgentJob,
   dbGetAgentProposal,
   dbGetRecentAgentLearnings,
-  dbInsertAgentLearning,
   dbListAgentJobs,
   dbListAgentProposals,
   dbMarkStaleRunningAgentJobsInterrupted,
-  dbSearchAgentLearnings,
   dbUpsertAgentJob,
   dbUpsertAgentProposal
 } from "./server_db";
 import { DATA_DIR } from "./server_paths";
 import { manageSchedulesAction } from "./cron_scheduler";
 import { keyMultiplexer, maskApiKey } from "./key_vault";
+import { saveAgentLearningSemantic, searchAgentLearningsSemantic } from "./server_memory";
 
 const execFileAsync = promisify(execFile);
 
@@ -118,6 +117,39 @@ export interface BenFailoverContext {
   generateFn?: (apiKey: string, model: string, contents: any[], systemInstruction?: string, tools?: any[]) => Promise<any>;
 }
 
+const BEN_MODEL_DEMOTE_MS = 180_000;
+const benModelTransientStalls = new Map<string, number>();
+const benDemotedModelsUntil = new Map<string, number>();
+
+export function resetBenModelHealth(): void {
+  benModelTransientStalls.clear();
+  benDemotedModelsUntil.clear();
+}
+
+function isBenModelDemoted(model: string, now = Date.now()): boolean {
+  const until = benDemotedModelsUntil.get(model) || 0;
+  if (until > now) return true;
+  if (until > 0) benDemotedModelsUntil.delete(model);
+  return false;
+}
+
+function markBenModelHealthy(model: string): void {
+  benModelTransientStalls.delete(model);
+  benDemotedModelsUntil.delete(model);
+}
+
+function recordBenModelFailure(model: string, kind: string, errMsg: string): boolean {
+  const isStall = kind === "transient" && /timeout|503|UNAVAILABLE|deadline/i.test(errMsg);
+  if (!isStall) return false;
+  const nextCount = (benModelTransientStalls.get(model) || 0) + 1;
+  benModelTransientStalls.set(model, nextCount);
+  if (nextCount >= 2) {
+    benDemotedModelsUntil.set(model, Date.now() + BEN_MODEL_DEMOTE_MS);
+    return true;
+  }
+  return false;
+}
+
 const aiClientsByKey = new Map<string, GoogleGenAI>();
 
 function getBenAiClient(apiKey: string): GoogleGenAI {
@@ -163,6 +195,12 @@ export async function callBenGeminiWithFailover(params: {
 
   const unavailableModels = new Set<string>();
   const BEN_REQUEST_TIMEOUT_MS = 48_000;
+  const getPreferredModels = (useDemotion: boolean): string[] => {
+    const available = params.models.filter((m) => !unavailableModels.has(m));
+    if (!useDemotion || available.length <= 1) return available;
+    const healthy = available.filter((m) => !isBenModelDemoted(m));
+    return healthy.length > 0 ? healthy : available;
+  };
   const invokeWithTimeout = async (key: string, model: string): Promise<any> => {
     const reqPromise = params.ctx.generateFn
       ? params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
@@ -194,9 +232,10 @@ export async function callBenGeminiWithFailover(params: {
 
   const tryLoop = async (respectCooldowns: boolean) => {
     const orderedKeys = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", respectCooldowns);
+    const activeModels = getPreferredModels(respectCooldowns && !params.ctx.generateFn);
     for (const key of orderedKeys) {
       if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-      const candidateModels = params.models.filter(
+      const candidateModels = activeModels.filter(
         (m) => !unavailableModels.has(m) && (!respectCooldowns || !keyMultiplexer.isInCooldown(key, m))
       );
       if (candidateModels.length === 0) continue;
@@ -211,6 +250,7 @@ export async function callBenGeminiWithFailover(params: {
           try {
             const res = await invokeWithTimeout(key, model);
 
+            if (!params.ctx.generateFn) markBenModelHealthy(model);
             keyMultiplexer.reportSuccess(key);
             if (params.ctx.activeKeyIndex !== keyIdx) {
               const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
@@ -229,6 +269,13 @@ export async function callBenGeminiWithFailover(params: {
             lastErr = err;
             const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
             const msg = String(err?.message || err);
+            if (!params.ctx.generateFn) {
+              const demotedNow = recordBenModelFailure(model, kind, msg);
+              if (demotedNow) {
+                params.ctx.logTrace?.("SLOT3_MODEL_DEMOTED", { model, cooldownSec: Math.round(BEN_MODEL_DEMOTE_MS / 1000), reason: msg.slice(0, 120) });
+                console.warn(`[Ben Failover] Demoting unresponsive model ${model} for ${Math.round(BEN_MODEL_DEMOTE_MS / 1000)}s after repeated timeouts/503s.`);
+              }
+            }
             if (kind === "model_not_found") {
               unavailableModels.add(model);
               params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
@@ -2029,7 +2076,7 @@ export async function approveAndApplyMeeraProposal(
       }
     } catch {}
 
-    await dbInsertAgentLearning({
+    await saveAgentLearningSemantic({
       topic: proposal.title,
       problem: proposal.why,
       root_cause: proposal.why,
@@ -2118,7 +2165,7 @@ export async function rollbackMeeraProposal(
   proposal.updated_at = new Date().toISOString();
   await dbUpsertAgentProposal(proposal);
 
-  await dbInsertAgentLearning({
+  await saveAgentLearningSemantic({
     topic: `Rollback: ${proposal.title}`,
     problem: cleanReason,
     root_cause: `Post-apply verification failed after ${proposal.commit_hash || proposal.id}`,
@@ -2182,12 +2229,23 @@ const isSupersededSlot3Job = (jobId: string): boolean => {
   return slot3Jobs.some((other) => other.parentJobId === jobId);
 };
 
+const isScheduledCronGoal = (goal?: string): boolean =>
+  /^\[SCHEDULED CRON TASK:/i.test(String(goal || "").trim());
+
 export function getBenLiveStatusSnapshot(limit = 8) {
   const recent = listSlot3Jobs(limit);
-  const activeRunning = slot3Jobs.find((j) => j.status === "running") || null;
+  const activeRunning =
+    slot3Jobs.find((j) => j.status === "running" && !isScheduledCronGoal(j.goal)) ||
+    slot3Jobs.find((j) => j.status === "running") ||
+    null;
   const resumable = [...slot3Jobs]
     .reverse()
-    .find((j) => (j.status === "paused_checkpoint" || j.status === "interrupted") && !isSupersededSlot3Job(j.jobId)) || null;
+    .find(
+      (j) =>
+        !isScheduledCronGoal(j.goal) &&
+        (j.status === "paused_checkpoint" || j.status === "interrupted") &&
+        !isSupersededSlot3Job(j.jobId)
+    ) || null;
   return {
     is_ben_working_right_now: Boolean(activeRunning),
     active_running_job: activeRunning,
@@ -2408,7 +2466,14 @@ async function runSlot3JobInternal(
     return;
   }
   params.logTrace("SLOT3_JOB_STARTED", { jobId: job.jobId, mode: job.mode, phase: job.phase || 1, parentJobId: priorJob?.jobId, goal: job.goal.slice(0, 120) });
-  const priorLearnings = await dbSearchAgentLearnings(job.goal, 5).catch(() => []);
+  const keyPoolList = Array.from(
+    new Set(
+      (Array.isArray(params.apiKeys) && params.apiKeys.length > 0 ? params.apiKeys : [params.apiKey || ""])
+        .map((k) => String(k || "").trim())
+        .filter(Boolean)
+    )
+  );
+  const priorLearnings = await searchAgentLearningsSemantic(job.goal, keyPoolList[0], 5).catch(() => []);
   const recentLearnings = priorLearnings.length > 0 ? priorLearnings : await dbGetRecentAgentLearnings(4).catch(() => []);
   const learningsBlock = recentLearnings.length > 0
     ? recentLearnings
@@ -2445,13 +2510,6 @@ async function runSlot3JobInternal(
     learningsBlock
   ].join("\n");
 
-  const keyPoolList = Array.from(
-    new Set(
-      (Array.isArray(params.apiKeys) && params.apiKeys.length > 0 ? params.apiKeys : [params.apiKey || ""])
-        .map((k) => String(k || "").trim())
-        .filter(Boolean)
-    )
-  );
   let lastBackoffNoticeAt = 0;
   const failoverCtx: BenFailoverContext = {
     apiKeys: keyPoolList,
@@ -2533,17 +2591,17 @@ async function runSlot3JobInternal(
           output = resMcp?.enriched ?? resMcp;
         }
       } else if (tName === "recall_learnings") {
-        const items = await dbSearchAgentLearnings(String(tArgs.query || ""), 8);
+        const items = await searchAgentLearningsSemantic(String(tArgs.query || ""), keyPoolList[0], 8);
         output = { ok: true, learnings: items };
       } else if (tName === "save_learning") {
-        const saved = await dbInsertAgentLearning({
+        const saved = await saveAgentLearningSemantic({
           topic: String(tArgs.topic || "general"),
           problem: String(tArgs.problem || ""),
           root_cause: String(tArgs.root_cause || ""),
           solution_pattern: String(tArgs.solution_pattern || ""),
           verified_cmd: String(tArgs.verified_cmd || ""),
           files_touched: String(tArgs.files_touched || "")
-        });
+        }, keyPoolList[0]);
         output = { ok: true, id: saved.id };
       } else if (tName === "message_team_agent") {
         const targetRaw = String(tArgs.target || "meera").trim().toLowerCase();

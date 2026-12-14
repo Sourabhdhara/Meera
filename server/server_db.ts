@@ -201,6 +201,7 @@ export async function getDb(): Promise<Database> {
         verified_cmd TEXT,
         files_touched TEXT,
         commit_hash TEXT,
+        embedding TEXT,
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_learnings_created ON agent_learnings(created_at);
@@ -259,9 +260,12 @@ export async function getDb(): Promise<Database> {
       CREATE INDEX IF NOT EXISTS idx_agent_jobs_started ON agent_jobs(started_at);
     `);
 
-    // Ensure importance column exists for legacy databases
+    // Ensure importance & learning embedding columns exist for legacy databases
     try {
       db.run("ALTER TABLE memories ADD COLUMN importance INTEGER DEFAULT 3;");
+    } catch {}
+    try {
+      db.run("ALTER TABLE agent_learnings ADD COLUMN embedding TEXT;");
     } catch {}
 
     // Clean any inverted Meera-as-user identity records or poisoned WhatsApp schema-leak transcripts
@@ -838,76 +842,203 @@ export interface AgentLearningRecord {
   created_at: string;
 }
 
-export interface AgentProposalRecord {
-  id: string;
-  job_id: string;
-  title: string;
-  why: string;
-  plan: string;
-  edits_json: string;
-  status: "pending_approval" | "applied" | "rejected" | "failed" | "rolled_back";
-  verify_summary?: string;
-  commit_hash?: string;
-  error?: string;
-  created_at: string;
-  updated_at: string;
+export interface AgentLearningWithEmbedding extends AgentLearningRecord {
+  embedding?: number[];
 }
 
-export async function dbInsertAgentLearning(record: Omit<AgentLearningRecord, "id" | "created_at"> & { id?: string; created_at?: string }): Promise<AgentLearningRecord> {
-  const db = await getDb();
-  const full: AgentLearningRecord = {
-    id: record.id || `lrn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-    topic: String(record.topic || "general").slice(0, 140),
-    problem: String(record.problem || "").slice(0, 600),
-    root_cause: String(record.root_cause || "").slice(0, 600),
-    solution_pattern: String(record.solution_pattern || "").slice(0, 900),
-    verified_cmd: record.verified_cmd ? String(record.verified_cmd).slice(0, 260) : "",
-    files_touched: record.files_touched ? String(record.files_touched).slice(0, 400) : "",
-    commit_hash: record.commit_hash ? String(record.commit_hash).slice(0, 64) : "",
-    created_at: record.created_at || new Date().toISOString()
+function parseLearningRow(row: Record<string, any>): AgentLearningWithEmbedding {
+  let embedding: number[] | undefined;
+  if (row.embedding) {
+    try {
+      const parsed = JSON.parse(String(row.embedding));
+      if (Array.isArray(parsed) && parsed.length > 0) embedding = parsed;
+    } catch {}
+  }
+  return {
+    id: String(row.id || ""),
+    topic: String(row.topic || ""),
+    problem: String(row.problem || ""),
+    root_cause: String(row.root_cause || ""),
+    solution_pattern: String(row.solution_pattern || ""),
+    verified_cmd: row.verified_cmd ? String(row.verified_cmd) : "",
+    files_touched: row.files_touched ? String(row.files_touched) : "",
+    commit_hash: row.commit_hash ? String(row.commit_hash) : "",
+    created_at: String(row.created_at || ""),
+    ...(embedding ? { embedding } : {})
   };
-  const stmt = db.prepare(`
-    INSERT OR REPLACE INTO agent_learnings (id, topic, problem, root_cause, solution_pattern, verified_cmd, files_touched, commit_hash, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-  `);
-  stmt.run([full.id, full.topic, full.problem, full.root_cause, full.solution_pattern, full.verified_cmd || "", full.files_touched || "", full.commit_hash || "", full.created_at]);
-  stmt.free();
-  scheduleSave();
-  return full;
 }
 
-export async function dbGetRecentAgentLearnings(limit: number = 25): Promise<AgentLearningRecord[]> {
+function stripLearningEmbedding(item: AgentLearningWithEmbedding): AgentLearningRecord {
+  const { embedding: _drop, ...clean } = item;
+  return clean;
+}
+
+function dotCosine(a?: number[], b?: number[]): number {
+  if (!a || !b || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  return denom > 1e-9 ? dot / denom : 0;
+}
+
+function pickRicherText(nextVal: string | undefined, prevVal: string | undefined, maxLen: number): string {
+  const n = String(nextVal || "").trim();
+  const p = String(prevVal || "").trim();
+  if (!n) return p.slice(0, maxLen);
+  if (!p) return n.slice(0, maxLen);
+  return (n.length >= p.length ? n : p).slice(0, maxLen);
+}
+
+export async function dbGetAgentLearningsForSearch(limit: number = 300): Promise<AgentLearningWithEmbedding[]> {
   const db = await getDb();
   const stmt = db.prepare("SELECT * FROM agent_learnings ORDER BY created_at DESC LIMIT ?;");
-  stmt.bind([Math.min(Math.max(1, Number(limit) || 25), 100)]);
-  const out: AgentLearningRecord[] = [];
+  stmt.bind([Math.min(Math.max(1, Number(limit) || 25), 500)]);
+  const out: AgentLearningWithEmbedding[] = [];
   while (stmt.step()) {
-    out.push(stmt.getAsObject() as unknown as AgentLearningRecord);
+    out.push(parseLearningRow(stmt.getAsObject() as Record<string, any>));
   }
   stmt.free();
   return out;
 }
 
-export async function dbSearchAgentLearnings(query: string, limit: number = 8): Promise<AgentLearningRecord[]> {
-  const all = await dbGetRecentAgentLearnings(80);
+export async function dbUpdateAgentLearningEmbedding(id: string, embedding: number[]): Promise<void> {
+  if (!id || !Array.isArray(embedding) || embedding.length === 0) return;
+  const db = await getDb();
+  const stmt = db.prepare("UPDATE agent_learnings SET embedding = ? WHERE id = ?;");
+  stmt.run([JSON.stringify(embedding), id]);
+  stmt.free();
+  scheduleSave();
+}
+
+export async function dbInsertAgentLearning(
+  record: Omit<AgentLearningRecord, "id" | "created_at"> & { id?: string; created_at?: string; embedding?: number[] }
+): Promise<AgentLearningRecord> {
+  const db = await getDb();
+  const incomingTopic = String(record.topic || "general").trim().slice(0, 140);
+  const incomingProblem = String(record.problem || "").trim().slice(0, 600);
+  const incomingRoot = String(record.root_cause || "").trim().slice(0, 600);
+  const incomingSolution = String(record.solution_pattern || "").trim().slice(0, 900);
+  const incomingCmd = record.verified_cmd ? String(record.verified_cmd).trim().slice(0, 260) : "";
+  const incomingFiles = record.files_touched ? String(record.files_touched).trim().slice(0, 400) : "";
+  const incomingCommit = record.commit_hash ? String(record.commit_hash).trim().slice(0, 64) : "";
+  const incomingEmb = Array.isArray(record.embedding) && record.embedding.length > 0 ? record.embedding : undefined;
+
+  let existingDup: AgentLearningWithEmbedding | undefined;
+  if (!record.id) {
+    const recent = await dbGetAgentLearningsForSearch(100);
+    const normTopic = incomingTopic.toLowerCase();
+    const normSol = incomingSolution.toLowerCase();
+    for (const prev of recent) {
+      if (incomingCommit && prev.commit_hash && prev.commit_hash === incomingCommit) {
+        existingDup = prev;
+        break;
+      }
+      if (prev.topic.trim().toLowerCase() === normTopic && (!incomingFiles || prev.files_touched === incomingFiles)) {
+        existingDup = prev;
+        break;
+      }
+      if (normSol.length >= 24 && prev.solution_pattern.trim().toLowerCase() === normSol) {
+        existingDup = prev;
+        break;
+      }
+      if (incomingEmb && prev.embedding && dotCosine(incomingEmb, prev.embedding) >= 0.88) {
+        existingDup = prev;
+        break;
+      }
+    }
+  }
+
+  const full: AgentLearningWithEmbedding = existingDup
+    ? {
+        id: existingDup.id,
+        topic: pickRicherText(incomingTopic, existingDup.topic, 140),
+        problem: pickRicherText(incomingProblem, existingDup.problem, 600),
+        root_cause: pickRicherText(incomingRoot, existingDup.root_cause, 600),
+        solution_pattern: pickRicherText(incomingSolution, existingDup.solution_pattern, 900),
+        verified_cmd: incomingCmd || existingDup.verified_cmd || "",
+        files_touched: pickRicherText(incomingFiles, existingDup.files_touched, 400),
+        commit_hash: incomingCommit || existingDup.commit_hash || "",
+        embedding: incomingEmb || existingDup.embedding,
+        created_at: new Date().toISOString()
+      }
+    : {
+        id: record.id || `lrn_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        topic: incomingTopic,
+        problem: incomingProblem,
+        root_cause: incomingRoot,
+        solution_pattern: incomingSolution,
+        verified_cmd: incomingCmd,
+        files_touched: incomingFiles,
+        commit_hash: incomingCommit,
+        ...(incomingEmb ? { embedding: incomingEmb } : {}),
+        created_at: record.created_at || new Date().toISOString()
+      };
+
+  const stmt = db.prepare(`
+    INSERT OR REPLACE INTO agent_learnings (id, topic, problem, root_cause, solution_pattern, verified_cmd, files_touched, commit_hash, embedding, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+  `);
+  stmt.run([
+    full.id,
+    full.topic,
+    full.problem,
+    full.root_cause,
+    full.solution_pattern,
+    full.verified_cmd || "",
+    full.files_touched || "",
+    full.commit_hash || "",
+    full.embedding ? JSON.stringify(full.embedding) : null,
+    full.created_at
+  ]);
+  stmt.free();
+  scheduleSave();
+  return stripLearningEmbedding(full);
+}
+
+export async function dbGetRecentAgentLearnings(limit: number = 25): Promise<AgentLearningRecord[]> {
+  const rows = await dbGetAgentLearningsForSearch(Math.min(Math.max(1, Number(limit) || 25), 100));
+  return rows.map(stripLearningEmbedding);
+}
+
+export async function dbSearchAgentLearnings(
+  query: string,
+  limit: number = 8,
+  queryEmbedding?: number[]
+): Promise<AgentLearningRecord[]> {
+  const all = await dbGetAgentLearningsForSearch(300);
   const terms = String(query || "")
     .toLowerCase()
-    .split(/\s+/)
+    .split(/[\s,.;:!?()[\]{}"'`/\\]+/)
     .map((t) => t.trim())
     .filter((t) => t.length >= 2);
-  if (terms.length === 0) return all.slice(0, limit);
+  const hasVec = Array.isArray(queryEmbedding) && queryEmbedding.length > 0;
+  if (terms.length === 0 && !hasVec) {
+    return all.slice(0, limit).map(stripLearningEmbedding);
+  }
   const scored = all
     .map((item) => {
       const hay = `${item.topic} ${item.problem} ${item.root_cause} ${item.solution_pattern} ${item.files_touched || ""}`.toLowerCase();
-      let score = 0;
+      let matched = 0;
       for (const term of terms) {
-        if (hay.includes(term)) score++;
+        if (hay.includes(term)) matched++;
       }
-      return { item, score };
+      const kwRatio = terms.length > 0 ? matched / terms.length : 0;
+      const vecScore = hasVec && item.embedding ? Math.max(0, dotCosine(queryEmbedding, item.embedding)) : 0;
+      const score = hasVec && item.embedding
+        ? (vecScore * 0.68 + kwRatio * 0.32)
+        : kwRatio;
+      const minThreshold = hasVec && item.embedding ? 0.32 : 0.01;
+      return { item, score, matched, minThreshold };
     })
-    .filter((x) => x.score > 0)
+    .filter((x) => x.score >= x.minThreshold || x.matched > 0)
     .sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map((x) => x.item);
+  return scored.slice(0, limit).map((x) => stripLearningEmbedding(x.item));
 }
 
 export async function dbUpsertAgentProposal(record: AgentProposalRecord): Promise<void> {

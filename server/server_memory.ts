@@ -11,6 +11,11 @@ import {
   dbInsertEpisode,
   dbGetRecentEpisodes,
   dbSearchEpisodes,
+  AgentLearningRecord,
+  dbInsertAgentLearning,
+  dbSearchAgentLearnings,
+  dbGetAgentLearningsForSearch,
+  dbUpdateAgentLearningEmbedding,
 } from "./server_db";
 
 // ---------------------------------------------------------------------------
@@ -1257,4 +1262,92 @@ Output strictly in JSON:
     console.warn("[Episodic Memory] AI enrichment notice (local snapshot preserved):", err?.message || err);
   }
   return localEpisode;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Ben (Slot 3) Self-Learning Semantic Index & Auto-Deduplication
+// ---------------------------------------------------------------------------
+
+let isBackfillingLearnings = false;
+
+function formatLearningForEmbedding(rec: {
+  topic: string;
+  problem: string;
+  root_cause: string;
+  solution_pattern: string;
+  files_touched?: string;
+}): string {
+  return [
+    rec.topic,
+    rec.problem,
+    rec.root_cause,
+    rec.solution_pattern,
+    rec.files_touched || ""
+  ]
+    .map((s) => String(s || "").trim())
+    .filter(Boolean)
+    .join(" | ");
+}
+
+/**
+ * Asynchronously generates gemini-embedding-2 vectors for legacy agent_learnings rows missing embeddings.
+ */
+export function triggerLearningEmbeddingBackfill(apiKey?: string): void {
+  const key = (apiKey || getGeminiApiKey() || "").trim();
+  if (isBackfillingLearnings || !key) return;
+  isBackfillingLearnings = true;
+  (async () => {
+    try {
+      const rows = await dbGetAgentLearningsForSearch(100);
+      const missing = rows.filter((r) => !r.embedding || r.embedding.length !== 3072);
+      if (missing.length === 0) return;
+      for (const row of missing) {
+        const emb = await generateEmbedding(key, formatLearningForEmbedding(row));
+        if (emb) {
+          await dbUpdateAgentLearningEmbedding(row.id, emb);
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+    } catch {
+      // Non-fatal background backfill
+    } finally {
+      isBackfillingLearnings = false;
+    }
+  })();
+}
+
+/**
+ * Saves an agent learning with optional gemini-embedding-2 vector & automatic deduplication.
+ */
+export async function saveAgentLearningSemantic(
+  record: Omit<AgentLearningRecord, "id" | "created_at"> & { id?: string; created_at?: string },
+  apiKey?: string
+): Promise<AgentLearningRecord> {
+  const key = (apiKey || getGeminiApiKey() || "").trim();
+  let emb: number[] | undefined;
+  if (key) {
+    const vec = await generateEmbedding(key, formatLearningForEmbedding(record)).catch(() => null);
+    if (vec) emb = vec;
+  }
+  const saved = await dbInsertAgentLearning({ ...record, ...(emb ? { embedding: emb } : {}) });
+  triggerLearningEmbeddingBackfill(key);
+  return saved;
+}
+
+/**
+ * Hybrid semantic + keyword search across Ben's agent_learnings (gemini-embedding-2 + keyword overlap).
+ */
+export async function searchAgentLearningsSemantic(
+  query: string,
+  apiKey?: string,
+  limit: number = 8
+): Promise<AgentLearningRecord[]> {
+  const key = (apiKey || getGeminiApiKey() || "").trim();
+  triggerLearningEmbeddingBackfill(key);
+  let queryVec: number[] | undefined;
+  if (key && String(query || "").trim()) {
+    const vec = await generateEmbedding(key, query).catch(() => null);
+    if (vec) queryVec = vec;
+  }
+  return dbSearchAgentLearnings(query, limit, queryVec);
 }
