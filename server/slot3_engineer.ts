@@ -2192,12 +2192,132 @@ export async function rejectMeeraProposal(proposalId: string): Promise<{ ok: boo
   return { ok: true, proposal };
 }
 
+export async function resolveAndReviewMeeraProposal(
+  rawProposalId: string,
+  decision: "approve" | "reject" | "rollback",
+  appRoot: string,
+  reason = "Sourabh requested rollback."
+): Promise<{
+  ok: boolean;
+  resolvedProposalId?: string;
+  proposal?: AgentProposalRecord;
+  commitHash?: string;
+  revertCommitHash?: string;
+  restoredFiles?: string[];
+  available_proposals?: Array<{ id: string; title: string; status: string }>;
+  error?: string;
+}> {
+  const cleanId = String(rawProposalId || "").trim();
+  const targetStatus = decision === "rollback" ? "applied" : "pending_approval";
+  let targetProposal = cleanId ? await dbGetAgentProposal(cleanId) : null;
+  let resolvedId = targetProposal?.id || "";
+
+  if (!targetProposal) {
+    const all = await dbListAgentProposals(25);
+    const candidates = all.filter((p) => p.status === targetStatus);
+    if (candidates.length === 1) {
+      targetProposal = candidates[0];
+      resolvedId = candidates[0].id;
+    } else if (candidates.length > 1) {
+      const hintTerms = cleanId
+        .toLowerCase()
+        .split(/[\s\-_]+/)
+        .filter((t) => t.length >= 2);
+      if (hintTerms.length > 0) {
+        const scored = candidates
+          .map((c) => {
+            const hay = `${c.id} ${c.title} ${c.why} ${c.plan}`.toLowerCase();
+            let score = 0;
+            for (const term of hintTerms) {
+              if (hay.includes(term)) score++;
+            }
+            return { c, score };
+          })
+          .filter((x) => x.score > 0)
+          .sort((a, b) => b.score - a.score);
+        if (scored.length === 1 || (scored.length > 1 && scored[0].score > scored[1].score)) {
+          targetProposal = scored[0].c;
+          resolvedId = scored[0].c.id;
+        }
+      }
+      if (!targetProposal) {
+        return {
+          ok: false,
+          error: `Multiple ${targetStatus} proposals exist and '${cleanId || "(empty)"}' was ambiguous. Call review_meera_update with one of the exact IDs in available_proposals.`,
+          available_proposals: candidates.map((c) => ({ id: c.id, title: c.title, status: c.status }))
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        error: `No '${targetStatus}' proposal found matching '${cleanId || "(empty)"}'.`,
+        available_proposals: all.slice(0, 6).map((c) => ({ id: c.id, title: c.title, status: c.status }))
+      };
+    }
+  }
+
+  if (decision === "rollback") {
+    const rb = await rollbackMeeraProposal(resolvedId, appRoot, reason);
+    return { ...rb, resolvedProposalId: resolvedId };
+  }
+  if (decision === "approve") {
+    const ap = await approveAndApplyMeeraProposal(resolvedId, appRoot);
+    if (ap.ok && ap.proposal?.job_id) {
+      const parentJob = getSlot3Job(ap.proposal.job_id);
+      if (parentJob && parentJob.status === "awaiting_approval") {
+        parentJob.appliedProposalId = ap.proposal.id;
+        parentJob.proposalId = undefined;
+        parentJob.status = "completed";
+        parentJob.finishedAt = parentJob.finishedAt || new Date().toISOString();
+        await persistSlot3Job(parentJob);
+      }
+    }
+    return { ...ap, resolvedProposalId: resolvedId };
+  }
+  const rj = await rejectMeeraProposal(resolvedId);
+  if (rj.ok && rj.proposal?.job_id) {
+    const parentJob = getSlot3Job(rj.proposal.job_id);
+    if (parentJob && parentJob.status === "awaiting_approval") {
+      parentJob.proposalId = undefined;
+      parentJob.status = "completed";
+      parentJob.finishedAt = parentJob.finishedAt || new Date().toISOString();
+      await persistSlot3Job(parentJob);
+    }
+  }
+  return { ...rj, resolvedProposalId: resolvedId };
+}
+
 export function listSlot3Jobs(limit = 15): Slot3JobRecord[] {
   return slot3Jobs.slice(-limit).reverse();
 }
 
 export function getSlot3Job(jobId: string): Slot3JobRecord | undefined {
-  return slot3Jobs.find((j) => j.jobId === jobId);
+  const clean = String(jobId || "").trim().toLowerCase();
+  if (!clean) return undefined;
+  return slot3Jobs.find((j) => j.jobId.toLowerCase() === clean);
+}
+
+function findMatchingSlot3JobFromText(rawText: string): Slot3JobRecord | undefined {
+  const text = String(rawText || "");
+  if (!text) return undefined;
+  const exactMatches = text.match(/s3_\d+_[a-z0-9]{4}/gi);
+  if (exactMatches) {
+    for (let i = exactMatches.length - 1; i >= 0; i--) {
+      const hit = getSlot3Job(exactMatches[i]);
+      if (hit && !isScheduledCronGoal(hit.goal)) return hit;
+    }
+  }
+  const fuzzyMatches = text.match(/s3[_\-]?\d{10,}[_\-]?([a-z0-9]{4})\b/gi);
+  if (fuzzyMatches) {
+    for (let i = fuzzyMatches.length - 1; i >= 0; i--) {
+      const suf = fuzzyMatches[i].slice(-4).toLowerCase();
+      const hit = [...slot3Jobs].reverse().find(
+        (j) => !isScheduledCronGoal(j.goal) && j.jobId.toLowerCase().endsWith(`_${suf}`)
+      );
+      if (hit) return hit;
+    }
+  }
+  return undefined;
 }
 
 const activeSlot3Inbox: Array<{ jobId?: string; from: string; text: string }> = [];
@@ -2369,13 +2489,51 @@ export function enqueueSlot3EngineerJob(params: {
 }): Slot3JobRecord {
   const explicitContinueId = String(params.continueJobId || "").trim();
   const requestedMode = params.mode === "fast" ? "fast" : "deep";
+
+  // Prevent stacking a second deep job when a non-cron engineering job is already running:
+  // merge updated permissions + inject instruction into the live running job inbox instead.
+  if (requestedMode !== "fast" && !params.freshStart && !isScheduledCronGoal(params.goal)) {
+    const activeDeep = slot3Jobs.find(
+      (j) => j.status === "running" && !isScheduledCronGoal(j.goal) && !cancelledJobIds.has(j.jobId)
+    );
+    if (activeDeep) {
+      if (params.autoApplyAfterVerify) activeDeep.autoApplyAfterVerify = true;
+      if (params.continuousLoop) activeDeep.continuousLoop = true;
+      injectTeamMessageToSlot3(
+        `[MERGED FOLLOW-UP INSTRUCTION]: ${String(params.goal || "").trim()}${activeDeep.autoApplyAfterVerify ? " (full permission auto_apply is ON)" : ""}`,
+        "Meera",
+        activeDeep.jobId
+      );
+      void persistSlot3Job(activeDeep);
+      params.logTrace("SLOT3_JOB_MERGED_INTO_RUNNING", { jobId: activeDeep.jobId, goal: String(params.goal || "").slice(0, 120) });
+      return activeDeep;
+    }
+  }
+
   let priorJob = explicitContinueId
     ? getSlot3Job(explicitContinueId)
     : undefined;
-  if (!explicitContinueId && requestedMode !== "fast" && !params.freshStart) {
+  if (!priorJob && !params.freshStart && requestedMode !== "fast") {
+    const referencedFromGoal = findMatchingSlot3JobFromText(params.goal);
+    if (referencedFromGoal && !cancelledJobIds.has(referencedFromGoal.jobId) && referencedFromGoal.status !== "running") {
+      priorJob = referencedFromGoal;
+    }
+  }
+  if (!explicitContinueId && !priorJob && requestedMode !== "fast" && !params.freshStart) {
     const autoResumable = getBenLiveStatusSnapshot(25).resumable_unfinished_job;
     if (autoResumable && !cancelledJobIds.has(autoResumable.jobId)) {
       priorJob = autoResumable;
+    } else if (/\b(?:continue|resume|aage|wahi|paused|awaiting|approved)\b/i.test(String(params.goal || ""))) {
+      const recentAwaiting = [...slot3Jobs]
+        .reverse()
+        .find(
+          (j) =>
+            !isScheduledCronGoal(j.goal) &&
+            j.status === "awaiting_approval" &&
+            !isSupersededSlot3Job(j.jobId) &&
+            !cancelledJobIds.has(j.jobId)
+        );
+      if (recentAwaiting) priorJob = recentAwaiting;
     }
   }
   const effectiveContinueId = explicitContinueId || priorJob?.jobId || "";
@@ -2649,7 +2807,7 @@ async function runSlot3JobInternal(
               await dbUpsertAgentProposal(proposal);
               for (const f of validation.normalized) filesTouched.add(f.path);
 
-              const canAutoApplyNow = autoApplyPermission;
+              const canAutoApplyNow = Boolean(autoApplyPermission || job.autoApplyAfterVerify);
               if (canAutoApplyNow) {
                 const applyRes = await approveAndApplyMeeraProposal(proposal.id, params.appRoot);
                 if (!applyRes.ok) {

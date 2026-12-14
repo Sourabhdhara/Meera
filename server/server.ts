@@ -51,6 +51,7 @@ import {
   injectTeamMessageToSlot3,
   listSlot3Jobs,
   rejectMeeraProposal,
+  resolveAndReviewMeeraProposal,
   rollbackMeeraProposal
 } from "./slot3_engineer";
 import { Memory } from "./src/lib/memoryTypes";
@@ -4019,6 +4020,9 @@ async function startServer() {
                           const freshStart = Boolean(args.fresh_start);
                           logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${continuousLoop ? ", continuous_loop" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           lastBenDispatchAt = Date.now();
+                          const preExistingActiveJobId = !freshStart && mode !== "fast"
+                            ? getBenLiveStatusSnapshot(25).active_running_job?.jobId
+                            : undefined;
                           const job = enqueueSlot3EngineerJob({
                             goal,
                             mode,
@@ -4073,20 +4077,24 @@ async function startServer() {
                               });
                             }
                           });
+                          const mergedIntoRunning = Boolean(preExistingActiveJobId && job.jobId === preExistingActiveJobId);
                           sendSafeToolResponse(
                             session,
                             fc.name,
                             fc.id,
                             {
                               ok: true,
-                              started: true,
+                              started: !mergedIntoRunning,
+                              merged_into_running: mergedIntoRunning,
                               job_id: job.jobId,
                               using_key: benPool.usingLabel,
                               resumed_from_job_id: job.parentJobId || null,
                               phase: job.phase || 1,
-                              note: job.parentJobId
-                                ? `Ben resumed automatically from saved checkpoint '${job.parentJobId}' (Phase ${job.phase || 1}). Tell Sourabh briefly he's continuing from where he left off.`
-                                : "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
+                              note: mergedIntoRunning
+                                ? `Ben was ALREADY working on job '${job.jobId}' (Phase ${job.phase || 1}); your updated instructions/permissions were merged directly into the active run without spawning a duplicate job.`
+                                : job.parentJobId
+                                  ? `Ben resumed automatically from saved checkpoint '${job.parentJobId}' (Phase ${job.phase || 1}). Tell Sourabh briefly he's continuing from where he left off.`
+                                  : "Ben started working in the background. Tell Sourabh briefly you've handed it to Ben and wait for the completion report."
                             },
                             { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
                           );
@@ -4146,20 +4154,17 @@ async function startServer() {
                           const proposalId = String(args.proposal_id || "").trim();
                           const decision = String(args.decision || "").trim().toLowerCase();
                           const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
-                          if (decision === "rollback") {
+                          if (decision === "rollback" || decision === "approve" || decision === "reject") {
                             const reason = String(args.reason || "Sourabh requested rollback.").trim();
-                            const res = await rollbackMeeraProposal(proposalId, appRoot, reason);
-                            logCommand(`SLOT3_PROPOSAL_VOICE_ROLLBACK id=${proposalId} ok=${res.ok} revert=${res.revertCommitHash || "none"}`);
-                            lastBenDispatchAt = Date.now();
-                            sendSafeToolResponse(session, fc.name, fc.id, res);
-                          } else if (decision === "approve") {
-                            const res = await approveAndApplyMeeraProposal(proposalId, appRoot);
-                            logCommand(`SLOT3_PROPOSAL_VOICE_APPROVE id=${proposalId} ok=${res.ok} commit=${res.commitHash || "none"}`);
-                            lastBenDispatchAt = Date.now();
-                            sendSafeToolResponse(session, fc.name, fc.id, res);
-                          } else if (decision === "reject") {
-                            const res = await rejectMeeraProposal(proposalId);
-                            logCommand(`SLOT3_PROPOSAL_VOICE_REJECT id=${proposalId}`);
+                            const res = await resolveAndReviewMeeraProposal(proposalId, decision, appRoot, reason);
+                            const effectiveId = res.resolvedProposalId || proposalId || "none";
+                            if (decision === "rollback") {
+                              logCommand(`SLOT3_PROPOSAL_VOICE_ROLLBACK id=${effectiveId} ok=${res.ok} revert=${res.revertCommitHash || "none"}`);
+                            } else if (decision === "approve") {
+                              logCommand(`SLOT3_PROPOSAL_VOICE_APPROVE id=${effectiveId} ok=${res.ok} commit=${res.commitHash || "none"}`);
+                            } else {
+                              logCommand(`SLOT3_PROPOSAL_VOICE_REJECT id=${effectiveId} ok=${res.ok}`);
+                            }
                             lastBenDispatchAt = Date.now();
                             sendSafeToolResponse(session, fc.name, fc.id, res);
                           } else {
