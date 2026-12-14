@@ -162,6 +162,35 @@ export async function callBenGeminiWithFailover(params: {
   };
 
   const unavailableModels = new Set<string>();
+  const BEN_REQUEST_TIMEOUT_MS = 48_000;
+  const invokeWithTimeout = async (key: string, model: string): Promise<any> => {
+    const reqPromise = params.ctx.generateFn
+      ? params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
+      : getBenAiClient(key).models.generateContent({
+          model,
+          contents: params.contents,
+          ...((params.systemInstruction || params.tools)
+            ? {
+                config: {
+                  ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+                  ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
+                }
+              }
+            : {})
+        });
+    if (params.ctx.generateFn) return reqPromise;
+    let timer: NodeJS.Timeout | null = null;
+    try {
+      return await Promise.race([
+        reqPromise,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`Gemini request timeout after ${Math.round(BEN_REQUEST_TIMEOUT_MS / 1000)}s on ${model}`)), BEN_REQUEST_TIMEOUT_MS);
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
 
   const tryLoop = async (respectCooldowns: boolean) => {
     const orderedKeys = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", respectCooldowns);
@@ -180,20 +209,7 @@ export async function callBenGeminiWithFailover(params: {
         for (const model of candidateModels) {
           if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
           try {
-            const res = params.ctx.generateFn
-              ? await params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
-              : await getBenAiClient(key).models.generateContent({
-                  model,
-                  contents: params.contents,
-                  ...((params.systemInstruction || params.tools)
-                    ? {
-                        config: {
-                          ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-                          ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
-                        }
-                      }
-                    : {})
-                });
+            const res = await invokeWithTimeout(key, model);
 
             keyMultiplexer.reportSuccess(key);
             if (params.ctx.activeKeyIndex !== keyIdx) {
@@ -287,20 +303,7 @@ export async function callBenGeminiWithFailover(params: {
           for (const model of probeModels) {
             if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
             try {
-              const res = params.ctx.generateFn
-                ? await params.ctx.generateFn(probeKey, model, params.contents, params.systemInstruction, params.tools)
-                : await getBenAiClient(probeKey).models.generateContent({
-                    model,
-                    contents: params.contents,
-                    ...((params.systemInstruction || params.tools)
-                      ? {
-                          config: {
-                            ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-                            ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
-                          }
-                        }
-                      : {})
-                  });
+              const res = await invokeWithTimeout(probeKey, model);
               keyMultiplexer.reportSuccess(probeKey);
               if (params.ctx.activeKeyIndex !== keyIdx) {
                 const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);

@@ -600,9 +600,45 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     const targetChat = await chat(client, rawChat);
     return targetChat.id._serialized;
   };
+  const resolveLinkedChatIds = async (rawId) => {
+    const out = [];
+    const seenIds = new Set();
+    const pushId = (val) => {
+      const s = String(val || "").trim();
+      if (s && s.includes("@") && !seenIds.has(s)) {
+        seenIds.add(s);
+        out.push(s);
+      }
+    };
+    pushId(rawId);
+    if (typeof client.getContactLidAndPhone === "function" && rawId) {
+      try {
+        const mappings = await withTimeout(client.getContactLidAndPhone([rawId]), 4000, "getContactLidAndPhone");
+        const info = Array.isArray(mappings) ? mappings[0] : null;
+        if (info?.pn) pushId(info.pn.includes("@") ? info.pn : `${String(info.pn).replace(/\D/g, "")}@c.us`);
+        if (info?.lid) pushId(info.lid.includes("@") ? info.lid : `${String(info.lid).replace(/\D/g, "")}@lid`);
+      } catch {}
+    }
+    return out;
+  };
+  const sendWithLidFallback = async (rawTarget, payload, sendOptions, timeoutMs, label) => {
+    const primaryId = await resolveTargetChatId(rawTarget);
+    try {
+      return await withTimeout(client.sendMessage(primaryId, payload, sendOptions), timeoutMs, label);
+    } catch (err) {
+      if (!/No LID for user|lid/i.test(String(err?.message || err))) throw err;
+      const alts = await resolveLinkedChatIds(primaryId);
+      for (const altId of alts) {
+        if (altId === primaryId) continue;
+        try {
+          return await withTimeout(client.sendMessage(altId, payload, sendOptions), timeoutMs, `${label}(${altId})`);
+        } catch {}
+      }
+      throw err;
+    }
+  };
   if (name === "whatsapp_send_message") {
-    const targetId = await resolveTargetChatId(args.chat_id);
-    await withTimeout(client.sendMessage(targetId, args.message), 6000, "whatsapp_send_message");
+    await sendWithLidFallback(args.chat_id, args.message, undefined, 6000, "whatsapp_send_message");
     return text("Message sent.");
   }
   if (name === "whatsapp_transcribe_voice") {
@@ -675,11 +711,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
       }
       const oggBuf = await fs.readFile(sendPath);
       const media = new MessageMedia("audio/ogg; codecs=opus", oggBuf.toString("base64"), "voice.ogg");
-      await withTimeout(
-        client.sendMessage(targetId, media, { sendAudioAsVoice: true }),
-        30000,
-        "whatsapp_send_voice_note"
-      );
+      await sendWithLidFallback(targetId, media, { sendAudioAsVoice: true }, 30000, "whatsapp_send_voice_note");
       return text(JSON.stringify({
         ok: true,
         action: "send_voice_note",
@@ -984,21 +1016,130 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
       if (typeof targetChat?.clearMessages !== "function") {
         throw new Error(`clearMessages is not supported on chat '${chatId}'.`);
       }
-      await withTimeout(targetChat.clearMessages(), 15000, "clearMessages");
-      return text(JSON.stringify({
-        ok: true,
-        action: "clear_chat",
-        deleted_scope: "for_me_only",
-        for_everyone: false,
-        warning: "Cleared messages LOCALLY only (Delete for Me). Did NOT delete messages for the other person.",
-        chat_id: chatId,
-        name: chatName
-      }));
+      try {
+        await withTimeout(targetChat.clearMessages(), 15000, "clearMessages");
+        return text(JSON.stringify({
+          ok: true,
+          action: "clear_chat",
+          deleted_scope: "for_me_only",
+          for_everyone: false,
+          warning: "Cleared messages LOCALLY only (Delete for Me). Did NOT delete messages for the other person.",
+          chat_id: chatId,
+          name: chatName
+        }));
+      } catch (clearErr) {
+        const errMsg = String(clearErr?.message || clearErr || "");
+        if (!/No LID for user|sendClear|Evaluation failed/i.test(errMsg)) {
+          throw clearErr;
+        }
+        // Fallback 1: try linked @c.us <-> @lid chat object if store maps clearMessages there
+        const linkedIds = await resolveLinkedChatIds(chatId);
+        for (const altId of linkedIds) {
+          if (altId === chatId) continue;
+          try {
+            const altChat = await withTimeout(client.getChatById(altId), 5000, `getChatById(${altId})`);
+            if (typeof altChat?.clearMessages === "function") {
+              await withTimeout(altChat.clearMessages(), 12000, `clearMessages(${altId})`);
+              return text(JSON.stringify({
+                ok: true,
+                action: "clear_chat",
+                deleted_scope: "for_me_only",
+                for_everyone: false,
+                fallback: "linked_lid_pn_chat",
+                warning: "Cleared messages LOCALLY only (Delete for Me). Did NOT delete messages for the other person.",
+                chat_id: altId,
+                name: altChat?.name || chatName
+              }));
+            }
+          } catch {}
+        }
+        // Fallback 2: clear individual messages locally when WhatsApp Web sendClear lacks LID mapping
+        const { msgs } = await loadChatMessagesWithFallback(client, chatId, { limit: 400, fetchAll: true });
+        const targets = msgs.filter((m) => m && !isSystemPlaceholderMsg(m));
+        let clearedCount = 0;
+        const tIds = targets.map((m) => m.id?._serialized).filter(Boolean);
+        if (client?.pupPage?.evaluate && tIds.length > 0) {
+          try {
+            const batch = await withTimeout(
+              client.pupPage.evaluate(async (ids) => {
+                const collections = window.require("WAWebCollections");
+                const { Cmd } = window.require("WAWebCmd");
+                const isNew = window.WWebJS.compareWwebVersions(window.Debug.VERSION, ">=", "2.3000.0");
+                const byChat = new Map();
+                for (const mid of ids) {
+                  let m = collections.Msg.get(mid);
+                  if (!m) {
+                    const fetched = await collections.Msg.getMessagesById([mid]).catch(() => null);
+                    m = fetched?.messages?.[0];
+                  }
+                  const rk = m?.id?.remote?._serialized || String(m?.id?.remote || "");
+                  if (!m || !rk) continue;
+                  if (!byChat.has(rk)) byChat.set(rk, []);
+                  byChat.get(rk).push(m);
+                }
+                let okCount = 0;
+                for (const [rk, ms] of byChat.entries()) {
+                  const ch = collections.Chat.get(rk) || (await collections.Chat.find(rk));
+                  if (!ch) continue;
+                  for (let i = 0; i < ms.length; i += 80) {
+                    const slice = ms.slice(i, i + 80);
+                    if (isNew) await Cmd.sendDeleteMsgs(ch, { list: slice, type: "message" }, true);
+                    else await Cmd.sendDeleteMsgs(ch, slice, true);
+                    okCount += slice.length;
+                  }
+                }
+                return okCount;
+              }, tIds),
+              25000,
+              "clearChatFallbackBatchDelete"
+            );
+            clearedCount = Number(batch) || 0;
+          } catch {}
+        }
+        if (clearedCount === 0 && targets.length > 0) {
+          for (const m of targets) {
+            try {
+              await withTimeout(m.delete(false), 6000, "clearChatFallbackItemDelete");
+              clearedCount++;
+            } catch {}
+          }
+        }
+        return text(JSON.stringify({
+          ok: true,
+          action: "clear_chat",
+          deleted_scope: "for_me_only",
+          for_everyone: false,
+          fallback: "per_message_local_delete",
+          cleared_count: clearedCount,
+          total_found: targets.length,
+          warning: "Cleared messages LOCALLY only via per-message delete (WhatsApp Web clearChat lacked LID mapping).",
+          chat_id: chatId,
+          name: chatName
+        }));
+      }
     }
     if (typeof targetChat?.delete !== "function") {
       throw new Error(`delete is not supported on chat '${chatId}'.`);
     }
-    await withTimeout(targetChat.delete(), 15000, "deleteChat");
+    try {
+      await withTimeout(targetChat.delete(), 15000, "deleteChat");
+    } catch (delErr) {
+      if (!/No LID for user|Evaluation failed/i.test(String(delErr?.message || delErr || ""))) throw delErr;
+      const linkedIds = await resolveLinkedChatIds(chatId);
+      let deletedAlt = false;
+      for (const altId of linkedIds) {
+        if (altId === chatId) continue;
+        try {
+          const altChat = await withTimeout(client.getChatById(altId), 5000, `getChatById(${altId})`);
+          if (typeof altChat?.delete === "function") {
+            await withTimeout(altChat.delete(), 12000, `deleteChat(${altId})`);
+            deletedAlt = true;
+            break;
+          }
+        } catch {}
+      }
+      if (!deletedAlt) throw delErr;
+    }
     return text(JSON.stringify({
       ok: true,
       action: "delete_chat",

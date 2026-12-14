@@ -1044,11 +1044,10 @@ export async function dbDeleteAgentSchedule(id: string): Promise<boolean> {
  */
 export async function dbPurgeStaleProposals(): Promise<number> {
   const db = await getDb();
-  const stmt = db.prepare("DELETE FROM agent_proposals WHERE status IN ('failed', 'not found');");
-  const result = stmt.run();
-  stmt.free();
-  scheduleSave();
-  return result.changes();
+  db.run("DELETE FROM agent_proposals WHERE status IN ('failed', 'not found');");
+  const purged = typeof (db as any).getRowsModified === "function" ? Number((db as any).getRowsModified()) || 0 : 0;
+  if (purged > 0) scheduleSave();
+  return purged;
 }
 
 export interface AgentJobDbRecord {
