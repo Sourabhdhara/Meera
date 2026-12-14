@@ -3824,25 +3824,42 @@ async function startServer() {
                           }
                           return false;
                         })();
-                        const looksLikeIncrementalStep = Boolean(
+                        const prevHasElems = Boolean(prev && Array.isArray(prev.elements) && prev.elements.length > 0);
+                        const hasFullNewSceneHeader = (() => {
+                          if (!hasArgElements || args.elements.length < 4) return false;
+                          const firstEl = parseStudyBoardElem(args.elements[0]);
+                          if (!firstEl || (firstEl.kind !== "text" && firstEl.kind !== "label")) return false;
+                          const fy = firstEl.nums[1] ?? 100;
+                          const fsz = parseFloat(firstEl.parts[2] || "") || 16;
+                          return fy <= 75 && fsz >= 22;
+                        })();
+                        const isStepOrSameTopic = (() => {
+                          const newT = String(args.title || "").trim().toLowerCase();
+                          const oldT = String(prev?.title || "").trim().toLowerCase();
+                          if (/^(?:step|refined|update|insert|delete|split|next|part|example|cont)/i.test(newT)) return true;
+                          if (!newT || !oldT) return true;
+                          const words = (s: string) => s.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !["the", "and", "for", "with", "study", "board", "step"].includes(w));
+                          const oldWords = new Set(words(oldT));
+                          return words(newT).some((w) => oldWords.has(w));
+                        })();
+                        const isIncrementalDraw = Boolean(
                           action === "draw" &&
                           args.new_slide !== true &&
                           args.append !== false &&
-                          prev &&
-                          Array.isArray(prev.elements) &&
-                          prev.elements.length > 0 &&
+                          prevHasElems &&
                           (
-                            (hasArgElements && (args.elements.length <= 2 || /^(?:step|refined|insert|delete|next|part)\b/i.test(String(args.title || "").trim())) && args.elements.length < 4) ||
+                            !hasFullNewSceneHeader ||
+                            isStepOrSameTopic ||
                             (!hasArgElements && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgSvg)
                           )
                         );
-                        const shouldAppend = (args.append === true || connectsToPrevDiagram || looksLikeIncrementalStep || action === "highlight" || action === "edit") && Boolean(prev);
+                        const shouldAppend = (args.append === true || connectsToPrevDiagram || isIncrementalDraw || action === "highlight" || action === "edit") && Boolean(prev);
                         const targetStr = String(args.target || "").trim();
                         let resolvedNotes = Array.isArray(args.notes) && args.notes.length > 0 ? args.notes : (shouldAppend && prev ? prev.notes : []);
                         const resolvedNodes = Array.isArray(args.nodes) && args.nodes.length > 0 ? args.nodes : (shouldAppend && prev ? prev.nodes : []);
                         const resolvedSvg = hasArgSvg ? String(args.svg) : (shouldAppend && prev ? (prev.svg || "") : "");
                         const explicitNotesEdit = action === "edit" && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgElements && !hasArgSvg && resolvedNodes.length === 0;
-                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram || looksLikeIncrementalStep) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
+                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram || isIncrementalDraw) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
                         let mergedElements: any[];
                         if (hasArgElements) {
                           if (isAppendOnBoard && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
@@ -3888,28 +3905,37 @@ async function startServer() {
                         } else {
                           mergedElements = explicitNotesEdit ? [] : (shouldAppend && prev && Array.isArray(prev.elements) ? [...prev.elements] : []);
                         }
-                        // Smart partial-edit preservation: if Meera calls action='edit' with fewer elements than `prev`
-                        // (e.g., passing only 3 recolored definitions without the heading, or passing only 1 heading
-                        // without the 3 definitions), merge/preserve untouched non-colliding elements from `prev`!
+                        // Smart partial-edit preservation: if Meera calls action='edit' with fewer elements than `prev`,
+                        // preserve ALL untouched elements (both text AND shapes: rect, circle, diamond, poly, arrows)!
                         if (action === "edit" && hasArgElements && !targetStr && prev && Array.isArray(prev.elements) && prev.elements.length > 0 && args.elements.length < prev.elements.length) {
-                          const parseBoxY = (raw: any) => {
-                            const m = String(raw || "").match(/^(text|label)\s+([\d.-]+)[,\s]+([\d.-]+)\|([^|]*)/i);
-                            return m ? { kind: m[1].toLowerCase(), x: Number(m[2]), y: Number(m[3]), txt: m[4].trim().toLowerCase() } : null;
-                          };
+                          const newBoxes = args.elements.map((nel: any) => ({ raw: nel, box: getStudyBoardElemBox(nel) }));
                           const preserved = prev.elements.filter((oldEl: any) => {
-                            const ob = parseBoxY(oldEl);
-                            if (!ob) return false;
-                            const isReplaced = args.elements.some((newEl: any) => {
-                              const nb = parseBoxY(newEl);
+                            const ob = getStudyBoardElemBox(oldEl);
+                            if (!ob) return true;
+                            const isReplaced = newBoxes.some(({ box: nb }) => {
                               if (!nb) return false;
-                              return Math.abs(nb.y - ob.y) < 34 || (ob.txt && nb.txt && (nb.txt.startsWith(ob.txt.slice(0, 12)) || ob.txt.startsWith(nb.txt.slice(0, 12))));
+                              if ((ob.kind === "text" || ob.kind === "label") && (nb.kind === "text" || nb.kind === "label")) {
+                                const oTxt = ob.label.trim().toLowerCase();
+                                const nTxt = nb.label.trim().toLowerCase();
+                                if (Math.abs(nb.y1 - ob.y1) < 28 && Math.abs(nb.x1 - ob.x1) < 80) return true;
+                                if (oTxt && nTxt && oTxt.length >= 6 && (nTxt.startsWith(oTxt.slice(0, 12)) || oTxt.startsWith(nTxt.slice(0, 12)))) return true;
+                                return false;
+                              }
+                              const iw = Math.min(ob.x2, nb.x2) - Math.max(ob.x1, nb.x1);
+                              const ih = Math.min(ob.y2, nb.y2) - Math.max(ob.y1, nb.y1);
+                              if (iw > 4 && ih > 4 && ob.kind === nb.kind) {
+                                const inter = iw * ih;
+                                const minA = Math.max(1, Math.min((ob.x2 - ob.x1) * (ob.y2 - ob.y1), (nb.x2 - nb.x1) * (nb.y2 - nb.y1)));
+                                return inter / minA > 0.45;
+                              }
+                              return false;
                             });
                             return !isReplaced;
                           });
                           if (preserved.length > 0) {
                             mergedElements = [...preserved, ...args.elements].sort((a: any, b: any) => {
-                              const pa = parseBoxY(a), pb = parseBoxY(b);
-                              return (pa ? pa.y : 200) - (pb ? pb.y : 200);
+                              const pa = getStudyBoardElemBox(a), pb = getStudyBoardElemBox(b);
+                              return (pa ? pa.y1 : 200) - (pb ? pb.y1 : 200);
                             });
                           }
                         }
@@ -3989,6 +4015,7 @@ async function startServer() {
                           diagram_type: resolvedDiagramType,
                           font_style: args.font_style ? String(args.font_style) : (shouldAppend && prev && prev.font_style ? prev.font_style : "handwritten"),
                           elements: mergedElements,
+                          userElements: updateExistingSlide && Array.isArray(prev?.userElements) ? prev.userElements : [],
                           svg: resolvedSvg,
                           nodes: resolvedNodes,
                           notes: resolvedNotes,

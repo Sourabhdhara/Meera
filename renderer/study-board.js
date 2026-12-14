@@ -1935,6 +1935,7 @@
     normalizeStepToEditableScene(payload);
     notesScrollY = 0;
     notesMaxScroll = 0;
+    if (payload.action === "close") return;
     if (payload.action === "clear") {
       steps.length = 0;
       inkPathsPerStep.clear();
