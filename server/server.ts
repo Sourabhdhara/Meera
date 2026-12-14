@@ -34,6 +34,7 @@ import {
   dbGetRecentDialogueTurns,
   dbGetRecentAgentLearnings,
   dbListAgentProposals,
+  dbPurgeStaleProposals,
   dbListAgentSchedules,
   dbUpsertAgentSchedule,
   AgentScheduleRecord,
@@ -3094,6 +3095,7 @@ async function startServer() {
                         target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
                         continue_job_id: { type: Type.STRING, description: "Optional paused_checkpoint or interrupted job_id to resume from exact saved progress." },
                         auto_apply_after_verify: { type: Type.BOOLEAN, description: "Default false. Set true ONLY when Sourabh explicitly pre-authorized Ben to implement after sandbox testing + post-apply trace/rollback." },
+                        continuous_loop: { type: Type.BOOLEAN, description: "Default false. Set true when Sourabh asks Ben to keep working nonstop in a continuous loop until finished or explicitly stopped via cancel_slot3_task." },
                         fresh_start: { type: Type.BOOLEAN, description: "Default false. Unfinished Ben tasks auto-resume from saved checkpoint until cancel_slot3_task is called; set true ONLY to start a completely unrelated new task without discarding the old checkpoint." }
                       },
                       required: ["goal"]
@@ -3933,8 +3935,13 @@ async function startServer() {
                               !/\b(?:no|not|don'?t|never|without)\s+full permission\b|परमिशन (?:मत|नहीं|न)/i.test(recentUserSpeech)) ||
                             /\b(?:pre-?authorized|full permission granted|auto[_ ]?apply)\b/i.test(goal);
                           const autoApplyAfterVerify = Boolean(args.auto_apply_after_verify) || (mode !== "fast" && userExplicitlyGrantedAutoApply);
+                          const continuousLoop = Boolean(args.continuous_loop) || (
+                            mode !== "fast" &&
+                            (/\bloop\s*(?:me|mein|m|mode)\b|लूप\s*में|लगातार|nonstop|जब तक.*(?:पूरा|रोकूँ|मना)/i.test(recentUserSpeech) || /\bcontinuous[_ ]?loop\b/i.test(goal)) &&
+                            !/\b(?:don'?t|no|stop|cancel)\s+loop\b|लूप\s*(?:बंद|मत|नहीं)/i.test(recentUserSpeech)
+                          );
                           const freshStart = Boolean(args.fresh_start);
-                          logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
+                          logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${continuousLoop ? ", continuous_loop" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           lastBenDispatchAt = Date.now();
                           const job = enqueueSlot3EngineerJob({
                             goal,
@@ -3943,6 +3950,7 @@ async function startServer() {
                             continueJobId,
                             freshStart,
                             autoApplyAfterVerify,
+                            continuousLoop,
                             apiKeys: benPool.apiKeys,
                             baseSlotNumber: benPool.baseSlotNumber,
                             appRoot,

@@ -246,26 +246,85 @@ export async function callBenGeminiWithFailover(params: {
   const firstAttempt = await tryLoop(true);
   if (firstAttempt) return firstAttempt;
 
-  // When keys/models hit temporary RPM/TPM/503 limits, wait out the cooldown window cleanly
-  // instead of wiping RPD cooldowns or crashing the job immediately.
-  for (let pass = 0; pass < 2; pass++) {
+  // During sustained 429/TPM backoff, wait quietly for the whole sliding window to drain
+  // rather than waking early on 1 key and firing 40 retries.
+  const quietPassFloors = [68_000, 78_000, 90_000];
+  for (let pass = 0; pass < quietPassFloors.length; pass++) {
     if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-    const softWaitMs = keyMultiplexer.getShortestSoftRetryDelayMs(keys, params.models);
-    if (softWaitMs === null) break;
-    const waitMs = softWaitMs === 0 ? 1500 : Math.min(Math.max(softWaitMs + 1200, 12_000), 68_000);
+    const quietWaitMs = keyMultiplexer.getQuietPoolResetDelayMs(keys, params.models, quietPassFloors[pass]);
+    if (quietWaitMs === null) break;
+    const waitMs = quietWaitMs === 0 ? 2000 : quietWaitMs;
     params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec: Math.round(waitMs / 1000) });
-    console.warn(`[Ben Failover] All active keys hit temporary rate limit; waiting ${Math.round(waitMs / 1000)}s (pass ${pass + 1}/2) before resuming...`);
+    console.warn(`[Ben Failover] Rate/TPM bucket saturated; quiet sleep ${Math.round(waitMs / 1000)}s (pass ${pass + 1}/${quietPassFloors.length}) before gentle probe...`);
     const aborted = await sleepWithAbort(waitMs);
     if (aborted) throw new Error("Ben job cancelled.");
-    const retryAttempt = await tryLoop(true);
-    if (retryAttempt) return retryAttempt;
-  }
 
-  // Final pass clearing ONLY soft (RPM/transient) cooldowns — never wiping RPD or auth blocks.
-  if (keyMultiplexer.getShortestSoftRetryDelayMs(keys, params.models) !== null) {
-    keyMultiplexer.clearSoftCooldowns();
-    const finalAttempt = await tryLoop(true);
-    if (finalAttempt) return finalAttempt;
+    // Clear soft cooldowns only on the final pass (if wall clock advanced, expired ones are already clear).
+    if (pass === quietPassFloors.length - 1) {
+      keyMultiplexer.clearSoftCooldowns();
+    }
+
+    // Gentle 1-key probe first so shared-project TPM buckets don't get slammed by 20 calls at once.
+    const probeKey = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", true)[0];
+    if (probeKey) {
+      const probeModels = params.models.filter((m) => !unavailableModels.has(m) && !keyMultiplexer.isInCooldown(probeKey, m));
+      if (probeModels.length > 0) {
+        const keyIdx = keys.indexOf(probeKey);
+        const slotNum = baseSlot + Math.max(0, keyIdx);
+        const mask = maskApiKey(probeKey);
+        const releaseProbe = keyMultiplexer.acquireSpecificLease("brain3:ben", probeKey);
+        let probeHitAuthOrKeySpecific = false;
+        try {
+          for (const model of probeModels) {
+            if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
+            try {
+              const res = params.ctx.generateFn
+                ? await params.ctx.generateFn(probeKey, model, params.contents, params.systemInstruction, params.tools)
+                : await getBenAiClient(probeKey).models.generateContent({
+                    model,
+                    contents: params.contents,
+                    ...((params.systemInstruction || params.tools)
+                      ? {
+                          config: {
+                            ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+                            ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
+                          }
+                        }
+                      : {})
+                  });
+              keyMultiplexer.reportSuccess(probeKey);
+              params.ctx.activeKeyIndex = keyIdx;
+              return { res, modelUsed: model, keySlotUsed: slotNum };
+            } catch (err: any) {
+              lastErr = err;
+              const { kind } = keyMultiplexer.reportError(probeKey, model, err);
+              params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
+                slot: slotNum,
+                model,
+                reason: kind,
+                keyMask: mask,
+                error: String(err?.message || err).slice(0, 140)
+              });
+              if (kind === "model_not_found") {
+                unavailableModels.add(model);
+                continue;
+              }
+              if (kind === "auth") {
+                probeHitAuthOrKeySpecific = true;
+                break;
+              }
+            }
+          }
+        } finally {
+          releaseProbe();
+        }
+        // Only fan out to remaining keys if this single key hit auth, or on final pass recovery.
+        if (probeHitAuthOrKeySpecific || pass === quietPassFloors.length - 1) {
+          const retryAttempt = await tryLoop(true);
+          if (retryAttempt) return retryAttempt;
+        }
+      }
+    }
   }
 
   throw lastErr || new Error("All Ben reserve keys and Gemini models failed.");
@@ -1208,6 +1267,59 @@ export interface Slot3Checkpoint {
   filesTouched: string[];
   remainingWork: string;
   autoApplyAfterVerify?: boolean;
+  continuousLoop?: boolean;
+}
+
+/**
+ * Rolling TPM compaction for Ben's conversation history: keeps initial goal (index 0) and
+ * the latest `keepRecentTurns` full exchanges intact, while shrinking older bloated tool
+ * outputs/long texts into brief stubs preserving exact functionCall/functionResponse pairing.
+ */
+export function compactBenContents(contents: any[], keepRecentTurns = 6): any[] {
+  const tailCount = Math.max(2, keepRecentTurns * 2);
+  if (!Array.isArray(contents) || contents.length <= 1 + tailCount) return contents;
+  const cutoff = contents.length - tailCount;
+  return contents.map((turn, idx) => {
+    if (idx === 0 || idx >= cutoff || !turn || !Array.isArray(turn.parts)) return turn;
+    const compactedParts = turn.parts.map((part: any) => {
+      if (!part || typeof part !== "object") return part;
+      if (part.functionResponse && part.functionResponse.response) {
+        const respOut = part.functionResponse.response.output;
+        let serialized = "";
+        try { serialized = JSON.stringify(respOut); } catch {}
+        if (serialized.length <= 280) return part;
+        return {
+          functionResponse: {
+            name: part.functionResponse.name,
+            response: {
+              output: {
+                compacted: true,
+                summary: serialized.slice(0, 180) + "... [earlier tool output compacted to save TPM tokens]"
+              }
+            }
+          }
+        };
+      }
+      if (part.functionCall && part.functionCall.args && typeof part.functionCall.args === "object") {
+        let mutated = false;
+        const compactArgs: Record<string, any> = {};
+        for (const [k, v] of Object.entries(part.functionCall.args)) {
+          if (typeof v === "string" && v.length > 500) {
+            compactArgs[k] = v.slice(0, 200) + "... [compacted]";
+            mutated = true;
+          } else {
+            compactArgs[k] = v;
+          }
+        }
+        return mutated ? { ...part, functionCall: { ...part.functionCall, args: compactArgs } } : part;
+      }
+      if (typeof part.text === "string" && part.text.length > 500) {
+        return { ...part, text: part.text.slice(0, 280) + "... [compacted]" };
+      }
+      return part;
+    });
+    return { ...turn, parts: compactedParts };
+  });
 }
 
 export interface Slot3JobRecord {
@@ -1218,6 +1330,7 @@ export interface Slot3JobRecord {
   phase?: number;
   parentJobId?: string;
   autoApplyAfterVerify?: boolean;
+  continuousLoop?: boolean;
   appliedProposalId?: string;
   rolledBackProposalId?: string;
   startedAt: string;
@@ -1265,6 +1378,7 @@ function dbToJobRecord(row: AgentJobDbRecord): Slot3JobRecord {
     phase: Number(row.phase) || 1,
     ...(row.parent_job_id ? { parentJobId: row.parent_job_id } : {}),
     ...(checkpoint?.autoApplyAfterVerify ? { autoApplyAfterVerify: true } : {}),
+    ...(checkpoint?.continuousLoop ? { continuousLoop: true } : {}),
     startedAt: row.started_at,
     ...(row.finished_at ? { finishedAt: row.finished_at } : {}),
     steps: Array.isArray(steps) ? steps : [],
@@ -2159,6 +2273,7 @@ export function enqueueSlot3EngineerJob(params: {
   continueJobId?: string;
   freshStart?: boolean;
   autoApplyAfterVerify?: boolean;
+  continuousLoop?: boolean;
   apiKey?: string;
   apiKeys?: string[];
   baseSlotNumber?: number;
@@ -2190,6 +2305,7 @@ export function enqueueSlot3EngineerJob(params: {
     status: "running",
     phase,
     autoApplyAfterVerify: Boolean(params.autoApplyAfterVerify || priorJob?.autoApplyAfterVerify),
+    continuousLoop: Boolean(params.continuousLoop || priorJob?.continuousLoop),
     ...(priorJob ? { parentJobId: priorJob.jobId } : effectiveContinueId ? { parentJobId: effectiveContinueId } : {}),
     startedAt: new Date().toISOString(),
     steps: []
@@ -2208,11 +2324,16 @@ export function enqueueSlot3EngineerJob(params: {
         params.onFinished(job);
         return;
       }
-      job.status = "failed";
-      job.error = err?.message || String(err);
+      const errStr = err?.message || String(err);
+      const isQuotaInterruption = /429|RESOURCE_EXHAUSTED|quota/i.test(errStr) && job.steps.length > 0 && Boolean(job.checkpoint);
+      job.status = isQuotaInterruption ? "interrupted" : "failed";
+      job.error = errStr;
+      if (isQuotaInterruption && !job.summary) {
+        job.summary = `Temporarily paused after ${job.steps.length} step(s) due to Gemini rate limit; checkpoint saved cleanly for instant resume.`;
+      }
       job.finishedAt = new Date().toISOString();
       await persistSlot3Job(job);
-      params.logError(`SLOT3 job failed (${job.jobId}): ${job.error}`);
+      params.logError(`SLOT3 job ${isQuotaInterruption ? "interrupted (quota)" : "failed"} (${job.jobId}): ${job.error}`);
       params.onFinished(job);
     });
 
@@ -2227,6 +2348,7 @@ async function runSlot3JobInternal(
     targetDir?: string;
     continueJobId?: string;
     autoApplyAfterVerify?: boolean;
+    continuousLoop?: boolean;
     apiKey?: string;
     apiKeys?: string[];
     baseSlotNumber?: number;
@@ -2249,7 +2371,9 @@ async function runSlot3JobInternal(
     }
   }
   const autoApplyPermission = Boolean(params.autoApplyAfterVerify || job.autoApplyAfterVerify || priorJob?.autoApplyAfterVerify);
+  const continuousLoop = Boolean(params.continuousLoop || job.continuousLoop || priorJob?.continuousLoop);
   job.autoApplyAfterVerify = autoApplyPermission;
+  job.continuousLoop = continuousLoop;
   if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
     job.status = "cancelled";
     job.finishedAt = job.finishedAt || new Date().toISOString();
@@ -2325,7 +2449,7 @@ async function runSlot3JobInternal(
       ].join("\n")
     : job.goal;
   const contents: any[] = [{ role: "user", parts: [{ text: initialUserPrompt }] }];
-  const MAX_ROUNDS = autoApplyPermission ? 30 : 14;
+  const MAX_ROUNDS = continuousLoop ? 180 : (autoApplyPermission ? 30 : 14);
   const filesTouched = new Set<string>(priorJob?.checkpoint?.filesTouched || []);
 
   const SEQUENTIAL_STATEFUL_TOOLS = new Set(["inspect_web_ui", "manage_background_process", "propose_meera_update", "recover_recycle_bin", "execute_command", "execute_powershell_script"]);
@@ -2622,7 +2746,26 @@ async function runSlot3JobInternal(
       params.logTrace("SLOT3_TEAM_INBOX_DELIVERED", { jobId: job.jobId, count: pendingForJob.length });
     }
 
-    const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, contents, systemInstruction, tools);
+    // Gentle inter-round pacing avoids firing 25+ back-to-back calls inside 1 minute.
+    if (round > 0) {
+      for (let p = 0; p < 2; p++) {
+        if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") break;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+      if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+        await cleanupActiveBenResources();
+        job.status = "cancelled";
+        job.finishedAt = job.finishedAt || new Date().toISOString();
+        job.summary = job.summary || "Cancelled on Sourabh's request.";
+        await persistSlot3Job(job);
+        params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
+        params.onFinished(job);
+        return;
+      }
+    }
+
+    const requestContents = compactBenContents(contents, 6);
+    const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, requestContents, systemInstruction, tools);
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
       await cleanupActiveBenResources();
       job.status = "cancelled";
@@ -2698,7 +2841,8 @@ async function runSlot3JobInternal(
       completedSteps: job.steps.slice(-20),
       filesTouched: Array.from(filesTouched),
       remainingWork: `Completed ${job.steps.length} step(s) across ${round + 1} round(s). Inspect modified files in '${workingDir}' and finish any remaining verification.`,
-      ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {})
+      ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {}),
+      ...(continuousLoop ? { continuousLoop: true } : {})
     };
     await persistSlot3Job(job);
   }
@@ -2714,7 +2858,7 @@ async function runSlot3JobInternal(
         const synth = await generateTextNoToolsWithFallback(
           failoverCtx,
           models,
-          [...contents, { role: "user", parts: [{ text: "Step limit reached. Provide a crisp 2-part checkpoint summary: COMPLETED (verified work so far) and REMAINING_NEXT_STEPS (exact steps left to finish)." }] }],
+          [...compactBenContents(contents, 6), { role: "user", parts: [{ text: "Step limit reached. Provide a crisp 2-part checkpoint summary: COMPLETED (verified work so far) and REMAINING_NEXT_STEPS (exact steps left to finish)." }] }],
           "Summarize progress accurately without making new tool calls."
         );
         if (synth.text) checkpointSummary = synth.text.slice(0, 1200);
@@ -2727,7 +2871,8 @@ async function runSlot3JobInternal(
         remainingWork: job.appliedProposalId
           ? `Applied ${job.appliedProposalId} — verify/trace live behavior in next phase.\n${checkpointSummary}`
           : checkpointSummary,
-        ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {})
+        ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {}),
+        ...(continuousLoop ? { continuousLoop: true } : {})
       };
       job.status = "paused_checkpoint";
       finalReply = `Phase ${job.phase || 1} reached the ${MAX_ROUNDS}-step checkpoint safely. ${checkpointSummary}`;

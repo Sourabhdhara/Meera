@@ -452,6 +452,33 @@ class GeminiKeyMultiplexer {
   }
 
   /**
+   * Returns a quiet wait (ms) allowing all temporarily soft-limited (RPM/TPM/transient) keys
+   * in the pool to cool down cleanly together, ignoring hard auth / RPD / model_not_found blocks.
+   * Returns 0 if at least one key+model is immediately eligible; null if none are softly recoverable.
+   */
+  getQuietPoolResetDelayMs(candidateKeys: string[], models: string[], minFloorMs = 66_000, now = Date.now()): number | null {
+    const uniqueKeys = parseRawApiKeyList(candidateKeys);
+    let maxSoftWait = 0;
+    let foundSoft = false;
+    for (const key of uniqueKeys) {
+      const st = this.getState(key, now);
+      if (st.authCooldownUntil > now) continue;
+      for (const m of models) {
+        const until = st.modelCooldowns.get(m) || 0;
+        const kind = st.modelCooldownKinds.get(m);
+        if (until <= now) return 0;
+        if (kind === "rpm_quota" || kind === "transient") {
+          foundSoft = true;
+          const remaining = until - now;
+          if (remaining > maxSoftWait) maxSoftWait = remaining;
+        }
+      }
+    }
+    if (!foundSoft) return null;
+    return Math.min(Math.max(maxSoftWait + 1500, minFloorMs), 92_000);
+  }
+
+  /**
    * Clears only short-lived soft cooldowns (RPM / transient), preserving RPD, auth, and model_not_found blocks.
    */
   clearSoftCooldowns(): void {
