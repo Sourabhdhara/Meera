@@ -1998,6 +1998,10 @@ async function startServer() {
       const pendingVoiceEscalations: Array<{ chatId: string; text: string; isWaEscalation: boolean }> = [];
       let lastUserSpeechAt = 0;
       let voiceEscalationRetryTimer: NodeJS.Timeout | null = null;
+      let lastBenDispatchAt = 0;
+      let lastQwenDispatchAt = 0;
+      let lastBenBluffNudgeAt = 0;
+      let lastQwenBluffNudgeAt = 0;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
       const sessionStartTimeIso = new Date().toISOString();
@@ -3367,6 +3371,28 @@ async function startServer() {
                     // Immediately persist Meera transcript turn to SQLite table
                     dbInsertMeeraTranscript(sessionEpisodeId, meeraSpeech).catch(() => { });
                     currentModelResponseText = "";
+
+                    const bluffNow = Date.now();
+                    const claimedBenDispatch =
+                      (/(?:मैंने|अभी|abhi)?\s*(?:बेन|ben)\s*(?:को|ko)\s*(?:बता|बोल|काम\s*पर\s*लगा|लगा|मैसेज|भेज|कह|इंफॉर्म)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|assigned|delegated|handed(?:\s+it)?\s+(?:over\s+)?to)\s+ben)/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s+(?:बताया|भेजा|लगाया)|didn't\s+(?:tell|assign))/i.test(meeraSpeech));
+                    const claimedQwenDispatch =
+                      (/(?:मैंने|अभी|abhi)?\s*(?:क्वेन|qwen)\s*(?:को|ko)\s*(?:बता|बोल|मैसेज|भेज|कह|समझा)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|instructed)\s+qwen)/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s+(?:बताया|भेजा)|didn't\s+(?:tell|message))/i.test(meeraSpeech));
+
+                    if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
+                      lastBenBluffNudgeAt = bluffNow;
+                      logLiveTrace("HONESTY_GUARD_BEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you told/assigned Ben WITHOUT calling 'run_slot3_engineer' or 'message_team_agent'! Do NOT bluff. Immediately call run_slot3_engineer(goal=..., auto_apply_after_verify=...) RIGHT NOW with Sourabh's exact request (or message_team_agent(target=\"ben\", ...) if Ben is running) and confirm only after calling it.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_ben_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_ben_guard", guardText, false);
+                    } else if (claimedQwenDispatch && bluffNow - lastQwenDispatchAt > 45_000 && bluffNow - lastQwenBluffNudgeAt > 20_000) {
+                      lastQwenBluffNudgeAt = bluffNow;
+                      logLiveTrace("HONESTY_GUARD_QWEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you informed/instructed Qwen WITHOUT calling 'message_team_agent(target=\"qwen\", ...)'! Immediately call message_team_agent(target=\"qwen\", message=..., mode=\"instruct\") RIGHT NOW.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_qwen_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_qwen_guard", guardText, false);
+                    }
                   }
 
                   if (goAwayPending) {
@@ -3909,6 +3935,7 @@ async function startServer() {
                           const autoApplyAfterVerify = Boolean(args.auto_apply_after_verify) || (mode !== "fast" && userExplicitlyGrantedAutoApply);
                           const freshStart = Boolean(args.fresh_start);
                           logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
+                          lastBenDispatchAt = Date.now();
                           const job = enqueueSlot3EngineerJob({
                             goal,
                             mode,
@@ -3994,6 +4021,7 @@ async function startServer() {
                           const args = (fc.args || {}) as any;
                           const res = await cancelOrDiscardSlot3Job(typeof args.job_id === "string" ? args.job_id : undefined);
                           logCommand(`SLOT3_CANCEL action=${res.action_taken || "none"} ok=${res.ok} job=${res.job?.jobId || "none"}`);
+                          lastBenDispatchAt = Date.now();
                           sendSafeToolResponse(session, fc.name, fc.id, res);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
@@ -4010,14 +4038,17 @@ async function startServer() {
                             const reason = String(args.reason || "Sourabh requested rollback.").trim();
                             const res = await rollbackMeeraProposal(proposalId, appRoot, reason);
                             logCommand(`SLOT3_PROPOSAL_VOICE_ROLLBACK id=${proposalId} ok=${res.ok} revert=${res.revertCommitHash || "none"}`);
+                            lastBenDispatchAt = Date.now();
                             sendSafeToolResponse(session, fc.name, fc.id, res);
                           } else if (decision === "approve") {
                             const res = await approveAndApplyMeeraProposal(proposalId, appRoot);
                             logCommand(`SLOT3_PROPOSAL_VOICE_APPROVE id=${proposalId} ok=${res.ok} commit=${res.commitHash || "none"}`);
+                            lastBenDispatchAt = Date.now();
                             sendSafeToolResponse(session, fc.name, fc.id, res);
                           } else if (decision === "reject") {
                             const res = await rejectMeeraProposal(proposalId);
                             logCommand(`SLOT3_PROPOSAL_VOICE_REJECT id=${proposalId}`);
+                            lastBenDispatchAt = Date.now();
                             sendSafeToolResponse(session, fc.name, fc.id, res);
                           } else {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "decision must be 'approve', 'reject', or 'rollback'." });
@@ -4069,6 +4100,10 @@ async function startServer() {
                             chatId,
                             mode
                           });
+                          if (res?.ok) {
+                            if (tgtRaw === "ben") lastBenDispatchAt = Date.now();
+                            else lastQwenDispatchAt = Date.now();
+                          }
                           sendSafeToolResponse(session, fc.name, fc.id, res);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
