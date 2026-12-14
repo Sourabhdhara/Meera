@@ -57,9 +57,7 @@ import {
 import { Memory } from "./src/lib/memoryTypes";
 import {
   DATA_DIR,
-  getGeminiApiKey,
   getGeminiKeyPool,
-  hasGeminiApiKey,
   setGeminiApiKey,
   clearGeminiApiKey,
   getMcpConfigPath,
