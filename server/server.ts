@@ -4989,6 +4989,10 @@ async function startServer() {
     if (cronTickBusy) return;
     cronTickBusy = true;
     try {
+      // Maintenance: Cleanup stale proposals
+      const purged = await dbPurgeStaleProposals();
+      if (purged > 0) console.log(`[Maintenance] Purged ${purged} stale proposal records.`);
+
       const schedules = await dbListAgentSchedules(50);
       const nowMs = Date.now();
       for (const sched of schedules) {
