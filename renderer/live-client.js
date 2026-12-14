@@ -158,7 +158,7 @@ class MeeraLiveClient {
                   this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
                 } else if (d.type === 'drained') {
                   if (!this.serverTurnActive && this.currentState === 'speaking') {
-                    this.echoGraceUntil = Date.now() + 340;
+                    this.echoGraceUntil = Date.now() + 420;
                     this._pendingPcmByte = null;
                     this.setOutputDucking(false);
                     this.setState('listening');
@@ -257,14 +257,14 @@ class MeeraLiveClient {
               isAudioStreaming ||
               Date.now() < this.echoGraceUntil;
 
-            const bargeInRmsThreshold = Math.max(0.032, Math.min(0.045, this._noiseFloorRms * 2.9));
-            const strongBargeInThreshold = Math.max(0.046, bargeInRmsThreshold * 1.38);
+            const bargeInRmsThreshold = Math.max(0.045, this._noiseFloorRms * 3.8);
+            const strongBargeInThreshold = Math.max(0.065, bargeInRmsThreshold * 1.45);
             let bargeInPreToSend = null;
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
                 if (rms >= bargeInRmsThreshold) {
                   this._bargeInHoldFrames = Math.max(this._bargeInHoldFrames, 12);
-                } else if (rms >= 0.016) {
+                } else if (rms >= 0.026) {
                   this._bargeInHoldFrames--;
                 } else {
                   this._bargeInHoldFrames = Math.max(0, this._bargeInHoldFrames - 2);
@@ -272,32 +272,26 @@ class MeeraLiveClient {
                 if (this._bargeInHoldFrames === 0) {
                   this.setOutputDucking(false);
                 }
-              } else {
-                if (rms >= Math.max(0.018, this._noiseFloorRms * 1.8)) {
-                  this._bargeInPreFrames.push(new Float32Array(inputData));
-                  if (this._bargeInPreFrames.length > 2) this._bargeInPreFrames.shift();
-                } else {
-                  this._bargeInPreFrames = [];
-                }
-
-                if (rms >= strongBargeInThreshold) {
-                  this._bargeInStreak = Math.min(3, this._bargeInStreak + 2);
-                } else if (rms >= bargeInRmsThreshold) {
-                  this._bargeInStreak++;
-                } else {
-                  this._bargeInStreak = Math.max(0, this._bargeInStreak - 1);
-                }
-
-                if (this._bargeInStreak >= 3) {
-                  // Sustained ~128-192ms close-mic speech detected -> flush leading onset & allow deliberate barge-in
+              } else if (rms >= bargeInRmsThreshold) {
+                this._bargeInStreak += (rms >= strongBargeInThreshold ? 2 : 1);
+                if (this._bargeInStreak >= 4) {
+                  // Sustained ~192-256ms close-mic user speech detected -> allow deliberate barge-in & duck speaker
                   this._bargeInStreak = 0;
-                  this._bargeInHoldFrames = 14;
+                  this._bargeInHoldFrames = 12;
                   bargeInPreToSend = this._bargeInPreFrames;
                   this._bargeInPreFrames = [];
                   this.setOutputDucking(true);
                 } else {
+                  // Only cache preceding above-threshold frame so speaker residual echo never leaks into Gemini
+                  this._bargeInPreFrames.push(new Float32Array(inputData));
+                  if (this._bargeInPreFrames.length > 1) this._bargeInPreFrames.shift();
                   return;
                 }
+              } else {
+                // Strict reset prevents intermittent speaker peaks from accumulating into false self-interruption
+                this._bargeInStreak = 0;
+                this._bargeInPreFrames = [];
+                return;
               }
             } else {
               this._bargeInStreak = 0;
