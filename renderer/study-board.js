@@ -29,9 +29,15 @@
   const btnPen = document.getElementById("btn-pen");
   const btnHighlighter = document.getElementById("btn-highlighter");
   const btnTextTool = document.getElementById("btn-text-tool");
+  const btnShapeTool = document.getElementById("btn-shape-tool");
+  const shapeKindSelect = document.getElementById("shape-kind-select");
+  const btnFillTool = document.getElementById("btn-fill-tool");
+  const btnCopy = document.getElementById("btn-copy");
+  const btnPaste = document.getElementById("btn-paste");
   const dotPen = document.getElementById("dot-pen");
   const dotMark = document.getElementById("dot-mark");
   const dotText = document.getElementById("dot-text");
+  const dotFill = document.getElementById("dot-fill");
   const customColorPicker = document.getElementById("custom-color-picker");
   const btnSelect = document.getElementById("btn-select");
   const btnGroup = document.getElementById("btn-group");
@@ -78,13 +84,16 @@
   let animFrameId = null;
   let animProgress = 1;
   let activeTool = "pen";
+  let activeShapeKind = "rect";
   let penColor = "#fbbf24";
   let textColor = "#f8fafc";
   let markColor = "#fde047";
+  let fillColor = "#38bdf8";
   let activeColor = penColor;
   function getActiveColorForTool(tool = activeTool) {
     if (tool === "highlighter") return markColor;
     if (tool === "text") return textColor;
+    if (tool === "fill") return fillColor;
     return penColor;
   }
   function hexToRgba(hex, alpha) {
@@ -105,6 +114,7 @@
     if (dotPen) dotPen.style.background = penColor;
     if (dotMark) dotMark.style.background = markColor;
     if (dotText) dotText.style.background = textColor;
+    if (dotFill) dotFill.style.background = fillColor;
     const cur = getActiveColorForTool();
     activeColor = cur;
     const normCur = String(cur || "").toLowerCase();
@@ -138,6 +148,9 @@
   let selectedInkIndices = new Set();
   let selectedElemIndices = new Set();
   let marqueeRect = null;
+  let shapeDraft = null;
+  let boardClipboard = null;
+  let pasteSerial = 0;
   let isDraggingSelection = false;
   let isLongPressGrab = false;
   let longPressTimer = null;
@@ -1355,12 +1368,23 @@
         const h = Math.max(24, ts(spec.h ?? nums[3] ?? 70));
         const label = spec.label ?? spec.p1 ?? "";
         const stroke = resolveSceneColor(spec.color ?? spec.p2, pal, pal.gold);
+        const fill = spec.fill || spec.p3 ? resolveSceneColor(spec.fill ?? spec.p3, pal, "transparent") : "transparent";
         const pts = [
           { x: cx, y: cy - h / 2 },
           { x: cx + w / 2, y: cy },
           { x: cx, y: cy + h / 2 },
           { x: cx - w / 2, y: cy }
         ];
+        if (fill && fill !== "transparent") {
+          ctx.save();
+          ctx.fillStyle = fill;
+          ctx.beginPath();
+          ctx.moveTo(pts[0].x, pts[0].y);
+          for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+          ctx.closePath();
+          ctx.fill();
+          ctx.restore();
+        }
         for (let i = 0; i < 4; i++) {
           const a = pts[i];
           const b = pts[(i + 1) % 4];
@@ -1427,6 +1451,17 @@
           const closeShape = kind !== "polyline";
           const label = spec.label ?? spec.p1 ?? "";
           const stroke = resolveSceneColor(spec.color ?? spec.p2, pal, pal.accent);
+          const fill = spec.fill || spec.p3 ? resolveSceneColor(spec.fill ?? spec.p3, pal, "transparent") : "transparent";
+          if (closeShape && pts.length >= 3 && fill && fill !== "transparent") {
+            ctx.save();
+            ctx.fillStyle = fill;
+            ctx.beginPath();
+            ctx.moveTo(pts[0].x, pts[0].y);
+            for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
           const countEdges = closeShape ? pts.length : pts.length - 1;
           for (let i = 0; i < countEdges; i++) {
             const a = pts[i];
@@ -1717,6 +1752,42 @@
       const pad = 6;
       inkCtx.fillRect(selBox.minX - pad, selBox.minY - pad, (selBox.maxX - selBox.minX) + pad * 2, (selBox.maxY - selBox.minY) + pad * 2);
       inkCtx.strokeRect(selBox.minX - pad, selBox.minY - pad, (selBox.maxX - selBox.minX) + pad * 2, (selBox.maxY - selBox.minY) + pad * 2);
+      inkCtx.restore();
+    }
+    if (shapeDraft) {
+      const rx = Math.min(shapeDraft.x1, shapeDraft.x2);
+      const ry = Math.min(shapeDraft.y1, shapeDraft.y2);
+      const rw = Math.abs(shapeDraft.x2 - shapeDraft.x1);
+      const rh = Math.abs(shapeDraft.y2 - shapeDraft.y1);
+      const cx = (shapeDraft.x1 + shapeDraft.x2) / 2;
+      const cy = (shapeDraft.y1 + shapeDraft.y2) / 2;
+      inkCtx.save();
+      inkCtx.strokeStyle = shapeDraft.color || penColor || "#fbbf24";
+      inkCtx.lineWidth = 2.2 / camZoom;
+      inkCtx.setLineDash([6 / camZoom, 4 / camZoom]);
+      inkCtx.beginPath();
+      if (shapeDraft.kind === "circle") {
+        inkCtx.arc(cx, cy, Math.max(8, Math.max(rw, rh) / 2), 0, Math.PI * 2);
+      } else if (shapeDraft.kind === "ellipse") {
+        inkCtx.ellipse(cx, cy, Math.max(10, rw / 2), Math.max(8, rh / 2), 0, 0, Math.PI * 2);
+      } else if (shapeDraft.kind === "triangle") {
+        inkCtx.moveTo(cx, ry);
+        inkCtx.lineTo(rx + rw, ry + rh);
+        inkCtx.lineTo(rx, ry + rh);
+        inkCtx.closePath();
+      } else if (shapeDraft.kind === "diamond") {
+        inkCtx.moveTo(cx, ry);
+        inkCtx.lineTo(rx + rw, cy);
+        inkCtx.lineTo(cx, ry + rh);
+        inkCtx.lineTo(rx, cy);
+        inkCtx.closePath();
+      } else if (shapeDraft.kind === "line" || shapeDraft.kind === "arrow") {
+        inkCtx.moveTo(shapeDraft.x1, shapeDraft.y1);
+        inkCtx.lineTo(shapeDraft.x2, shapeDraft.y2);
+      } else {
+        inkCtx.rect(rx, ry, Math.max(10, rw), Math.max(10, rh));
+      }
+      inkCtx.stroke();
       inkCtx.restore();
     }
     if (marqueeRect) {
@@ -2348,24 +2419,29 @@
   }
 
   function selectActiveTool(toolName, activeBtn) {
-    document.querySelectorAll("#btn-pen, #btn-highlighter, #btn-text-tool, #btn-select, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#btn-pen, #btn-highlighter, #btn-text-tool, #btn-shape-tool, #btn-fill-tool, #btn-select, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
     if (activeBtn) activeBtn.classList.add("active");
     else if (toolName === "pen" && btnPen) btnPen.classList.add("active");
     inkCanvas.classList.toggle("pan-mode", toolName === "pan" || isSpacePressed);
     inkCanvas.classList.toggle("select-mode", toolName === "select");
     inkCanvas.classList.toggle("text-mode", toolName === "text");
+    inkCanvas.classList.toggle("fill-mode", toolName === "fill");
     activeTool = toolName;
     syncColorUI();
     if (toolName !== "select") {
       clearSelection();
       redrawInk();
     } else if (captionEl) {
-      captionEl.textContent = "Select active: click/drag to select items — click any color to recolor, Group (Ctrl+G), or drag to move.";
+      captionEl.textContent = "Select active: click/drag items — recolor, Copy (Ctrl+C), Paste (Ctrl+V), Group (Ctrl+G), or drag.";
     }
     if (toolName === "text" && captionEl) {
-      captionEl.textContent = "Text tool active: click anywhere on the board (or double-click with any tool) and start typing. Pick a color anytime.";
+      captionEl.textContent = "Text tool active: click anywhere on the board (or double-click with any tool) and start typing.";
     } else if (toolName === "highlighter" && captionEl) {
       captionEl.textContent = "Mark tool active: highlight text/diagrams using your chosen Mark color.";
+    } else if (toolName === "shape" && captionEl) {
+      captionEl.textContent = `Shapes (${activeShapeKind}) active: click or drag on the board to draw, then use Fill to color inside.`;
+    } else if (toolName === "fill" && captionEl) {
+      captionEl.textContent = "Fill tool active: pick any color and click inside any shape (Rect, Circle, Triangle, Diamond) to fill it.";
     }
   }
 
@@ -2603,11 +2679,13 @@
     return changed;
   }
 
-  function transformElementSpec(raw, dx, dy, overrideColor = "") {
+  function transformElementSpec(raw, dx, dy, overrideColor = "", overrideFill = "__KEEP__") {
     const spc = parsePrimitiveSpec(raw);
     const gid = spc.groupId || getElemGroupId(raw);
     const k = String(spc.type || spc.kind || "").toLowerCase();
     const nums = spc.nums || [];
+    const curFill = overrideFill === "__KEEP__" ? String(spc.fill || spc.p3 || "").trim() : String(overrideFill || "").trim();
+    const fillSuffix = curFill ? `|${curFill}` : "";
     let next = raw;
     if (k === "text" || k === "label") {
       const x = Math.round((spc.x ?? nums[0] ?? 100) + dx);
@@ -2623,24 +2701,24 @@
       const y = Math.round((spc.y ?? nums[1] ?? 100) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 140);
       const h = Math.round(spc.h ?? nums[3] ?? 60);
-      next = `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
+      next = `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
     } else if (k === "circle") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const r = Math.round(spc.r ?? nums[2] ?? 40);
-      next = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
+      next = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
     } else if (k === "ellipse") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const rx = Math.round(spc.rx ?? nums[2] ?? 60);
       const ry = Math.round(spc.ry ?? nums[3] ?? 35);
-      next = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
+      next = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
     } else if (k === "diamond") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 120);
       const h = Math.round(spc.h ?? nums[3] ?? 70);
-      next = `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
+      next = `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
     } else if (k === "line" || k === "arrow") {
       const x1 = Math.round((spc.x1 ?? nums[0] ?? 100) + dx);
       const y1 = Math.round((spc.y1 ?? nums[1] ?? 100) + dy);
@@ -2666,10 +2744,155 @@
             .filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
             .map((p) => [Math.round(p[0] + dx), Math.round(p[1] + dy)]);
       if (pts.length >= 2) {
-        next = `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
+        next = `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${k !== "polyline" ? fillSuffix : ""}`;
       }
     }
     return gid ? setElemGroupId(next, gid) : next;
+  }
+
+  function isFillableShapeElem(raw) {
+    const k = String(parsePrimitiveSpec(raw).kind || "").toLowerCase();
+    return k === "rect" || k === "box" || k === "circle" || k === "ellipse" || k === "oval" || k === "diamond" || k === "poly" || k === "polygon";
+  }
+
+  function formatFillRgba(col) {
+    return /^rgba?\(/i.test(String(col || "").trim()) ? String(col).trim() : hexToRgba(col, 0.42);
+  }
+
+  function fillShapeByIndex(step, elemIdx, col) {
+    if (!step || !Array.isArray(step.elements) || !step.elements[elemIdx]) return false;
+    const oldRaw = step.elements[elemIdx];
+    if (!isFillableShapeElem(oldRaw)) return false;
+    const nextRaw = transformElementSpec(oldRaw, 0, 0, "", formatFillRgba(col));
+    step.elements[elemIdx] = nextRaw;
+    if (Array.isArray(step.userElements)) {
+      const ui = step.userElements.indexOf(oldRaw);
+      if (ui >= 0) step.userElements[ui] = nextRaw;
+    }
+    return true;
+  }
+
+  function fillObjectAtWorldPoint(step, wp, col) {
+    if (!step || !Array.isArray(step.elements)) return false;
+    const boxes = getSceneElementBoxes(step);
+    for (let i = boxes.length - 1; i >= 0; i--) {
+      const b = boxes[i];
+      if (typeof b.elemIdx !== "number" || !isFillableShapeElem(step.elements[b.elemIdx])) continue;
+      const hit = b.kind === "circle"
+        ? Math.hypot(wp.x - b.cx, wp.y - b.cy) <= b.r + 6
+        : (wp.x >= b.minX - 4 && wp.x <= b.maxX + 4 && wp.y >= b.minY - 4 && wp.y <= b.maxY + 4);
+      if (hit) {
+        pushUndoSnapshot(step);
+        fillShapeByIndex(step, b.elemIdx, col);
+        syncCurrentStep(step);
+        drawFrame();
+        redrawInk();
+        if (captionEl) captionEl.textContent = "Shape filled with selected color.";
+        return true;
+      }
+    }
+    if (captionEl) captionEl.textContent = "Click inside a closed shape (Rect, Circle, Oval, Triangle, Diamond) to fill color.";
+    return false;
+  }
+
+  function fillSelectedShapes(col) {
+    if (currentIndex < 0 || !steps[currentIndex] || selectedElemIndices.size === 0) return 0;
+    const step = steps[currentIndex];
+    let count = 0;
+    const targets = [...selectedElemIndices].filter((idx) => step.elements?.[idx] && isFillableShapeElem(step.elements[idx]));
+    if (targets.length === 0) return 0;
+    pushUndoSnapshot(step);
+    for (const idx of targets) {
+      if (fillShapeByIndex(step, idx, col)) count++;
+    }
+    if (count > 0) {
+      syncCurrentStep(step);
+      drawFrame();
+      redrawInk();
+      if (captionEl) captionEl.textContent = `Filled ${count} selected shape(s).`;
+    }
+    return count;
+  }
+
+  function copyCurrentSelection() {
+    if (currentIndex < 0 || !steps[currentIndex]) return 0;
+    const step = steps[currentIndex];
+    const total = selectedInkIndices.size + selectedElemIndices.size;
+    if (total === 0) {
+      if (captionEl) captionEl.textContent = "Select an item first (click/drag with Select or left-click-hold), then Copy (Ctrl+C).";
+      return 0;
+    }
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    const inkItems = [...selectedInkIndices].sort((a, b) => a - b).map((idx) => {
+      const p = inkArr[idx];
+      if (!p) return null;
+      return { ...p, points: Array.isArray(p.points) ? p.points.map((pt) => ({ ...pt })) : undefined };
+    }).filter(Boolean);
+    const elemItems = [...selectedElemIndices].sort((a, b) => a - b).map((idx) => {
+      const raw = step.elements?.[idx];
+      return raw ? { raw, isUser: Array.isArray(step.userElements) && step.userElements.includes(raw) } : null;
+    }).filter(Boolean);
+    boardClipboard = { inkItems, elemItems };
+    pasteSerial = 0;
+    const copiedCount = inkItems.length + elemItems.length;
+    if (captionEl) captionEl.textContent = `Copied ${copiedCount} item(s) — press Ctrl+V or click Paste.`;
+    return copiedCount;
+  }
+
+  function pasteClipboardItems() {
+    if (!boardClipboard || (boardClipboard.inkItems.length === 0 && boardClipboard.elemItems.length === 0)) {
+      if (captionEl) captionEl.textContent = "Nothing copied yet — select any shape/stroke/text and press Ctrl+C first.";
+      return 0;
+    }
+    if (currentIndex < 0) {
+      steps.push({ id: `free_${Date.now()}`, title: "My Notes", diagram_type: "scene", nodes: [], elements: [], caption: "" });
+      currentIndex = 0;
+      updateHeaderAndFooter();
+    }
+    const step = steps[currentIndex];
+    pushUndoSnapshot(step);
+    pasteSerial += 1;
+    const offset = pasteSerial * 24;
+    const gidMap = new Map();
+    const mapGid = (oldGid) => {
+      if (!oldGid) return "";
+      if (!gidMap.has(oldGid)) gidMap.set(oldGid, `g_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`);
+      return gidMap.get(oldGid);
+    };
+
+    clearSelection();
+    if (!inkPathsPerStep.has(step.id)) inkPathsPerStep.set(step.id, []);
+    const inkArr = inkPathsPerStep.get(step.id);
+    for (const src of boardClipboard.inkItems) {
+      const clone = { ...src, createdAt: Date.now(), points: Array.isArray(src.points) ? src.points.map((pt) => ({ x: pt.x + offset, y: pt.y + offset })) : undefined };
+      if (clone.tool === "highlight_shape") {
+        if (clone.kind === "circle" || clone.kind === "ellipse" || clone.kind === "diamond") { clone.cx += offset; clone.cy += offset; }
+        else { clone.x += offset; clone.y += offset; }
+      }
+      if (clone.groupId) clone.groupId = mapGid(clone.groupId);
+      inkArr.push(clone);
+      selectedInkIndices.add(inkArr.length - 1);
+    }
+
+    if (!Array.isArray(step.elements)) step.elements = [];
+    if (!Array.isArray(step.userElements)) step.userElements = [];
+    const { fitScale } = getCanvasFitMetrics(step);
+    const dxModel = offset / (fitScale || 1);
+    for (const item of boardClipboard.elemItems) {
+      let nextRaw = shiftElementSpec(item.raw, dxModel, dxModel);
+      const oldGid = getElemGroupId(nextRaw);
+      if (oldGid) nextRaw = setElemGroupId(nextRaw, mapGid(oldGid));
+      step.elements.push(nextRaw);
+      if (item.isUser) step.userElements.push(nextRaw);
+      selectedElemIndices.add(step.elements.length - 1);
+    }
+
+    const total = selectedInkIndices.size + selectedElemIndices.size;
+    syncCurrentStep(step);
+    drawFrame();
+    redrawInk();
+    if (captionEl) captionEl.textContent = `Pasted ${total} item(s) — drag to position.`;
+    return total;
   }
 
   function shiftElementSpec(raw, dx, dy) {
@@ -2757,6 +2980,24 @@
       ev.preventDefault();
       ev.stopPropagation();
       openBoardTextInput(sp);
+      return;
+    }
+    if (activeTool === "fill" && currentIndex >= 0 && steps[currentIndex]) {
+      const wp = screenToWorld(sp.x, sp.y);
+      fillObjectAtWorldPoint(steps[currentIndex], wp, fillColor);
+      return;
+    }
+    if (activeTool === "shape") {
+      if (currentIndex < 0) {
+        steps.push({ id: `free_${Date.now()}`, title: "My Shapes", diagram_type: "scene", nodes: [], elements: [], caption: "Draw shapes or use Fill." });
+        currentIndex = 0;
+        updateHeaderAndFooter();
+        drawFrame();
+      }
+      const startWp = screenToWorld(sp.x, sp.y);
+      shapeDraft = { kind: activeShapeKind, x1: startWp.x, y1: startWp.y, x2: startWp.x, y2: startWp.y, color: penColor || "#fbbf24" };
+      try { inkCanvas.setPointerCapture(ev.pointerId); } catch {}
+      redrawInk();
       return;
     }
     if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
@@ -2923,6 +3164,13 @@
 
   inkCanvas.addEventListener("pointermove", (ev) => {
     const sp = getScreenPos(ev);
+    if (shapeDraft) {
+      const wp = screenToWorld(sp.x, sp.y);
+      shapeDraft.x2 = wp.x;
+      shapeDraft.y2 = wp.y;
+      redrawInk();
+      return;
+    }
     if ((activeTool === "select" || isLongPressGrab) && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
       if (isDraggingSelection && selectionDragLastWorld) {
@@ -3008,6 +3256,44 @@
       inkCanvas.classList.remove("panning");
       syncCurrentStep(steps[currentIndex]);
       if (captionEl) captionEl.textContent = "Moved! Keep drawing or long-press any item to move again.";
+      redrawInk();
+      return;
+    }
+    if (shapeDraft && currentIndex >= 0 && steps[currentIndex]) {
+      const d = shapeDraft;
+      shapeDraft = null;
+      const step = steps[currentIndex];
+      pushUndoSnapshot(step);
+      if (!Array.isArray(step.elements)) step.elements = [];
+      if (!Array.isArray(step.userElements)) step.userElements = [];
+      const { ox, oy, fitScale } = getCanvasFitMetrics(step);
+      const mx = (v) => Math.round((v - ox) / fitScale);
+      const my = (v) => Math.round((v - oy) / fitScale);
+      const ms = (v) => Math.max(12, Math.round(v / fitScale));
+      let x1 = d.x1, y1 = d.y1, x2 = d.x2, y2 = d.y2;
+      if (Math.hypot(x2 - x1, y2 - y1) < 10) {
+        if (d.kind === "circle" || d.kind === "ellipse" || d.kind === "diamond" || d.kind === "triangle" || d.kind === "rect") {
+          x1 -= 55; y1 -= 35; x2 += 55; y2 += 35;
+        } else {
+          x2 += 120;
+        }
+      }
+      const rx = Math.min(x1, x2), ry = Math.min(y1, y2);
+      const rw = Math.max(24, Math.abs(x2 - x1)), rh = Math.max(20, Math.abs(y2 - y1));
+      const cx = (x1 + x2) / 2, cy = (y1 + y2) / 2;
+      const col = d.color || penColor || "#fbbf24";
+      let newElem = "";
+      if (d.kind === "circle") newElem = `circle ${mx(cx)},${my(cy)},${ms(Math.max(rw, rh) / 2)}||${col}`;
+      else if (d.kind === "ellipse") newElem = `ellipse ${mx(cx)},${my(cy)},${ms(rw / 2)},${ms(rh / 2)}||${col}`;
+      else if (d.kind === "triangle") newElem = `poly ${mx(cx)},${my(ry)};${mx(rx + rw)},${my(ry + rh)};${mx(rx)},${my(ry + rh)}||${col}`;
+      else if (d.kind === "diamond") newElem = `diamond ${mx(cx)},${my(cy)},${ms(rw)},${ms(rh)}||${col}`;
+      else if (d.kind === "arrow") newElem = `arrow ${mx(x1)},${my(y1)},${mx(x2)},${my(y2)}||${col}`;
+      else if (d.kind === "line") newElem = `line ${mx(x1)},${my(y1)},${mx(x2)},${my(y2)}|${col}`;
+      else newElem = `rect ${mx(rx)},${my(ry)},${ms(rw)},${ms(rh)}||${col}`;
+      step.elements.push(newElem);
+      step.userElements.push(newElem);
+      syncCurrentStep(step);
+      drawFrame();
       redrawInk();
       return;
     }
@@ -3203,11 +3489,29 @@
     });
   }
   window.addEventListener("keydown", (ev) => {
-    if (ev.target && (ev.target.tagName === "TEXTAREA" || ev.target.tagName === "INPUT")) return;
-    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "g") {
+    if (ev.target && (ev.target.tagName === "TEXTAREA" || ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT")) return;
+    const mod = ev.ctrlKey || ev.metaKey;
+    const key = ev.key.toLowerCase();
+    if (mod && key === "g") {
       ev.preventDefault();
       if (ev.shiftKey) ungroupCurrentSelection(); else groupCurrentSelection();
-    } else if ((ev.key === "Delete" || ev.key === "Backspace") && activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+    } else if (mod && key === "c") {
+      if (selectedInkIndices.size + selectedElemIndices.size > 0) {
+        ev.preventDefault();
+        copyCurrentSelection();
+      }
+    } else if (mod && key === "v") {
+      if (boardClipboard) {
+        ev.preventDefault();
+        pasteClipboardItems();
+      }
+    } else if (mod && key === "d") {
+      if (selectedInkIndices.size + selectedElemIndices.size > 0) {
+        ev.preventDefault();
+        copyCurrentSelection();
+        pasteClipboardItems();
+      }
+    } else if ((ev.key === "Delete" || ev.key === "Backspace") && (activeTool === "select" || selectedInkIndices.size + selectedElemIndices.size > 0) && currentIndex >= 0 && steps[currentIndex]) {
       const step = steps[currentIndex];
       if (selectedInkIndices.size + selectedElemIndices.size === 0) return;
       ev.preventDefault();
@@ -3243,9 +3547,12 @@
       markColor = col;
     } else if (activeTool === "text") {
       textColor = col;
+    } else if (activeTool === "fill") {
+      fillColor = col;
+      if (selectedElemIndices.size > 0) fillSelectedShapes(col);
     } else {
       penColor = col;
-      if (activeTool !== "pen") selectActiveTool("pen", btnPen);
+      if (activeTool !== "pen" && activeTool !== "shape") selectActiveTool("pen", btnPen);
     }
     syncColorUI();
   }
@@ -3274,6 +3581,33 @@
   if (btnTextTool) {
     btnTextTool.addEventListener("click", () => selectActiveTool("text", btnTextTool));
   }
+
+  if (btnShapeTool) {
+    btnShapeTool.addEventListener("click", () => {
+      if (shapeKindSelect && shapeKindSelect.value) activeShapeKind = shapeKindSelect.value;
+      selectActiveTool("shape", btnShapeTool);
+    });
+  }
+
+  if (shapeKindSelect) {
+    shapeKindSelect.addEventListener("change", () => {
+      activeShapeKind = shapeKindSelect.value || "rect";
+      selectActiveTool("shape", btnShapeTool);
+    });
+  }
+
+  if (btnFillTool) {
+    btnFillTool.addEventListener("click", () => {
+      const filledCount = selectedElemIndices.size > 0 ? fillSelectedShapes(fillColor) : 0;
+      selectActiveTool("fill", btnFillTool);
+      if (filledCount > 0 && captionEl) {
+        captionEl.textContent = `Filled ${filledCount} shape(s). Click any other shape to fill it too.`;
+      }
+    });
+  }
+
+  if (btnCopy) btnCopy.addEventListener("click", copyCurrentSelection);
+  if (btnPaste) btnPaste.addEventListener("click", pasteClipboardItems);
 
   if (btnEditSlide && editModal && editModalText) {
     btnEditSlide.addEventListener("click", () => {
