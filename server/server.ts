@@ -17,7 +17,8 @@ import {
   forgetMemoryByQuery,
   formatSystemInstructionsWithMemories,
   processConversationSlice,
-  synthesizeSessionEpisode
+  synthesizeSessionEpisode,
+  callGeminiWithFallback
 } from "./server_memory";
 import {
   getDb,
@@ -1332,7 +1333,7 @@ async function startServer() {
           callGeminiWithFallback(
             ai,
             { contents: ocrContents },
-            ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+            ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3.8-flash"],
             "meera:board_ocr",
             apiKey
           ),
@@ -3869,16 +3870,6 @@ async function startServer() {
                           if (isAppendOnBoard && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
                             let newBlock = autoLayoutSceneElements(args.elements);
                             if (!connectsToPrevDiagram) {
-                              const prevSpatial = analyzeStudyBoardLayout({ elements: prev.elements });
-                              const newSpatial = analyzeStudyBoardLayout({ elements: newBlock });
-                              const pMaxY = prevSpatial.layoutMap.length > 0
-                                ? Math.max(...prev.elements.map((pe: any) => {
-                                    const m = analyzeStudyBoardLayout({ elements: [pe] });
-                                    const lm = m.layoutMap[0] || "";
-                                    const ym = lm.match(/\((-?\d+),(-?\d+)\.\.(-?\d+),(-?\d+)\)/);
-                                    return ym ? Number(ym[4]) : 0;
-                                  }))
-                                : 0;
                               const getBoxBounds = (list: any[]) => {
                                 let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
                                 for (const el of list) {
@@ -3891,13 +3882,19 @@ async function startServer() {
                                 }
                                 return { minX, minY, maxX, maxY };
                               };
-                              const pb = getBoxBounds(prev.elements);
                               const nb = getBoxBounds(newBlock);
-                              void prevSpatial; void newSpatial; void pMaxY;
-                              if (Number.isFinite(pb.maxY) && Number.isFinite(nb.minY)) {
-                                const horizOverlap = nb.minX <= pb.maxX + 24 && nb.maxX >= pb.minX - 24;
-                                if (horizOverlap && nb.minY < pb.maxY + 32) {
-                                  const blockDy = Math.ceil(pb.maxY + 44 - nb.minY);
+                              if (Number.isFinite(nb.minY)) {
+                                // Only collide against previous elements that actually share horizontal columns with newBlock
+                                let relevantMaxY = -Infinity;
+                                for (const el of prev.elements) {
+                                  const eb = getStudyBoardElemBox(el);
+                                  if (!eb) continue;
+                                  if (eb.x1 <= nb.maxX + 24 && eb.x2 >= nb.minX - 24 && eb.y2 > relevantMaxY) {
+                                    relevantMaxY = eb.y2;
+                                  }
+                                }
+                                if (Number.isFinite(relevantMaxY) && nb.minY < relevantMaxY + 32) {
+                                  const blockDy = Math.ceil(relevantMaxY + 44 - nb.minY);
                                   newBlock = newBlock.map((el) => shiftStudyBoardElemY(el, blockDy));
                                 }
                               }

@@ -73,6 +73,7 @@
   let camZoom = 1;
   let camPanX = 0;
   let camPanY = 0;
+  let userMovedCamera = false;
   let isPanning = false;
   let isSpacePressed = false;
   let panLastScreen = null;
@@ -1589,9 +1590,10 @@
     canvasPaneEl.style.backgroundPosition = `${Math.round(camPanX)}px ${Math.round(camPanY)}px`;
   }
 
-  function zoomAtPoint(factorOrAbs, screenX, screenY, isAbsolute = false) {
+  function zoomAtPoint(factorOrAbs, screenX, screenY, isAbsolute = false, fromAutoFit = false) {
     const nextZoom = Math.max(0.25, Math.min(4.0, isAbsolute ? factorOrAbs : camZoom * factorOrAbs));
     if (Math.abs(nextZoom - camZoom) < 0.001) return;
+    if (!fromAutoFit) userMovedCamera = true;
     camPanX = screenX - (screenX - camPanX) * (nextZoom / camZoom);
     camPanY = screenY - (screenY - camPanY) * (nextZoom / camZoom);
     camZoom = nextZoom;
@@ -1601,7 +1603,8 @@
     redrawInk();
   }
 
-  function resetCamera() {
+  function resetCamera(preserveUserMoved = false) {
+    if (!preserveUserMoved) userMovedCamera = false;
     camZoom = 1;
     camPanX = 0;
     camPanY = 0;
@@ -1612,7 +1615,8 @@
     redrawInk();
   }
 
-  function fitCameraToContent() {
+  function fitCameraToContent(resetMovedFlag = true) {
+    if (resetMovedFlag) userMovedCamera = false;
     if (currentIndex < 0 || !steps[currentIndex]) {
       resetCamera();
       return;
@@ -1628,7 +1632,7 @@
     const spanPxW = cw * fitScale;
     const spanPxH = ch * fitScale;
     const targetZoom = Math.max(0.2, Math.min(1.0, Math.min((W - 24) / spanPxW, (H - 24) / spanPxH)));
-    if (Math.abs(camZoom - targetZoom) < 0.03) {
+    if (Math.abs(1 - targetZoom) < 0.03) {
       resetCamera();
       return;
     }
@@ -1948,6 +1952,7 @@
       steps.length = 0;
       inkPathsPerStep.clear();
       currentIndex = -1;
+      resetCamera();
       updateHeaderAndFooter();
       drawFrame();
       redrawInk();
@@ -1963,7 +1968,8 @@
       currentIndex = steps.length - 1;
     }
     updateHeaderAndFooter();
-    redrawInk();
+    if (!userMovedCamera) fitCameraToContent(false);
+    else redrawInk();
     playStepAnimation();
   }
 
@@ -2347,6 +2353,41 @@
       }
       if (sMaxX + 24 > maxWorldX) maxWorldX = sMaxX + 24;
       if (sMaxY + diagramShiftY + 24 > maxWorldY) maxWorldY = sMaxY + diagramShiftY + 24;
+      // Measure post-shape text/label elements (with collision cascade) so right-column/bottom notes also expand bounds
+      const placedTextBoxes = proseBoxes.map((b) => ({ x1: b.x1, y1: b.y1, rightX: b.x2, bottomY: b.y2 }));
+      for (let i = firstShapeIdx; i < elems.length; i++) {
+        const spec = parsePrimitiveSpec(elems[i]);
+        const kind = String(spec.type || spec.kind || "").toLowerCase();
+        if (kind !== "text" && kind !== "label") continue;
+        const nums = spec.nums || [];
+        const x = Number(spec.x ?? nums[0] ?? 100);
+        const rawY = Number(spec.y ?? nums[1] ?? 100);
+        let y = rawY + diagramShiftY;
+        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
+        const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
+        const sz = Math.max(12, (Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fontScale);
+        const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
+        ctx.font = `600 ${Math.round(sz)}px ${elemFont}`;
+        const maxWrapW = leftColMaxW && x <= 140 && rawY > 68 ? Math.max(220, leftColMaxW - x) : Math.max(220, 900 - x - 24);
+        const lines = wrapLines(ctx, content, maxWrapW);
+        const lineH = Math.round(sz * 1.35);
+        const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(elems[i]);
+        const textRightX = x + Math.min(maxWrapW, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
+        let textH = Math.max(1, lines.length) * lineH;
+        if (!isUserPlaced && placedTextBoxes.length > 0) {
+          let maxCollY = -Infinity;
+          for (const pt of placedTextBoxes) {
+            if (x <= pt.rightX + 12 && textRightX >= pt.x1 - 12 && y < pt.bottomY + 8 && y + textH > pt.y1 - 4 && pt.bottomY > maxCollY) {
+              maxCollY = pt.bottomY;
+            }
+          }
+          if (Number.isFinite(maxCollY)) y = maxCollY + 10;
+        }
+        const bottomY = y + textH;
+        placedTextBoxes.push({ x1: x, y1: y, rightX: textRightX, bottomY });
+        if (textRightX + 24 > maxWorldX) maxWorldX = textRightX + 24;
+        if (bottomY + 24 > maxWorldY) maxWorldY = bottomY + 24;
+      }
     }
     const worldW = 900;
     const worldH = 560;
@@ -3244,6 +3285,7 @@
       return;
     }
     if (isPanning && panLastScreen) {
+      userMovedCamera = true;
       camPanX += sp.x - panLastScreen.x;
       camPanY += sp.y - panLastScreen.y;
       panLastScreen = sp;
@@ -3866,6 +3908,7 @@
       return;
     }
     ev.preventDefault();
+    userMovedCamera = true;
     if (ev.shiftKey && Math.abs(ev.deltaX || 0) < 2) {
       camPanX -= (ev.deltaY || 0) * 0.85;
     } else {
@@ -3889,8 +3932,8 @@
     const c = getCanvasCenterScreen();
     zoomAtPoint(1 / 1.18, c.x, c.y);
   });
-  if (btnZoomFit) btnZoomFit.addEventListener("click", fitCameraToContent);
-  if (zoomLabelEl) zoomLabelEl.addEventListener("click", resetCamera);
+  if (btnZoomFit) btnZoomFit.addEventListener("click", () => fitCameraToContent(true));
+  if (zoomLabelEl) zoomLabelEl.addEventListener("click", () => resetCamera(false));
 
   function adjustBoardFont(delta) {
     notesFontPx = Math.max(13, Math.min(24, notesFontPx + delta));
