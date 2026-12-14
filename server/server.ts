@@ -2000,8 +2000,10 @@ async function startServer() {
       let lastUserSpeechAt = 0;
       let voiceEscalationRetryTimer: NodeJS.Timeout | null = null;
       let lastBenDispatchAt = 0;
+      let lastBenStatusCheckAt = 0;
       let lastQwenDispatchAt = 0;
       let lastBenBluffNudgeAt = 0;
+      let lastBenStatusBluffNudgeAt = 0;
       let lastQwenBluffNudgeAt = 0;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
@@ -3381,6 +3383,10 @@ async function startServer() {
                     const claimedQwenDispatch =
                       (/(?:मैंने|अभी|abhi)?\s*(?:क्वेन|qwen)\s*(?:को|ko)\s*(?:बता|बोल|मैसेज|भेज|कह|समझा)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|instructed)\s+qwen)/i.test(meeraSpeech) &&
                         !/(?:नहीं\s+(?:बताया|भेजा)|didn't\s+(?:tell|message))/i.test(meeraSpeech));
+                    const claimedBenStatus =
+                      (/(?:बेन|\bben\b)/i.test(meeraSpeech) &&
+                        /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
+                        !/(?:चेक\s*कर(?:के|ती)\s*(?:बताती|रही)|let\s+me\s+check)/i.test(meeraSpeech));
 
                     if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
                       lastBenBluffNudgeAt = bluffNow;
@@ -3388,6 +3394,12 @@ async function startServer() {
                       const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you told/assigned Ben WITHOUT calling 'run_slot3_engineer' or 'message_team_agent'! Do NOT bluff. Immediately call run_slot3_engineer(goal=..., auto_apply_after_verify=...) RIGHT NOW with Sourabh's exact request (or message_team_agent(target=\"ben\", ...) if Ben is running) and confirm only after calling it.";
                       if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_ben_guard", text: guardText, isWaEscalation: false });
                       else deliverToVoiceWhenIdle("honesty_ben_guard", guardText, false);
+                    } else if (claimedBenStatus && bluffNow - Math.max(lastBenStatusCheckAt, lastBenDispatchAt) > 25_000 && bluffNow - lastBenStatusBluffNudgeAt > 20_000) {
+                      lastBenStatusBluffNudgeAt = bluffNow;
+                      logLiveTrace("HONESTY_GUARD_BEN_STATUS_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[SYSTEM HONESTY GUARD]: You just stated Ben's live status or woke/resumed status WITHOUT calling 'check_slot3_status()'! NEVER guess Ben's state from stale memory or recap after reconnects. Call 'check_slot3_status()' RIGHT NOW and immediately tell Sourabh the exact verified status.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_ben_status_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_ben_status_guard", guardText, false);
                     } else if (claimedQwenDispatch && bluffNow - lastQwenDispatchAt > 45_000 && bluffNow - lastQwenBluffNudgeAt > 20_000) {
                       lastQwenBluffNudgeAt = bluffNow;
                       logLiveTrace("HONESTY_GUARD_QWEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
@@ -3974,7 +3986,8 @@ async function startServer() {
                                     ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | rolled_back_proposal="${doneJob.rolledBackProposalId}". Output: ${doneJob.summary || doneJob.error || "Rolled back safely."}. Tell Sourabh honestly that Ben caught an issue after applying and safely rolled back ${doneJob.rolledBackProposalId}.`
                                     : doneJob.appliedProposalId
                                       ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | applied_proposal="${doneJob.appliedProposalId}". Output: ${doneJob.summary || "Tested in sandbox, applied live, and post-apply traced cleanly."}. Briefly report Ben's exact verified changes and post-apply trace results to Sourabh in natural Hinglish.`
-                                  : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish.`;
+                                  : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | files_modified=${doneJob.checkpoint?.filesTouched?.length || 0}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish (never claim files were changed if files_modified=0).`;
+                              lastBenStatusCheckAt = Date.now();
                               deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
                             }
                           });
@@ -4004,13 +4017,22 @@ async function startServer() {
                         try {
                           const args = (fc.args || {}) as any;
                           const jobId = String(args.job_id || "").trim();
+                          lastBenStatusCheckAt = Date.now();
                           const snapshot = getBenLiveStatusSnapshot(6);
                           const [proposals, learnings] = await Promise.all([
                             dbListAgentProposals(10),
                             dbGetRecentAgentLearnings(8)
                           ]);
+                          const latestJob = snapshot.recent_jobs?.[0];
+                          const latestFiles = latestJob?.checkpoint?.filesTouched?.length || 0;
+                          const authoritativeTruth = snapshot.is_ben_working_right_now
+                            ? `BEN IS CURRENTLY WORKING: job_id=${snapshot.active_running_job?.jobId}, steps_done=${snapshot.active_running_job?.steps?.length || 0}.`
+                            : `BEN IS IDLE RIGHT NOW (NOT running). Latest job '${latestJob?.jobId || "none"}' has status='${latestJob?.status || "none"}', steps=${latestJob?.steps?.length || 0}, files_modified=${latestFiles}${latestJob?.proposalId ? `, proposal_id=${latestJob.proposalId}` : ""}${snapshot.resumable_unfinished_job ? `, resumable_job=${snapshot.resumable_unfinished_job.jobId}` : ""}. Tell Sourabh ONLY these exact verified facts.`;
+                          logCommand(`SLOT3_STATUS_CHECK running=${snapshot.is_ben_working_right_now} latest=${latestJob?.jobId || "none"}:${latestJob?.status || "none"}`);
+                          logLiveTrace("SLOT3_STATUS_CHECKED", { session: sessionEpisodeId, running: snapshot.is_ben_working_right_now, latestJob: latestJob?.jobId || "none", latestStatus: latestJob?.status || "none" });
                           sendSafeToolResponse(session, fc.name, fc.id, {
                             ok: true,
+                            authoritative_truth: authoritativeTruth,
                             is_ben_working_right_now: snapshot.is_ben_working_right_now,
                             active_running_job: snapshot.active_running_job,
                             resumable_unfinished_job: snapshot.resumable_unfinished_job,

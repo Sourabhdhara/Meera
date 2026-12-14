@@ -2734,6 +2734,7 @@ async function runSlot3JobInternal(
   };
 
   let finalReply = "";
+  let prematurePlanNudges = 0;
   try {
   for (let round = 0; round < MAX_ROUNDS; round++) {
     if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
@@ -2799,7 +2800,27 @@ async function runSlot3JobInternal(
       : (candidateContent?.parts || []).filter((p: any) => p?.functionCall).map((p: any) => p.functionCall);
 
     if (!fnCalls || fnCalls.length === 0) {
-      finalReply = String(res?.text || "").trim() || `Ben completed task using ${modelUsed}.`;
+      const candidateText = String(res?.text || "").trim();
+      const isPrematurePlanText =
+        job.mode === "deep" &&
+        !job.proposalId &&
+        !job.appliedProposalId &&
+        filesTouched.size === 0 &&
+        prematurePlanNudges < 2 &&
+        round < MAX_ROUNDS - 2 &&
+        /\b(?:my next phase|next phase is|i will begin|i will now implement|i'll now|i will propose|begin by proposing|next step is to|plan to implement)\b/i.test(candidateText);
+      if (isPrematurePlanText) {
+        prematurePlanNudges++;
+        params.logTrace("SLOT3_PREMATURE_PLAN_NUDGE", { jobId: job.jobId, round, nudge: prematurePlanNudges });
+        contents.push({
+          role: "user",
+          parts: [{
+            text: "[SYSTEM EXECUTION NUDGE]: Do NOT stop with a future plan or 'next phase' message! Continue executing in this loop RIGHT NOW: emit concrete 'propose_meera_update(...)' (for MEERA source) or 'write_file'/'edit_file' calls immediately, test/verify them cleanly, and finish the implementation."
+          }]
+        });
+        continue;
+      }
+      finalReply = candidateText || `Ben completed task using ${modelUsed}.`;
       break;
     }
 
