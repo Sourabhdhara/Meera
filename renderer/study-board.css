@@ -191,15 +191,67 @@ button:hover {
 }
 
 .pen-btn {
-  padding: 4px;
+  padding: 3px;
   display: flex;
   align-items: center;
   justify-content: center;
+  border-radius: 999px;
 }
 
 .pen-btn.active, .icon-btn.active {
   border-color: var(--accent);
   background: rgba(56, 189, 248, 0.18);
+}
+
+.pen-btn.active {
+  box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.45);
+}
+
+.color-palette {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.08);
+  border: 1px solid var(--border);
+}
+
+.color-picker-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+#custom-color-picker {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+#custom-color-picker::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+#custom-color-picker::-webkit-color-swatch {
+  border: none;
+  border-radius: 50%;
+}
+
+.tool-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  margin-left: 4px;
+  vertical-align: middle;
 }
 
 .swatch {

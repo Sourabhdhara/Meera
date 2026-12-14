@@ -26,8 +26,13 @@
   const btnTheme = document.getElementById("btn-theme");
   const btnExportPng = document.getElementById("btn-export-png");
   const btnNewSlide = document.getElementById("btn-new-slide");
+  const btnPen = document.getElementById("btn-pen");
   const btnHighlighter = document.getElementById("btn-highlighter");
   const btnTextTool = document.getElementById("btn-text-tool");
+  const dotPen = document.getElementById("dot-pen");
+  const dotMark = document.getElementById("dot-mark");
+  const dotText = document.getElementById("dot-text");
+  const customColorPicker = document.getElementById("custom-color-picker");
   const btnSelect = document.getElementById("btn-select");
   const btnGroup = document.getElementById("btn-group");
   const btnUngroup = document.getElementById("btn-ungroup");
@@ -73,7 +78,44 @@
   let animFrameId = null;
   let animProgress = 1;
   let activeTool = "pen";
-  let activeColor = "#fbbf24";
+  let penColor = "#fbbf24";
+  let textColor = "#f8fafc";
+  let markColor = "#fde047";
+  let activeColor = penColor;
+  function getActiveColorForTool(tool = activeTool) {
+    if (tool === "highlighter") return markColor;
+    if (tool === "text") return textColor;
+    return penColor;
+  }
+  function hexToRgba(hex, alpha) {
+    const clean = String(hex || "").trim().replace(/^#/, "");
+    let r = 253, g = 224, b = 71;
+    if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+      r = parseInt(clean.slice(0, 2), 16);
+      g = parseInt(clean.slice(2, 4), 16);
+      b = parseInt(clean.slice(4, 6), 16);
+    } else if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+      r = parseInt(clean[0] + clean[0], 16);
+      g = parseInt(clean[1] + clean[1], 16);
+      b = parseInt(clean[2] + clean[2], 16);
+    }
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  function syncColorUI() {
+    if (dotPen) dotPen.style.background = penColor;
+    if (dotMark) dotMark.style.background = markColor;
+    if (dotText) dotText.style.background = textColor;
+    const cur = getActiveColorForTool();
+    activeColor = cur;
+    const normCur = String(cur || "").toLowerCase();
+    document.querySelectorAll(".pen-btn").forEach((b) => {
+      const bc = String(b.dataset.color || "").toLowerCase();
+      b.classList.toggle("active", bc === normCur);
+    });
+    if (customColorPicker && /^#[0-9a-f]{6}$/i.test(normCur)) {
+      customColorPicker.value = normCur;
+    }
+  }
   let isDrawingInk = false;
   let isLocked = false;
   try {
@@ -1608,9 +1650,10 @@
         continue;
       }
       if (path.tool === "highlight_shape") {
+        const hCol = path.color || markColor || "#fde047";
         inkCtx.save();
-        inkCtx.fillStyle = "rgba(253, 224, 71, 0.28)";
-        inkCtx.strokeStyle = "rgba(253, 224, 71, 0.85)";
+        inkCtx.fillStyle = hexToRgba(hCol, 0.28);
+        inkCtx.strokeStyle = hexToRgba(hCol, 0.85);
         inkCtx.lineWidth = 2.2;
         inkCtx.beginPath();
         if (path.kind === "circle") {
@@ -1647,7 +1690,7 @@
         inkCtx.globalCompositeOperation = "source-over";
         inkCtx.globalAlpha = 0.36;
         inkCtx.lineWidth = 20;
-        inkCtx.strokeStyle = "#fde047";
+        inkCtx.strokeStyle = path.color || markColor || "#fde047";
       } else {
         inkCtx.strokeStyle = path.color;
         inkCtx.lineWidth = 3;
@@ -2287,20 +2330,24 @@
   }
 
   function selectActiveTool(toolName, activeBtn) {
-    document.querySelectorAll(".pen-btn, #btn-highlighter, #btn-text-tool, #btn-select, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll("#btn-pen, #btn-highlighter, #btn-text-tool, #btn-select, #btn-move, #btn-eraser, #btn-pan").forEach((b) => b.classList.remove("active"));
     if (activeBtn) activeBtn.classList.add("active");
+    else if (toolName === "pen" && btnPen) btnPen.classList.add("active");
     inkCanvas.classList.toggle("pan-mode", toolName === "pan" || isSpacePressed);
     inkCanvas.classList.toggle("select-mode", toolName === "select");
     inkCanvas.classList.toggle("text-mode", toolName === "text");
     activeTool = toolName;
+    syncColorUI();
     if (toolName !== "select") {
       clearSelection();
       redrawInk();
     } else if (captionEl) {
-      captionEl.textContent = "Select active: click an item (Shift+click for multi) or drag a box around items, then click Group (Ctrl+G) or drag to move.";
+      captionEl.textContent = "Select active: click/drag to select items — click any color to recolor, Group (Ctrl+G), or drag to move.";
     }
     if (toolName === "text" && captionEl) {
-      captionEl.textContent = "Text tool active: click anywhere on the board (or double-click with any tool) and start typing.";
+      captionEl.textContent = "Text tool active: click anywhere on the board (or double-click with any tool) and start typing. Pick a color anytime.";
+    } else if (toolName === "highlighter" && captionEl) {
+      captionEl.textContent = "Mark tool active: highlight text/diagrams using your chosen Mark color.";
     }
   }
 
@@ -2337,7 +2384,7 @@
     inp.style.top = `${Math.max(8, Math.round(sp.y))}px`;
     inp.style.zIndex = "50";
     inp.style.background = "rgba(15, 23, 42, 0.92)";
-    inp.style.color = activeColor || "#f8fafc";
+    inp.style.color = textColor || "#f8fafc";
     inp.style.border = "1px solid #38bdf8";
     inp.style.borderRadius = "6px";
     inp.style.padding = "4px 8px";
@@ -2377,7 +2424,7 @@
           const ex = Math.round(spc.x ?? nums[0] ?? worldPt.x);
           const ey = Math.round(spc.y ?? nums[1] ?? worldPt.y);
           const esz = Math.round(parseFloat(String(spc.size ?? spc.p2 ?? "")) || 18);
-          const editCol = (spc.color ?? (Number.isFinite(parseFloat(String(spc.p2 ?? ""))) ? spc.p3 : "")) || activeColor || "#f8fafc";
+          const editCol = (spc.color ?? (Number.isFinite(parseFloat(String(spc.p2 ?? ""))) ? spc.p3 : "")) || textColor || "#f8fafc";
           const eFont = spc.p4 || curFontTag;
           const nextRaw = `text ${ex},${ey}|${val}|${esz}|${editCol}|${eFont}`;
           curStep.elements[editElemIdx] = nextRaw;
@@ -2403,7 +2450,8 @@
       const { ox, oy, fitScale } = getCanvasFitMetrics(step);
       const modelX = Math.round((worldPt.x - ox) / fitScale);
       const modelY = Math.round((worldPt.y - oy) / fitScale);
-      const rawTxt = `text ${modelX},${modelY}|${val}|18|${activeColor || "#f8fafc"}|${userTextFontStyle}`;
+      const chosenTextCol = String(inp.dataset.pickedColor || textColor || "#f8fafc");
+      const rawTxt = `text ${modelX},${modelY}|${val}|18|${chosenTextCol}|${userTextFontStyle}`;
       step.elements.push(rawTxt);
       if (!Array.isArray(step.userElements)) step.userElements = [];
       step.userElements.push(rawTxt);
@@ -2480,52 +2528,52 @@
     return changed;
   }
 
-  function shiftElementSpec(raw, dx, dy) {
+  function transformElementSpec(raw, dx, dy, overrideColor = "") {
     const spc = parsePrimitiveSpec(raw);
     const gid = spc.groupId || getElemGroupId(raw);
     const k = String(spc.type || spc.kind || "").toLowerCase();
     const nums = spc.nums || [];
-    let shifted = raw;
+    let next = raw;
     if (k === "text" || k === "label") {
       const x = Math.round((spc.x ?? nums[0] ?? 100) + dx);
       const y = Math.round((spc.y ?? nums[1] ?? 100) + dy);
       const content = spc.text ?? spc.content ?? spc.p1 ?? "";
       const rawSz = parseFloat(String(spc.size ?? spc.p2 ?? ""));
       const sz = Math.round(Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16);
-      const col = spc.color ?? (Number.isFinite(rawSz) ? spc.p3 : spc.p2) ?? "#f8fafc";
+      const col = overrideColor || spc.color || (Number.isFinite(rawSz) ? spc.p3 : spc.p2) || "#f8fafc";
       const fontTag = String(spc.fontStyle ?? (Number.isFinite(rawSz) ? spc.p4 : spc.p3) ?? "").trim();
-      shifted = `text ${x},${y}|${content}|${sz}|${col}${fontTag ? `|${fontTag}` : ""}`;
+      next = `text ${x},${y}|${content}|${sz}|${col}${fontTag ? `|${fontTag}` : ""}`;
     } else if (k === "rect" || k === "box") {
       const x = Math.round((spc.x ?? nums[0] ?? 100) + dx);
       const y = Math.round((spc.y ?? nums[1] ?? 100) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 140);
       const h = Math.round(spc.h ?? nums[3] ?? 60);
-      shifted = `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+      next = `rect ${x},${y},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
     } else if (k === "circle") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const r = Math.round(spc.r ?? nums[2] ?? 40);
-      shifted = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+      next = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
     } else if (k === "ellipse") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const rx = Math.round(spc.rx ?? nums[2] ?? 60);
       const ry = Math.round(spc.ry ?? nums[3] ?? 35);
-      shifted = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+      next = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
     } else if (k === "diamond") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const w = Math.round(spc.w ?? nums[2] ?? 120);
       const h = Math.round(spc.h ?? nums[3] ?? 70);
-      shifted = `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+      next = `diamond ${cx},${cy},${w},${h}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
     } else if (k === "line" || k === "arrow") {
       const x1 = Math.round((spc.x1 ?? nums[0] ?? 100) + dx);
       const y1 = Math.round((spc.y1 ?? nums[1] ?? 100) + dy);
       const x2 = Math.round((spc.x2 ?? nums[2] ?? 300) + dx);
       const y2 = Math.round((spc.y2 ?? nums[3] ?? 100) + dy);
-      shifted = k === "arrow"
-        ? `arrow ${x1},${y1},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`
-        : `line ${x1},${y1},${x2},${y2}|${spc.color ?? spc.p1 ?? ""}`;
+      next = k === "arrow"
+        ? `arrow ${x1},${y1},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`
+        : `line ${x1},${y1},${x2},${y2}|${overrideColor || spc.color || spc.p1 || ""}`;
     } else if (k === "curve") {
       const x1 = Math.round((spc.x1 ?? nums[0] ?? 100) + dx);
       const y1 = Math.round((spc.y1 ?? nums[1] ?? 260) + dy);
@@ -2533,7 +2581,7 @@
       const cy = Math.round((spc.cy ?? nums[3] ?? 120) + dy);
       const x2 = Math.round((spc.x2 ?? nums[4] ?? 420) + dx);
       const y2 = Math.round((spc.y2 ?? nums[5] ?? 260) + dy);
-      shifted = `curve ${x1},${y1},${cx},${cy},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+      next = `curve ${x1},${y1},${cx},${cy},${x2},${y2}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
     } else if (k === "poly" || k === "polygon" || k === "polyline") {
       const pts = Array.isArray(spc.points)
         ? spc.points.map((pt) => [Math.round((pt[0] ?? pt.x) + dx), Math.round((pt[1] ?? pt.y) + dy)])
@@ -2543,10 +2591,43 @@
             .filter((p) => p.length >= 2 && Number.isFinite(p[0]) && Number.isFinite(p[1]))
             .map((p) => [Math.round(p[0] + dx), Math.round(p[1] + dy)]);
       if (pts.length >= 2) {
-        shifted = `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${spc.color ?? spc.p2 ?? ""}`;
+        next = `${k} ${pts.map((p) => `${p[0]},${p[1]}`).join(";")}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}`;
       }
     }
-    return gid ? setElemGroupId(shifted, gid) : shifted;
+    return gid ? setElemGroupId(next, gid) : next;
+  }
+
+  function shiftElementSpec(raw, dx, dy) {
+    return transformElementSpec(raw, dx, dy, "");
+  }
+
+  function recolorCurrentSelection(newColor) {
+    if (currentIndex < 0 || !steps[currentIndex]) return false;
+    const total = selectedInkIndices.size + selectedElemIndices.size;
+    if (total === 0) return false;
+    const step = steps[currentIndex];
+    pushUndoSnapshot(step);
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (const idx of selectedInkIndices) {
+      if (inkArr[idx]) inkArr[idx].color = newColor;
+    }
+    if (Array.isArray(step.elements)) {
+      for (const idx of selectedElemIndices) {
+        const oldRaw = step.elements[idx];
+        if (!oldRaw) continue;
+        const nextRaw = transformElementSpec(oldRaw, 0, 0, newColor);
+        step.elements[idx] = nextRaw;
+        if (Array.isArray(step.userElements)) {
+          const ui = step.userElements.indexOf(oldRaw);
+          if (ui >= 0) step.userElements[ui] = nextRaw;
+        }
+      }
+    }
+    syncCurrentStep(step);
+    drawFrame();
+    redrawInk();
+    if (captionEl) captionEl.textContent = `Recolored ${total} selected item(s).`;
+    return true;
   }
 
   inkCanvas.addEventListener("pointerdown", (ev) => {
@@ -2664,7 +2745,7 @@
     pushUndoSnapshot(step);
     const stepId = step.id;
     if (!inkPathsPerStep.has(stepId)) inkPathsPerStep.set(stepId, []);
-    currentInkPath = { tool: activeTool, color: activeColor, createdAt: Date.now(), points: [screenToWorld(sp.x, sp.y)] };
+    currentInkPath = { tool: activeTool, color: getActiveColorForTool(activeTool), createdAt: Date.now(), points: [screenToWorld(sp.x, sp.y)] };
     inkPathsPerStep.get(stepId).push(currentInkPath);
   });
 
@@ -2839,9 +2920,9 @@
         const matched = findElementsInRect(step, rx, ry, rw, rh);
         if (arr[arr.length - 1] === currentInkPath) arr.pop();
         if (matched.length > 0) {
-          for (const m of matched) arr.push(m);
+          for (const m of matched) arr.push({ ...m, color: markColor });
         } else if (rw > 14 || rh > 14) {
-          arr.push({ tool: "highlight_shape", kind: "rect", x: rx, y: ry, w: rw, h: rh, label: "" });
+          arr.push({ tool: "highlight_shape", kind: "rect", x: rx, y: ry, w: rw, h: rh, label: "", color: markColor });
         }
         redrawInk();
         syncHighlightsToServer(step);
@@ -2933,7 +3014,7 @@
       const ms = (v) => Math.max(10, Math.round(v / fitScale));
       const wx = mx(pendingSmartCandidate.minX);
       const wy = my(pendingSmartCandidate.minY);
-      const col = activeColor || "#f8fafc";
+      const col = pendingSmartCandidate.kind === "shape" ? (penColor || "#fbbf24") : (textColor || "#f8fafc");
       if (!Array.isArray(step.elements)) step.elements = [];
       let newElem = "";
       if (pendingSmartCandidate.kind === "shape") {
@@ -2981,12 +3062,48 @@
     }
   });
 
+  function applyPickedColor(col) {
+    if (!col) return;
+    if (activeTextEditor) {
+      textColor = col;
+      activeTextEditor.style.color = col;
+      activeTextEditor.dataset.pickedColor = col;
+      syncColorUI();
+      return;
+    }
+    if (activeTool === "select" && selectedInkIndices.size + selectedElemIndices.size > 0) {
+      recolorCurrentSelection(col);
+      penColor = col;
+      syncColorUI();
+      return;
+    }
+    if (activeTool === "highlighter") {
+      markColor = col;
+    } else if (activeTool === "text") {
+      textColor = col;
+    } else {
+      penColor = col;
+      if (activeTool !== "pen") selectActiveTool("pen", btnPen);
+    }
+    syncColorUI();
+  }
+
+  if (btnPen) {
+    btnPen.addEventListener("click", () => selectActiveTool("pen", btnPen));
+  }
+
   document.querySelectorAll(".pen-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      activeColor = btn.dataset.color || "#fbbf24";
-      selectActiveTool("pen", btn);
+    btn.addEventListener("mousedown", (ev) => {
+      if (activeTextEditor) ev.preventDefault();
     });
+    btn.addEventListener("click", () => applyPickedColor(btn.dataset.color || "#fbbf24"));
   });
+
+  if (customColorPicker) {
+    customColorPicker.addEventListener("input", () => applyPickedColor(customColorPicker.value));
+    customColorPicker.addEventListener("change", () => applyPickedColor(customColorPicker.value));
+  }
+  syncColorUI();
 
   if (btnHighlighter) {
     btnHighlighter.addEventListener("click", () => selectActiveTool("highlighter", btnHighlighter));
@@ -3050,7 +3167,7 @@
               ? `text ${m.x},${m.y}|${ln}|${m.sz}|${m.col}|${m.fontTag}`
               : `text ${m.x},${m.y}|${ln}|${m.sz}|${m.col}`;
           }
-          const item = `text 60,${appendY}|${ln}|${defaultSz}|${activeColor || "#f8fafc"}`;
+          const item = `text 60,${appendY}|${ln}|${defaultSz}|${textColor || "#f8fafc"}`;
           appendY += Math.round(defaultSz * 2.1);
           return item;
         });
@@ -3324,6 +3441,14 @@
     const next = document.body.dataset.boardTheme === "paper" ? "chalk" : "paper";
     document.body.dataset.boardTheme = next;
     btnTheme.textContent = next === "paper" ? "🌙 Chalk" : "☀ Paper";
+    if (next === "paper") {
+      if (textColor.toLowerCase() === "#f8fafc") textColor = "#0f172a";
+      if (penColor.toLowerCase() === "#f8fafc") penColor = "#0f172a";
+    } else {
+      if (textColor.toLowerCase() === "#0f172a") textColor = "#f8fafc";
+      if (penColor.toLowerCase() === "#0f172a") penColor = "#f8fafc";
+    }
+    syncColorUI();
     drawFrame();
     redrawInk();
   });

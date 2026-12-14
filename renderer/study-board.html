@@ -25,13 +25,22 @@
       </div>
 
       <div class="tool-group" role="group" aria-label="Drawing pen tools">
-        <button type="button" class="pen-btn active" data-tool="pen" data-color="#fbbf24" title="Gold Chalk"><span class="swatch" style="background:#fbbf24"></span></button>
-        <button type="button" class="pen-btn" data-tool="pen" data-color="#38bdf8" title="Cyan Chalk"><span class="swatch" style="background:#38bdf8"></span></button>
-        <button type="button" class="pen-btn" data-tool="pen" data-color="#fb7185" title="Coral Chalk"><span class="swatch" style="background:#fb7185"></span></button>
-        <button type="button" class="pen-btn" data-tool="pen" data-color="#f8fafc" title="White Chalk"><span class="swatch" style="background:#f8fafc"></span></button>
-        <button type="button" class="icon-btn" id="btn-highlighter" data-tool="highlighter" title="Highlight object/text for Meera">🖍 Highlight</button>
-        <button type="button" class="icon-btn" id="btn-text-tool" data-tool="text" title="Click or double-click anywhere on board to type inline">T Text</button>
-        <button type="button" class="icon-btn" id="btn-select" data-tool="select" title="Marquee select multiple shapes/text to group or move">⬚ Select</button>
+        <button type="button" class="icon-btn active" id="btn-pen" data-tool="pen" title="Pen / Chalk">✏ Pen <span class="tool-dot" id="dot-pen" style="background:#fbbf24"></span></button>
+        <button type="button" class="icon-btn" id="btn-highlighter" data-tool="highlighter" title="Highlight object/text for Meera">🖍 Mark <span class="tool-dot" id="dot-mark" style="background:#fde047"></span></button>
+        <button type="button" class="icon-btn" id="btn-text-tool" data-tool="text" title="Click or double-click anywhere on board to type inline">T Text <span class="tool-dot" id="dot-text" style="background:#f8fafc"></span></button>
+        <div class="color-palette" role="group" aria-label="Tool colors">
+          <button type="button" class="pen-btn active" data-color="#fbbf24" title="Gold / Amber"><span class="swatch" style="background:#fbbf24"></span></button>
+          <button type="button" class="pen-btn" data-color="#38bdf8" title="Cyan / Sky"><span class="swatch" style="background:#38bdf8"></span></button>
+          <button type="button" class="pen-btn" data-color="#fb7185" title="Coral / Pink"><span class="swatch" style="background:#fb7185"></span></button>
+          <button type="button" class="pen-btn" data-color="#34d399" title="Green / Mint"><span class="swatch" style="background:#34d399"></span></button>
+          <button type="button" class="pen-btn" data-color="#a78bfa" title="Violet"><span class="swatch" style="background:#a78bfa"></span></button>
+          <button type="button" class="pen-btn" data-color="#f8fafc" title="White"><span class="swatch" style="background:#f8fafc"></span></button>
+          <button type="button" class="pen-btn" data-color="#0f172a" title="Black Ink"><span class="swatch" style="background:#0f172a"></span></button>
+          <label class="color-picker-wrap" title="Pick custom color for Pen, Text, Mark, or Selected items">
+            <input type="color" id="custom-color-picker" value="#fbbf24" aria-label="Custom tool color" />
+          </label>
+        </div>
+        <button type="button" class="icon-btn" id="btn-select" data-tool="select" title="Marquee select multiple shapes/text to group, recolor, or move">⬚ Select</button>
         <button type="button" class="icon-btn" id="btn-group" title="Group selected items (Ctrl+G)">⊞ Group</button>
         <button type="button" class="icon-btn" id="btn-ungroup" title="Ungroup selected items (Ctrl+Shift+G)">⊟ Ungroup</button>
         <button type="button" class="icon-btn" id="btn-move" data-tool="move" title="Drag & move any text, shape, or group">✥ Move</button>
