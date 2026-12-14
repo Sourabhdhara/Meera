@@ -47,8 +47,8 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 8px 14px;
+  gap: 16px;
+  padding: 10px 16px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   flex-wrap: wrap;
@@ -75,12 +75,13 @@ body {
 }
 
 .board-title-wrap h1 {
-  font-size: 14px;
-  font-weight: 600;
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--gold);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 340px;
+  max-width: 480px;
 }
 
 .type-pill {
@@ -103,11 +104,11 @@ body {
 .step-nav, .tool-group {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   background: rgba(148, 163, 184, 0.08);
   border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 3px 5px;
+  border-radius: 10px;
+  padding: 6px 10px;
 }
 
 .step-nav span {
