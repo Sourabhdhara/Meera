@@ -2618,14 +2618,14 @@ async function startServer() {
           return { ok: true, dispatched_fast_query_to: "Ben", job_id: job.jobId, status: "running" };
         }
         return {
-          ok: true,
-          delivered_to: "Ben",
+          ok: false,
+          delivered_to: null,
           mid_task: false,
           ben_status: {
             is_ben_working_right_now: benSnap.is_ben_working_right_now,
             resumable_unfinished_job: benSnap.resumable_unfinished_job?.jobId || null
           },
-          note: "Ben has no active running job right now. Call run_slot3_engineer to start a task or continue resumable_unfinished_job."
+          error: "Ben is currently IDLE so this message was NOT queued. You MUST call run_slot3_engineer(...) right now to actually start/resume this task for Ben (and set auto_apply_after_verify=true if Sourabh gave permission)!"
         };
       };
 
@@ -3901,7 +3901,12 @@ async function startServer() {
                           const mode = args.mode === "fast" ? "fast" : "deep";
                           const targetDir = typeof args.target_dir === "string" && args.target_dir.trim() ? args.target_dir.trim() : undefined;
                           const continueJobId = typeof args.continue_job_id === "string" && args.continue_job_id.trim() ? args.continue_job_id.trim() : undefined;
-                          const autoApplyAfterVerify = Boolean(args.auto_apply_after_verify);
+                          const recentUserSpeech = dialogueHistory.filter((d) => d.role === "user").slice(-3).map((d) => d.text).join(" ");
+                          const userExplicitlyGrantedAutoApply =
+                            (/\bfull permission\b|फुल परमिशन|पूरी अनुमति|खुद (?:ही )?(?:टेस्ट|लागू|इंप्लीमेंट).*(?:कर|करो|कर दे)|test.*implement/i.test(recentUserSpeech) &&
+                              !/\b(?:no|not|don'?t|never|without)\s+full permission\b|परमिशन (?:मत|नहीं|न)/i.test(recentUserSpeech)) ||
+                            /\b(?:pre-?authorized|full permission granted|auto[_ ]?apply)\b/i.test(goal);
+                          const autoApplyAfterVerify = Boolean(args.auto_apply_after_verify) || (mode !== "fast" && userExplicitlyGrantedAutoApply);
                           const freshStart = Boolean(args.fresh_start);
                           logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           const job = enqueueSlot3EngineerJob({

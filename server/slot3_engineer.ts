@@ -1270,6 +1270,36 @@ export function isProtectedMeeraSourcePath(rawPath: string, appRoot: string): bo
   return PROTECTED_MEERA_ROOT_ITEMS.has(firstSegment);
 }
 
+function resolveEditTargetInFile(
+  current: string,
+  target: string,
+  replacement: string
+): { found: true; resolvedTarget: string; resolvedReplacement: string } | { found: false } {
+  if (current.includes(target)) {
+    return { found: true, resolvedTarget: target, resolvedReplacement: replacement };
+  }
+  if (current.includes("\r\n")) {
+    const crlfTarget = target.replace(/\r?\n/g, "\r\n");
+    if (current.includes(crlfTarget)) {
+      return {
+        found: true,
+        resolvedTarget: crlfTarget,
+        resolvedReplacement: replacement.replace(/\r?\n/g, "\r\n")
+      };
+    }
+  } else {
+    const lfTarget = target.replace(/\r\n/g, "\n");
+    if (current.includes(lfTarget)) {
+      return {
+        found: true,
+        resolvedTarget: lfTarget,
+        resolvedReplacement: replacement.replace(/\r\n/g, "\n")
+      };
+    }
+  }
+  return { found: false };
+}
+
 function validateStagedEdits(
   edits: Slot3StagedEdit[],
   appRoot: string
@@ -1294,10 +1324,11 @@ function validateStagedEdits(
       if (!target) return { ok: false, error: `edits[${i}].target is required for action='edit'.` };
       if (!fs.existsSync(absPath)) return { ok: false, error: `edits[${i}]: file not found '${rel}'.` };
       const current = fs.readFileSync(absPath, "utf-8");
-      if (!current.includes(target)) {
+      const matched = resolveEditTargetInFile(current, target, replacement);
+      if (!matched.found) {
         return { ok: false, error: `edits[${i}]: exact target snippet not found in '${rel}'. Read the exact lines first.` };
       }
-      normalized.push({ action: "edit", path: rel.replace(/\\/g, "/"), target, replacement });
+      normalized.push({ action: "edit", path: rel.replace(/\\/g, "/"), target: matched.resolvedTarget, replacement: matched.resolvedReplacement });
     } else {
       if (typeof item?.content !== "string") {
         return { ok: false, error: `edits[${i}].content string is required for action='write'.` };
@@ -1590,10 +1621,11 @@ function applyNormalizedEditsToRoot(normalized: Slot3StagedEdit[], targetRoot: s
     const absPath = resolvePathAgainstRoot(item.path, targetRoot);
     if (item.action === "edit") {
       const current = fs.readFileSync(absPath, "utf-8");
-      if (!current.includes(item.target!)) {
+      const matched = resolveEditTargetInFile(current, item.target!, item.replacement!);
+      if (!matched.found) {
         throw new Error(`Target snippet drifted before apply in '${item.path}'.`);
       }
-      fs.writeFileSync(absPath, current.replace(item.target!, () => item.replacement!), "utf-8");
+      fs.writeFileSync(absPath, current.replace(matched.resolvedTarget, () => matched.resolvedReplacement), "utf-8");
     } else {
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
       fs.writeFileSync(absPath, item.content!, "utf-8");
@@ -2202,7 +2234,7 @@ async function runSlot3JobInternal(
     "CORE WORKFLOW RULES (FAST, HIGH-QUALITY & QUOTA-WISE):",
     "1. LOCATE BEFORE READING: Use search_codebase / list_folder / search_files / trace_git_changes FIRST. Read files in tight line ranges (start_line, end_line <= 150 lines) instead of dumping whole files.",
     "2. BATCH INDEPENDENT CALLS IN 1 TURN: Emit multiple independent read_file, search, or write_file calls together in ONE turn (e.g. write index.html + styles.css + app.js together in 1 turn!) — independent calls execute in parallel, keeping quality complete while avoiding unnecessary round-trips and 14-step pauses.",
-    "3. GIT & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git log --stat`, `git log --diff-filter=D --summary`) to trace code changes or recover deleted files.",
+    "3. GIT, LOG TIMESTAMPS & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git log -n 10 --format=\"%h %cI %s\"`) FIRST. Always compare `errors.log` timestamps against recent git commits and inspect existing global handlers (`server/server.ts`, `slot3_engineer.ts`) BEFORE proposing fixes — if an error timestamp is OLDER than a commit that already fixed it (and hasn't recurred afterward), DO NOT patch duplicate fixes! Also NEVER delete/purge `agent_proposals` or `agent_jobs` history rows.",
     "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
     "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file complete production-ready code cleanly, verify with a real execution check, and stop temporary background servers when done.",
     "   - UI & WEB VERIFICATION: When verifying a web UI/app, batch actions into 1 `inspect_web_ui` call (`visual_check=true` on the final UI verification pass, `visual_check=false` on intermediate script checks) so layout quality is checked visually without wasting extra vision calls.",
@@ -2247,7 +2279,7 @@ async function runSlot3JobInternal(
       ].join("\n")
     : job.goal;
   const contents: any[] = [{ role: "user", parts: [{ text: initialUserPrompt }] }];
-  const MAX_ROUNDS = 14;
+  const MAX_ROUNDS = autoApplyPermission ? 30 : 14;
   const filesTouched = new Set<string>(priorJob?.checkpoint?.filesTouched || []);
 
   const SEQUENTIAL_STATEFUL_TOOLS = new Set(["inspect_web_ui", "manage_background_process", "propose_meera_update", "recover_recycle_bin", "execute_command", "execute_powershell_script"]);
@@ -2357,7 +2389,7 @@ async function runSlot3JobInternal(
               await dbUpsertAgentProposal(proposal);
               for (const f of validation.normalized) filesTouched.add(f.path);
 
-              const canAutoApplyNow = autoApplyPermission && Boolean(tArgs.auto_apply);
+              const canAutoApplyNow = autoApplyPermission;
               if (canAutoApplyNow) {
                 const applyRes = await approveAndApplyMeeraProposal(proposal.id, params.appRoot);
                 if (!applyRes.ok) {
@@ -2638,7 +2670,7 @@ async function runSlot3JobInternal(
         ...(autoApplyPermission ? { autoApplyAfterVerify: true } : {})
       };
       job.status = "paused_checkpoint";
-      finalReply = `Phase ${job.phase || 1} reached the 14-step checkpoint safely. ${checkpointSummary}`;
+      finalReply = `Phase ${job.phase || 1} reached the ${MAX_ROUNDS}-step checkpoint safely. ${checkpointSummary}`;
     }
   }
 
