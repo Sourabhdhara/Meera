@@ -40,13 +40,30 @@ export class FileEngine {
       if (typeof startLine === "number" || typeof endLine === "number") {
         const s = Math.max(1, startLine || 1) - 1;
         const e = Math.min(totalLines, endLine || totalLines);
-        const selected = lines.slice(s, e).map((line, idx) => `${s + idx + 1}: ${line}`).join("\n");
+        const cap = Math.max(maxChars || 15000, endLine ? 24000 : 18000);
+        const outLines: string[] = [];
+        let charCount = 0;
+        let lastIncludedLine = s;
+        let rangeTruncated = false;
+        for (let idx = s; idx < e; idx++) {
+          const numbered = `${idx + 1}: ${lines[idx]}`;
+          if (charCount + numbered.length + 1 > cap && outLines.length > 0) {
+            rangeTruncated = true;
+            break;
+          }
+          outLines.push(numbered);
+          charCount += numbered.length + 1;
+          lastIncludedLine = idx + 1;
+        }
+        const content = rangeTruncated
+          ? `${outLines.join("\n")}\n\n[Truncated at line ${lastIncludedLine} of ${totalLines} (${cap} chars limit). Call read_file with start_line=${lastIncludedLine + 1}, end_line=${Math.min(totalLines, lastIncludedLine + 150)} to continue.]`
+          : outLines.join("\n");
         return {
           ok: true,
           path: p,
           totalLines,
-          truncated: false,
-          content: selected
+          truncated: rangeTruncated,
+          content
         };
       }
 

@@ -194,8 +194,12 @@ class MemoryClusterIndex {
 const memoryClusterIndex = new MemoryClusterIndex();
 
 function resolveMemoryPoolKeys(fallbackKey?: string): string[] {
-  const pool = getGeminiKeyPool()?.keys || [];
-  const merged = new Set<string>(pool.filter(Boolean));
+  const pool = getGeminiKeyPool();
+  const reserve = (pool?.reserveKeys || []).map((k) => String(k || "").trim()).filter(Boolean);
+  // Keep Slot 1 (Meera) & Slot 2 (Qwen) isolated whenever the 10-key reserve pool exists;
+  // consolidation/embeddings rotate strictly across the remaining reserve keys via keyMultiplexer.
+  if (reserve.length > 0) return reserve;
+  const merged = new Set<string>((pool?.keys || []).filter(Boolean));
   const cleanFallback = String(fallbackKey || "").trim();
   if (cleanFallback) merged.add(cleanFallback);
   return Array.from(merged);
@@ -829,6 +833,7 @@ export async function callGeminiWithFallback(
     const orderedKeys = poolKeys.length > 0
       ? keyMultiplexer.rankCandidates(poolKeys, m, holderId, true)
       : [];
+    if (poolKeys.length > 0 && orderedKeys.length === 0) continue;
     const attemptKeys = orderedKeys.length > 0 ? orderedKeys : ["__default_ai__"];
     for (const k of attemptKeys) {
       const release = k !== "__default_ai__" ? keyMultiplexer.acquireSpecificLease(holderId, k) : () => { };

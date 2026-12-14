@@ -191,7 +191,7 @@ export type GeminiApiErrorKind = "rpd_quota" | "rpm_quota" | "transient" | "auth
 
 export function classifyGeminiApiError(err: any): GeminiApiErrorKind {
   const msg = String(err?.message || err || "");
-  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily/i.test(msg)) return "rpd_quota";
+  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily|per\s+day/i.test(msg)) return "rpd_quota";
   if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|PerMinute/i.test(msg)) return "rpm_quota";
   if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
   if (/404|not found|is not supported/i.test(msg)) return "model_not_found";
@@ -202,7 +202,7 @@ export function classifyGeminiApiError(err: any): GeminiApiErrorKind {
 }
 
 export function getGeminiErrorCooldownMs(kind: GeminiApiErrorKind): number {
-  if (kind === "rpd_quota" || kind === "auth") return 30 * 60 * 1000;
+  if (kind === "rpd_quota" || kind === "auth" || kind === "model_not_found") return 30 * 60 * 1000;
   if (kind === "rpm_quota") return 65 * 1000;
   if (kind === "transient") return 15 * 1000;
   return 0;
@@ -216,6 +216,7 @@ interface MultiplexKeyState {
   dayWindowId: string; // YYYY-MM-DD in Pacific Time (Gemini RPD reset zone)
   authCooldownUntil: number;
   modelCooldowns: Map<string, number>;
+  modelCooldownKinds: Map<string, GeminiApiErrorKind>;
 }
 
 const getGeminiPacificDayId = (nowMs = Date.now()): string => {
@@ -251,7 +252,8 @@ class GeminiKeyMultiplexer {
         dayCount: 0,
         dayWindowId: todayId,
         authCooldownUntil: 0,
-        modelCooldowns: new Map<string, number>()
+        modelCooldowns: new Map<string, number>(),
+        modelCooldownKinds: new Map<string, GeminiApiErrorKind>()
       };
       this.states.set(id, st);
     } else if (st.dayWindowId !== todayId) {
@@ -412,20 +414,62 @@ class GeminiKeyMultiplexer {
     if (clean && cooldownMs > 0) {
       const st = this.getState(clean);
       const until = Date.now() + cooldownMs;
-      if (kind === "auth" || kind === "rpd_quota" || !model) {
+      // Only global auth errors (or calls without a model name) poison the entire key across all models.
+      // Per-model RPD/RPM exhaustion stays isolated to that specific model so other models keep running.
+      if (kind === "auth" || !model) {
         st.authCooldownUntil = Math.max(st.authCooldownUntil, until);
       }
       if (model) {
         st.modelCooldowns.set(model, Math.max(st.modelCooldowns.get(model) || 0, until));
+        st.modelCooldownKinds.set(model, kind);
       }
     }
     return { kind, cooldownMs };
+  }
+
+  /**
+   * Returns the minimum wait (ms) before a temporarily rate-limited/transient key+model becomes eligible,
+   * ignoring hard auth / RPD / model_not_found blocks.
+   */
+  getShortestSoftRetryDelayMs(candidateKeys: string[], models: string[], now = Date.now()): number | null {
+    const uniqueKeys = parseRawApiKeyList(candidateKeys);
+    let minWait = Infinity;
+    for (const key of uniqueKeys) {
+      const st = this.getState(key, now);
+      if (st.authCooldownUntil > now) continue;
+      for (const m of models) {
+        const until = st.modelCooldowns.get(m) || 0;
+        const kind = st.modelCooldownKinds.get(m);
+        if (until <= now) return 0;
+        if (kind === "rpm_quota" || kind === "transient") {
+          const remaining = until - now;
+          if (remaining < minWait) minWait = remaining;
+        }
+      }
+    }
+    if (minWait === Infinity) return null;
+    return Math.max(1000, minWait);
+  }
+
+  /**
+   * Clears only short-lived soft cooldowns (RPM / transient), preserving RPD, auth, and model_not_found blocks.
+   */
+  clearSoftCooldowns(): void {
+    for (const st of this.states.values()) {
+      for (const [m, kind] of Array.from(st.modelCooldownKinds.entries())) {
+        if (kind === "rpm_quota" || kind === "transient") {
+          st.modelCooldowns.delete(m);
+          st.modelCooldownKinds.delete(m);
+        }
+      }
+    }
   }
 
   clearAllCooldowns(): void {
     for (const st of this.states.values()) {
       st.authCooldownUntil = 0;
       st.modelCooldowns.clear();
+      st.modelCooldownKinds.clear();
     }
   }
 

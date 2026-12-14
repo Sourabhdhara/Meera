@@ -111,6 +111,8 @@ export interface BenFailoverContext {
   apiKeys: string[];
   baseSlotNumber?: number;
   activeKeyIndex?: number;
+  shouldAbort?: () => boolean;
+  sleepFn?: (ms: number) => Promise<void>;
   logTrace?: (event: string, data?: Record<string, any>) => void;
   generateFn?: (apiKey: string, model: string, contents: any[], systemInstruction?: string, tools?: any[]) => Promise<any>;
 }
@@ -129,7 +131,7 @@ function getBenAiClient(apiKey: string): GoogleGenAI {
   return client;
 }
 
-async function callBenGeminiWithFailover(params: {
+export async function callBenGeminiWithFailover(params: {
   ctx: BenFailoverContext;
   models: string[];
   contents: any[];
@@ -142,11 +144,29 @@ async function callBenGeminiWithFailover(params: {
   const baseSlot = Number(params.ctx.baseSlotNumber) || 3;
   let lastErr: any = null;
 
+  const sleepWithAbort = async (totalMs: number): Promise<boolean> => {
+    if (totalMs <= 0) return Boolean(params.ctx.shouldAbort?.());
+    if (params.ctx.sleepFn) {
+      await params.ctx.sleepFn(totalMs);
+      return Boolean(params.ctx.shouldAbort?.());
+    }
+    let remaining = totalMs;
+    while (remaining > 0) {
+      if (params.ctx.shouldAbort?.()) return true;
+      const chunk = Math.min(1000, remaining);
+      await new Promise((r) => setTimeout(r, chunk));
+      remaining -= chunk;
+    }
+    return Boolean(params.ctx.shouldAbort?.());
+  };
+
   const tryLoop = async (respectCooldowns: boolean) => {
     for (const model of params.models) {
+      if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
       let modelUnavailableEverywhere = false;
       const orderedKeys = keyMultiplexer.rankCandidates(keys, model, "brain3:ben", respectCooldowns);
       for (const key of orderedKeys) {
+        if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
         const keyIdx = keys.indexOf(key);
         const mask = maskApiKey(key);
         const slotNum = baseSlot + Math.max(0, keyIdx);
@@ -217,10 +237,26 @@ async function callBenGeminiWithFailover(params: {
   const firstAttempt = await tryLoop(true);
   if (firstAttempt) return firstAttempt;
 
-  if (keyMultiplexer.hasCooldowns()) {
-    keyMultiplexer.clearAllCooldowns();
-    const retryAttempt = await tryLoop(false);
+  // When keys/models hit temporary RPM/TPM/503 limits, wait out the cooldown window cleanly
+  // instead of wiping RPD cooldowns or crashing the job immediately.
+  for (let pass = 0; pass < 2; pass++) {
+    if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
+    const softWaitMs = keyMultiplexer.getShortestSoftRetryDelayMs(keys, params.models);
+    if (softWaitMs === null) break;
+    const waitMs = softWaitMs === 0 ? 1500 : Math.min(Math.max(softWaitMs + 1200, 12_000), 68_000);
+    params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec: Math.round(waitMs / 1000) });
+    console.warn(`[Ben Failover] All active keys hit temporary rate limit; waiting ${Math.round(waitMs / 1000)}s (pass ${pass + 1}/2) before resuming...`);
+    const aborted = await sleepWithAbort(waitMs);
+    if (aborted) throw new Error("Ben job cancelled.");
+    const retryAttempt = await tryLoop(true);
     if (retryAttempt) return retryAttempt;
+  }
+
+  // Final pass clearing ONLY soft (RPM/transient) cooldowns — never wiping RPD or auth blocks.
+  if (keyMultiplexer.getShortestSoftRetryDelayMs(keys, params.models) !== null) {
+    keyMultiplexer.clearSoftCooldowns();
+    const finalAttempt = await tryLoop(true);
+    if (finalAttempt) return finalAttempt;
   }
 
   throw lastErr || new Error("All Ben reserve keys and Gemini models failed.");
@@ -2261,6 +2297,7 @@ async function runSlot3JobInternal(
   const failoverCtx: BenFailoverContext = {
     apiKeys: keyPoolList,
     baseSlotNumber: params.baseSlotNumber || 3,
+    shouldAbort: () => cancelledJobIds.has(job.jobId) || job.status === "cancelled",
     logTrace: params.logTrace
   };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
@@ -2525,6 +2562,20 @@ async function runSlot3JobInternal(
     } catch (toolErr: any) {
       output = { ok: false, error: toolErr?.message || String(toolErr) };
     }
+
+    // Safety cap on oversized tool outputs to prevent single-turn TPM spikes in Gemini contents[].
+    try {
+      const serialized = JSON.stringify(output);
+      if (serialized && serialized.length > 26000) {
+        if (output && typeof output === "object" && typeof output.result === "string" && output.result.length > 22000) {
+          output = { ...output, result: output.result.slice(0, 22000) + "\n...[output truncated for TPM safety]", truncated: true };
+        } else if (output && typeof output === "object" && Array.isArray(output.matches) && output.matches.length > 25) {
+          output = { ...output, matches: output.matches.slice(0, 25), truncated: true };
+        } else {
+          output = { ok: output?.ok ?? true, truncated: true, preview: serialized.slice(0, 22000) };
+        }
+      }
+    } catch {}
 
     return {
       functionResponse: {
