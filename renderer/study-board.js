@@ -1463,7 +1463,7 @@
         const lineH = Math.round(sz * 1.35);
         const maxWrapW = (layout.leftColMaxW && isProse && rawX <= 140 && (Number(spec.y ?? nums[1] ?? 100)) > 68)
           ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
-          : Math.max(220 * fitScale, (ox + worldW * fitScale) - x - 24 * fitScale);
+          : Math.max(220 * fitScale, (isUserPlaced ? W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
         const lines = wrapLines(ctx, content, maxWrapW);
         lines.forEach((ln, li) => {
           ctx.fillText(ln, x, y + li * lineH);
@@ -2353,13 +2353,17 @@
 
   function openBoardTextInput(sp) {
     if (activeTextEditor) {
-      try { activeTextEditor.remove(); } catch {}
+      try {
+        if (typeof activeTextEditor._commit === "function") activeTextEditor._commit();
+        else activeTextEditor.remove();
+      } catch {}
       activeTextEditor = null;
     }
     const worldPt = screenToWorld(sp.x, sp.y);
     const curStep = currentIndex >= 0 ? steps[currentIndex] : null;
     let editElemIdx = -1;
     let initialText = "";
+    let initialColor = textColor || "#f8fafc";
     if (curStep && Array.isArray(curStep.elements)) {
       const boxes = getSceneElementBoxes(curStep);
       const hit = boxes.find((b) => typeof b.elemIdx === "number" && b.label && worldPt.x >= b.minX && worldPt.x <= b.maxX && worldPt.y >= b.minY && worldPt.y <= b.maxY);
@@ -2369,37 +2373,77 @@
         if (k === "text" || k === "label") {
           editElemIdx = hit.elemIdx;
           initialText = hit.label;
+          const parsedSz = parseFloat(String(spc.size ?? spc.p2 ?? ""));
+          const existingCol = spc.color ?? (Number.isFinite(parsedSz) ? spc.p3 : spc.p2);
+          if (existingCol) initialColor = existingCol;
         }
       }
     }
-    const inp = document.createElement("input");
-    inp.type = "text";
+    const inp = document.createElement("textarea");
+    inp.rows = 1;
+    inp.wrap = "soft";
+    inp.spellcheck = false;
     inp.value = initialText;
-    inp.placeholder = "Type here & press Enter...";
+    inp.placeholder = "Type on board...";
     const fam = userTextFontStyle === "serif"
       ? "'Times New Roman', Georgia, serif"
       : "'Segoe Print', 'Comic Sans MS', cursive, sans-serif";
+    const fontSz = Math.max(16, Math.round(notesFontPx * camZoom));
+    const paneW = canvasPaneEl ? canvasPaneEl.clientWidth : 900;
+    const leftPx = Math.max(8, Math.min(Math.max(8, paneW - 220), Math.round(sp.x)));
+    const topPx = Math.max(8, Math.round(sp.y));
+    const maxAvailW = Math.max(220, paneW - leftPx - 18);
+    const isPaper = document.body.dataset.boardTheme === "paper";
     inp.style.position = "absolute";
-    inp.style.left = `${Math.max(8, Math.round(sp.x))}px`;
-    inp.style.top = `${Math.max(8, Math.round(sp.y))}px`;
+    inp.style.left = `${leftPx}px`;
+    inp.style.top = `${topPx}px`;
     inp.style.zIndex = "50";
-    inp.style.background = "rgba(15, 23, 42, 0.92)";
-    inp.style.color = textColor || "#f8fafc";
-    inp.style.border = "1px solid #38bdf8";
+    inp.style.background = isPaper ? "rgba(255, 255, 255, 0.72)" : "rgba(15, 23, 42, 0.42)";
+    inp.style.color = initialColor;
+    inp.style.border = "1px dashed rgba(56, 189, 248, 0.55)";
     inp.style.borderRadius = "6px";
-    inp.style.padding = "4px 8px";
-    inp.style.font = `600 ${Math.max(16, notesFontPx)}px ${fam}`;
-    inp.style.minWidth = "220px";
+    inp.style.padding = "2px 6px";
+    inp.style.font = `600 ${fontSz}px/1.35 ${fam}`;
+    inp.style.width = `${Math.min(maxAvailW, 240)}px`;
+    inp.style.minHeight = `${Math.round(fontSz * 1.45) + 6}px`;
+    inp.style.resize = "none";
+    inp.style.overflow = "hidden";
+    inp.style.whiteSpace = "pre-wrap";
+    inp.style.wordBreak = "break-word";
     inp.style.outline = "none";
+    inp.style.userSelect = "text";
+
+    const resizeEditor = () => {
+      try {
+        ctx.save();
+        ctx.font = `600 ${fontSz}px ${fam}`;
+        const lines = (inp.value || inp.placeholder).split(/\r?\n/);
+        let widest = 180;
+        for (const ln of lines) {
+          widest = Math.max(widest, ctx.measureText(ln).width + 32);
+        }
+        ctx.restore();
+        const nextW = Math.min(maxAvailW, Math.max(200, Math.ceil(widest)));
+        inp.style.width = `${nextW}px`;
+        inp.style.height = "auto";
+        inp.style.height = `${Math.max(Math.round(fontSz * 1.45) + 6, inp.scrollHeight)}px`;
+      } catch {}
+    };
+
     const openedAt = Date.now();
     canvasPaneEl.appendChild(inp);
     activeTextEditor = inp;
+    resizeEditor();
+    if (captionEl) {
+      captionEl.textContent = "Typing directly on board: Enter = next line • Ctrl+Enter or click outside when done.";
+    }
     requestAnimationFrame(() => {
       setTimeout(() => {
         try {
           if (document.body.contains(inp)) {
             inp.focus();
             if (initialText) inp.select();
+            resizeEditor();
           }
         } catch {}
       }, 10);
@@ -2410,12 +2454,13 @@
     const commit = () => {
       if (committed) return;
       committed = true;
-      const val = inp.value.trim();
+      const val = inp.value.replace(/\r/g, "").trim();
       try { inp.remove(); } catch {}
       if (activeTextEditor === inp) activeTextEditor = null;
       if (editElemIdx >= 0 && curStep) {
         pushUndoSnapshot(curStep);
         const oldRaw = curStep.elements[editElemIdx];
+        const oldGid = getElemGroupId(oldRaw);
         if (!val) {
           curStep.elements.splice(editElemIdx, 1);
         } else {
@@ -2423,10 +2468,12 @@
           const nums = spc.nums || [];
           const ex = Math.round(spc.x ?? nums[0] ?? worldPt.x);
           const ey = Math.round(spc.y ?? nums[1] ?? worldPt.y);
-          const esz = Math.round(parseFloat(String(spc.size ?? spc.p2 ?? "")) || 18);
-          const editCol = (spc.color ?? (Number.isFinite(parseFloat(String(spc.p2 ?? ""))) ? spc.p3 : "")) || textColor || "#f8fafc";
+          const parsedSz = parseFloat(String(spc.size ?? spc.p2 ?? ""));
+          const esz = Math.round(Number.isFinite(parsedSz) && parsedSz > 0 ? parsedSz : 18);
+          const editCol = String(inp.dataset.pickedColor || spc.color || (Number.isFinite(parsedSz) ? spc.p3 : "") || textColor || "#f8fafc");
           const eFont = spc.p4 || curFontTag;
-          const nextRaw = `text ${ex},${ey}|${val}|${esz}|${editCol}|${eFont}`;
+          const rebuilt = `text ${ex},${ey}|${val}|${esz}|${editCol}|${eFont}`;
+          const nextRaw = oldGid ? setElemGroupId(rebuilt, oldGid) : rebuilt;
           curStep.elements[editElemIdx] = nextRaw;
           if (Array.isArray(curStep.userElements)) {
             const ui = curStep.userElements.indexOf(oldRaw);
@@ -2459,9 +2506,19 @@
       drawFrame();
       redrawInk();
     };
+    inp._commit = commit;
+    inp.addEventListener("input", resizeEditor);
     inp.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") { ev.preventDefault(); commit(); }
-      if (ev.key === "Escape") { committed = true; try { inp.remove(); } catch {} activeTextEditor = null; }
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") {
+        ev.preventDefault();
+        commit();
+      } else if (ev.key === "Escape") {
+        committed = true;
+        try { inp.remove(); } catch {}
+        activeTextEditor = null;
+      } else if (ev.key === "Enter") {
+        setTimeout(resizeEditor, 0);
+      }
     });
     inp.addEventListener("blur", () => {
       if (Date.now() - openedAt < 180) {
@@ -3483,9 +3540,14 @@
         }
         const maxW = (layout.leftColMaxW && isProse && rawX <= 140 && rawY > 68)
           ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
-          : Math.max(220 * fitScale, (ox + worldW * fitScale) - x - 24 * fitScale);
-        const estW = Math.max(80, content.length * sz * 0.58);
-        const estLines = Math.max(1, Math.ceil(estW / maxW));
+          : Math.max(220 * fitScale, (isUserPlaced ? layout.W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
+        const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
+        ctx.save();
+        ctx.font = `600 ${sz}px ${elemFont}`;
+        const wrapped = wrapLines(ctx, content, maxW);
+        const estW = Math.max(80, ...wrapped.map((ln) => measureTextWidth(ctx, ln)));
+        ctx.restore();
+        const estLines = Math.max(1, wrapped.length);
         const w = Math.min(estW, maxW);
         const h = estLines * Math.round(sz * 1.45);
         if (isProse) lastTextBox = { x, bottomY: y + estLines * Math.round(sz * 1.35) };
