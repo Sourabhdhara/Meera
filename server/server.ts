@@ -836,9 +836,9 @@ async function startServer() {
     const fullSpecMatches: number[] = [];
     const isShortNumber = /^\d{1,2}$/.test(q);
     elems.forEach((raw, idx) => {
+      const parsed = parseStudyBoardElem(raw);
       const s = String(raw || "");
-      const parts = s.split("|");
-      const label = (parts[1] || "").trim().toLowerCase();
+      const label = (parsed ? parsed.parts[1] : (s.split("|")[1] || "")).trim().toLowerCase();
       if (label) {
         if (label === low || wordRe.test(label)) exactOrWordLabel.push(idx);
         else if (label.includes(low)) subLabel.push(idx);
@@ -861,22 +861,55 @@ async function startServer() {
     items: [],
     boxes: []
   };
+  const isSceneColorToken = (t: string): boolean => {
+    const low = String(t || "").trim().toLowerCase();
+    if (!low) return false;
+    if (/^(?:#[0-9a-f]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)|transparent)$/i.test(low)) return true;
+    return /^(?:gold|yellow|amber|cyan|blue|accent|coral|red|pink|rose|green|emerald|muted|gr[ae]y|white|black|stroke|ink)$/i.test(low);
+  };
   const parseStudyBoardElem = (raw: any) => {
     if (typeof raw !== "string") return null;
     const rawParts = raw.split("|").map((s) => s.trim());
     let groupId = "";
-    const parts: string[] = [];
+    const filtered: string[] = [];
     for (const part of rawParts) {
       const gm = part.match(/^group=([^|\s]+)$/i);
       if (gm) { groupId = gm[1]; continue; }
-      parts.push(part);
+      filtered.push(part);
     }
-    const head = parts[0] || "";
+    const head = filtered[0] || "";
     const sp = head.search(/\s/);
     const origKind = sp >= 0 ? head.slice(0, sp) : head;
     const kind = origKind.toLowerCase();
     const coords = sp >= 0 ? head.slice(sp + 1).trim() : "";
     const nums = coords.split(/[,\s]+/).filter(Boolean).map(Number);
+    let parts = filtered;
+    if (filtered.length > 2 && kind !== "line") {
+      const tail = filtered.slice(1);
+      const isText = kind === "text" || kind === "label";
+      let fontToken = "";
+      let dashToken = "";
+      const colors: string[] = [];
+      let sizeToken = "";
+      if (tail.length > 1 && /^(?:handwritten|normal|serif|mono|times|code)$/i.test(tail[tail.length - 1])) {
+        fontToken = tail.pop()!;
+      }
+      if ((kind === "arrow" || kind === "curve") && tail.length > 1 && /^dash(?:ed)?$/i.test(tail[tail.length - 1])) {
+        dashToken = tail.pop()!;
+      }
+      while (tail.length > 1 && colors.length < (isText || kind === "arrow" || kind === "curve" ? 1 : 2) && isSceneColorToken(tail[tail.length - 1])) {
+        colors.unshift(tail.pop()!);
+      }
+      if (isText && tail.length > 1 && /^\d+(?:\.\d+)?$/.test(tail[tail.length - 1])) {
+        const n = Number(tail[tail.length - 1]);
+        if (n >= 8 && n <= 120) sizeToken = tail.pop()!;
+      }
+      parts = [head, tail.join(" | ")];
+      if (sizeToken) parts.push(sizeToken);
+      for (const c of colors) parts.push(c);
+      if (dashToken) parts.push(dashToken);
+      if (fontToken) parts.push(fontToken);
+    }
     return { raw, parts, groupId, origKind, kind, coords, nums };
   };
   const measureServerTextBox = (x: number, y: number, label: string, sz: number, maxW: number) => {
@@ -4193,13 +4226,15 @@ async function startServer() {
                           mergedElements = mergedElements.map((el: any, idx: number) => {
                             if (!repMatchSet.has(idx) || typeof el !== "string") return el;
                             if (isFullSpec) return rep.trim();
-                            const parts = el.split("|");
-                            if (parts.length >= 2) {
-                              const curLabel = parts[1] || "";
-                              parts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^#\d+$/.test(targetStr) || /^\d+$/.test(targetStr) && curLabel.trim() === targetStr
+                            const parsed = parseStudyBoardElem(el);
+                            if (parsed && parsed.parts.length >= 2) {
+                              const nextParts = [...parsed.parts];
+                              const curLabel = nextParts[1] || "";
+                              nextParts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^#\d+$/.test(targetStr) || (/^\d+$/.test(targetStr) && curLabel.trim() === targetStr)
                                 ? rep
                                 : (curLabel.toLowerCase().includes(targetStr.toLowerCase()) ? curLabel.replace(subRe, rep) : rep);
-                              return parts.join("|");
+                              if (parsed.groupId) nextParts.push(`group=${parsed.groupId}`);
+                              return nextParts.join("|");
                             }
                             return rep;
                           });

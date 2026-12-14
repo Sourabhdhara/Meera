@@ -1192,6 +1192,13 @@
     }
   }
 
+  function isValidSceneColorToken(rawColor) {
+    const low = String(rawColor || "").trim().toLowerCase();
+    if (!low) return false;
+    if (/^(?:#[0-9a-f]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)|transparent)$/i.test(low)) return true;
+    return /^(?:gold|yellow|amber|cyan|blue|accent|coral|red|pink|rose|green|emerald|muted|gr[ae]y|white|black|stroke|ink)$/i.test(low);
+  }
+
   function resolveSceneColor(rawColor, pal, fallback) {
     const c = String(rawColor || "").trim();
     if (!c) return fallback;
@@ -1202,7 +1209,8 @@
     if (low === "green" || low === "emerald") return "#34d399";
     if (low === "muted" || low === "gray" || low === "grey") return pal.muted;
     if (low === "white" || low === "black" || low === "stroke" || low === "ink") return pal.stroke;
-    return c;
+    if (/^(?:#[0-9a-f]{3,8}|rgba?\([^)]+\)|hsla?\([^)]+\)|transparent)$/i.test(c)) return c;
+    return fallback;
   }
 
   function sanitizeSvgMarkup(rawSvg) {
@@ -1252,19 +1260,51 @@
     }
   }
 
+  function normalizeSceneSpecParts(rawParts, kind) {
+    if (rawParts.length <= 2 || kind === "line") return rawParts;
+    const head = rawParts[0] || "";
+    const tail = rawParts.slice(1);
+    const isText = kind === "text" || kind === "label";
+    let fontToken = "";
+    let dashToken = "";
+    const colors = [];
+    let sizeToken = "";
+    if (tail.length > 1 && /^(?:handwritten|normal|serif|mono|times|code)$/i.test(tail[tail.length - 1])) {
+      fontToken = tail.pop();
+    }
+    if ((kind === "arrow" || kind === "curve") && tail.length > 1 && /^dash(?:ed)?$/i.test(tail[tail.length - 1])) {
+      dashToken = tail.pop();
+    }
+    while (tail.length > 1 && colors.length < (isText || kind === "arrow" || kind === "curve" ? 1 : 2) && isValidSceneColorToken(tail[tail.length - 1])) {
+      colors.unshift(tail.pop());
+    }
+    if (isText && tail.length > 1 && /^\d+(?:\.\d+)?$/.test(tail[tail.length - 1])) {
+      const n = Number(tail[tail.length - 1]);
+      if (n >= 8 && n <= 120) sizeToken = tail.pop();
+    }
+    const label = tail.join(" | ");
+    const out = [head, label];
+    if (sizeToken) out.push(sizeToken);
+    for (const c of colors) out.push(c);
+    if (dashToken) out.push(dashToken);
+    if (fontToken) out.push(fontToken);
+    return out;
+  }
+
   function parsePrimitiveSpec(raw) {
     if (raw && typeof raw === "object") return raw;
     const rawParts = String(raw || "").split("|").map((s) => s.trim());
     let groupId = "";
-    const parts = [];
+    const filtered = [];
     for (const part of rawParts) {
       const m = part.match(/^group=([^|\s]+)$/i);
       if (m) { groupId = m[1]; continue; }
-      parts.push(part);
+      filtered.push(part);
     }
-    const head = parts[0] || "";
+    const head = filtered[0] || "";
     const spIdx = head.search(/\s/);
     const kind = (spIdx >= 0 ? head.slice(0, spIdx) : head).toLowerCase();
+    const parts = normalizeSceneSpecParts(filtered, kind);
     const coordStr = spIdx >= 0 ? head.slice(spIdx + 1).trim() : "";
     const nums = coordStr.split(/[,\s]+/).filter(Boolean).map(Number);
     return {
