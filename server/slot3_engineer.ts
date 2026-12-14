@@ -153,7 +153,7 @@ export async function callBenGeminiWithFailover(params: {
     let remaining = totalMs;
     while (remaining > 0) {
       if (params.ctx.shouldAbort?.()) return true;
-      const chunk = Math.min(1000, remaining);
+      const chunk = Math.min(250, remaining);
       await new Promise((r) => setTimeout(r, chunk));
       remaining -= chunk;
     }
@@ -253,7 +253,11 @@ export async function callBenGeminiWithFailover(params: {
     if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
     const quietWaitMs = keyMultiplexer.getQuietPoolResetDelayMs(keys, params.models, quietPassFloors[pass]);
     if (quietWaitMs === null) break;
-    const waitMs = quietWaitMs === 0 ? 2000 : quietWaitMs;
+    // On pass 0, if an unrelated key just became eligible (0ms), give a 2s breather;
+    // on pass >= 1, a probe ALREADY failed so NEVER skip the full escalating quiet floor!
+    const waitMs = (pass === 0 && quietWaitMs === 0)
+      ? 2000
+      : Math.max(quietWaitMs, quietPassFloors[pass]);
     params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec: Math.round(waitMs / 1000) });
     console.warn(`[Ben Failover] Rate/TPM bucket saturated; quiet sleep ${Math.round(waitMs / 1000)}s (pass ${pass + 1}/${quietPassFloors.length}) before gentle probe...`);
     const aborted = await sleepWithAbort(waitMs);
@@ -293,7 +297,18 @@ export async function callBenGeminiWithFailover(params: {
                       : {})
                   });
               keyMultiplexer.reportSuccess(probeKey);
-              params.ctx.activeKeyIndex = keyIdx;
+              if (params.ctx.activeKeyIndex !== keyIdx) {
+                const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
+                if (params.ctx.activeKeyIndex !== undefined) {
+                  params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
+                    fromSlot: prevSlot,
+                    toSlot: slotNum,
+                    model,
+                    keyMask: mask
+                  });
+                }
+                params.ctx.activeKeyIndex = keyIdx;
+              }
               return { res, modelUsed: model, keySlotUsed: slotNum };
             } catch (err: any) {
               lastErr = err;
@@ -2402,7 +2417,7 @@ async function runSlot3JobInternal(
     "",
     "CORE WORKFLOW RULES (FAST, HIGH-QUALITY & QUOTA-WISE):",
     "1. LOCATE BEFORE READING: Use search_codebase / list_folder / search_files / trace_git_changes FIRST. Read files in tight line ranges (start_line, end_line <= 150 lines) instead of dumping whole files.",
-    "2. BATCH INDEPENDENT CALLS IN 1 TURN: Emit multiple independent read_file, search, or write_file calls together in ONE turn (e.g. write index.html + styles.css + app.js together in 1 turn!) — independent calls execute in parallel, keeping quality complete while avoiding unnecessary round-trips and 14-step pauses.",
+    "2. BATCH INDEPENDENT CALLS IN 1 TURN: Emit 3-6 independent read_file, search_codebase, or write_file calls together in ONE turn (e.g. write index.html + styles.css + app.js together in 1 turn!) — DO NOT waste 15+ single-search rounds when inspecting a module; independent calls execute in parallel, keeping quality high and RPM/TPM low.",
     "3. GIT, LOG TIMESTAMPS & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git log -n 10 --format=\"%h %cI %s\"`) FIRST. Always compare `errors.log` timestamps against recent git commits and inspect existing global handlers (`server/server.ts`, `slot3_engineer.ts`) BEFORE proposing fixes — if an error timestamp is OLDER than a commit that already fixed it (and hasn't recurred afterward), DO NOT patch duplicate fixes! Also NEVER delete/purge `agent_proposals` or `agent_jobs` history rows.",
     "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
     "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file complete production-ready code cleanly, verify with a real execution check, and stop temporary background servers when done.",
@@ -2746,9 +2761,9 @@ async function runSlot3JobInternal(
       params.logTrace("SLOT3_TEAM_INBOX_DELIVERED", { jobId: job.jobId, count: pendingForJob.length });
     }
 
-    // Gentle inter-round pacing avoids firing 25+ back-to-back calls inside 1 minute.
+    // Gentle 800ms inter-round pacing avoids firing 25+ back-to-back calls inside 1 minute.
     if (round > 0) {
-      for (let p = 0; p < 2; p++) {
+      for (let p = 0; p < 4; p++) {
         if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") break;
         await new Promise((r) => setTimeout(r, 200));
       }
