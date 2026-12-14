@@ -1268,6 +1268,45 @@ async function startServer() {
     }
   });
 
+  app.post("/api/board/recognize-ink", async (req, res) => {
+    try {
+      const imageBase64 = String(req.body?.imageBase64 || "").replace(/^data:image\/\w+;base64,/, "").trim();
+      if (!imageBase64) {
+        return res.status(400).json({ ok: false, error: "imageBase64 is required." });
+      }
+      const keyPool = resolveBenKeyPool();
+      const apiKey = keyPool.apiKeys[0] || "";
+      if (!apiKey) {
+        return res.json({ ok: false, kind: "drawing" });
+      }
+      const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+      const prompt = [
+        "Classify this small handwritten/drawn whiteboard ink snippet strictly as JSON:",
+        '{"kind":"text"|"shape"|"drawing","text":"recognized word or short phrase if text","shape":"circle"|"rect"|"triangle"|"arrow"|"line"}',
+        "If it is clearly handwritten English/Hindi letters, numbers, or a short label, return kind='text' and exact 'text'.",
+        "If it is a clean geometric shape, return kind='shape' and 'shape'. Otherwise return kind='drawing'."
+      ].join(" ");
+      const result = await Promise.race([
+        callGeminiWithFallback(
+          ai,
+          {
+            contents: [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }],
+            config: { responseMimeType: "application/json" }
+          },
+          ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
+          "meera:board_ocr",
+          apiKey
+        ),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("OCR timeout")), 5500))
+      ]);
+      const raw = typeof result?.text === "function" ? result.text() : String(result?.text || "{}");
+      const parsed = JSON.parse(raw.trim());
+      return res.json({ ok: true, ...parsed });
+    } catch {
+      return res.json({ ok: false, kind: "drawing" });
+    }
+  });
+
   // ---------------------------------------------------------------------------
   // Settings API — Unified SQLite (meera.db settings table).
   // ---------------------------------------------------------------------------

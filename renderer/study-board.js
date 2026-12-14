@@ -28,7 +28,15 @@
   const btnNewSlide = document.getElementById("btn-new-slide");
   const btnHighlighter = document.getElementById("btn-highlighter");
   const btnTextTool = document.getElementById("btn-text-tool");
+  const btnSelect = document.getElementById("btn-select");
+  const btnGroup = document.getElementById("btn-group");
+  const btnUngroup = document.getElementById("btn-ungroup");
   const btnMove = document.getElementById("btn-move");
+  const btnSmartInk = document.getElementById("btn-smart-ink");
+  const smartInkChip = document.getElementById("smart-ink-chip");
+  const smartInkLabel = document.getElementById("smart-ink-label");
+  const btnSmartApply = document.getElementById("btn-smart-apply");
+  const btnSmartDismiss = document.getElementById("btn-smart-dismiss");
   const btnEditSlide = document.getElementById("btn-edit-slide");
   const editModal = document.getElementById("edit-modal");
   const editModalText = document.getElementById("edit-modal-text");
@@ -84,6 +92,215 @@
   updateLockUI();
   let currentInkPath = null;
   let ws = null;
+  let smartInkEnabled = true;
+  let selectedInkIndices = new Set();
+  let selectedElemIndices = new Set();
+  let marqueeRect = null;
+  let isDraggingSelection = false;
+  let selectionDragLastWorld = null;
+  let smartOcrTimer = null;
+  let pendingSmartCandidate = null;
+
+  function getElemGroupId(rawElem) {
+    const m = String(rawElem || "").match(/\|group=([^|\s]+)/i);
+    return m ? m[1] : "";
+  }
+
+  function setElemGroupId(rawElem, groupId) {
+    const cleaned = String(rawElem || "").replace(/\|group=[^|\s]+/gi, "").trim();
+    return groupId ? `${cleaned}|group=${groupId}` : cleaned;
+  }
+
+  function clearSelection() {
+    selectedInkIndices.clear();
+    selectedElemIndices.clear();
+    marqueeRect = null;
+  }
+
+  function selectGroupMembers(step, seedGroupId) {
+    if (!seedGroupId || !step) return;
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    inkArr.forEach((p, idx) => {
+      if (p && p.groupId === seedGroupId) selectedInkIndices.add(idx);
+    });
+    if (Array.isArray(step.elements)) {
+      step.elements.forEach((el, idx) => {
+        if (getElemGroupId(el) === seedGroupId) selectedElemIndices.add(idx);
+      });
+    }
+  }
+
+  function getInkPathBounds(p) {
+    if (!p) return null;
+    if (p.tool === "highlight_shape") {
+      if (p.kind === "circle") return { minX: p.cx - p.r, minY: p.cy - p.r, maxX: p.cx + p.r, maxY: p.cy + p.r };
+      return { minX: p.x, minY: p.y, maxX: p.x + (p.w || 20), maxY: p.y + (p.h || 20) };
+    }
+    if (!Array.isArray(p.points) || p.points.length === 0) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const pt of p.points) {
+      if (pt.x < minX) minX = pt.x;
+      if (pt.y < minY) minY = pt.y;
+      if (pt.x > maxX) maxX = pt.x;
+      if (pt.y > maxY) maxY = pt.y;
+    }
+    return { minX, minY, maxX, maxY };
+  }
+
+  function getSelectionBounds(step) {
+    if (!step || (selectedInkIndices.size === 0 && selectedElemIndices.size === 0)) return null;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (const idx of selectedInkIndices) {
+      const b = getInkPathBounds(inkArr[idx]);
+      if (!b) continue;
+      minX = Math.min(minX, b.minX);
+      minY = Math.min(minY, b.minY);
+      maxX = Math.max(maxX, b.maxX);
+      maxY = Math.max(maxY, b.maxY);
+    }
+    const boxes = getSceneElementBoxes(step);
+    for (const b of boxes) {
+      if (typeof b.elemIdx === "number" && selectedElemIndices.has(b.elemIdx)) {
+        minX = Math.min(minX, b.minX);
+        minY = Math.min(minY, b.minY);
+        maxX = Math.max(maxX, b.maxX);
+        maxY = Math.max(maxY, b.maxY);
+      }
+    }
+    return Number.isFinite(minX) ? { minX, minY, maxX, maxY } : null;
+  }
+
+  function shiftSelectionBy(step, dx, dy) {
+    if (!step) return;
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (const idx of selectedInkIndices) {
+      const p = inkArr[idx];
+      if (!p) continue;
+      if (p.tool === "highlight_shape") {
+        if (p.kind === "circle" || p.kind === "ellipse" || p.kind === "diamond") { p.cx += dx; p.cy += dy; }
+        else { p.x += dx; p.y += dy; }
+      } else if (Array.isArray(p.points)) {
+        for (const pt of p.points) { pt.x += dx; pt.y += dy; }
+      }
+    }
+    if (selectedElemIndices.size > 0 && Array.isArray(step.elements)) {
+      const { fitScale } = getCanvasFitMetrics(step);
+      for (const idx of selectedElemIndices) {
+        const oldRaw = step.elements[idx];
+        if (!oldRaw) continue;
+        const nextRaw = shiftElementSpec(oldRaw, dx / fitScale, dy / fitScale);
+        step.elements[idx] = nextRaw;
+        if (Array.isArray(step.userElements)) {
+          const ui = step.userElements.indexOf(oldRaw);
+          if (ui >= 0) step.userElements[ui] = nextRaw;
+        }
+      }
+    }
+  }
+
+  function groupCurrentSelection() {
+    if (currentIndex < 0 || !steps[currentIndex]) return;
+    const step = steps[currentIndex];
+    if (selectedInkIndices.size + selectedElemIndices.size < 2) return;
+    pushUndoSnapshot(step);
+    const gid = `g_${Date.now().toString(36)}`;
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (const idx of selectedInkIndices) {
+      if (inkArr[idx]) inkArr[idx].groupId = gid;
+    }
+    if (Array.isArray(step.elements)) {
+      for (const idx of selectedElemIndices) {
+        if (step.elements[idx]) step.elements[idx] = setElemGroupId(step.elements[idx], gid);
+      }
+    }
+    syncCurrentStep(step);
+    redrawInk();
+  }
+
+  function ungroupCurrentSelection() {
+    if (currentIndex < 0 || !steps[currentIndex]) return;
+    const step = steps[currentIndex];
+    if (selectedInkIndices.size + selectedElemIndices.size === 0) return;
+    pushUndoSnapshot(step);
+    const inkArr = inkPathsPerStep.get(step.id) || [];
+    for (const idx of selectedInkIndices) {
+      if (inkArr[idx]) delete inkArr[idx].groupId;
+    }
+    if (Array.isArray(step.elements)) {
+      for (const idx of selectedElemIndices) {
+        if (step.elements[idx]) step.elements[idx] = setElemGroupId(step.elements[idx], "");
+      }
+    }
+    syncCurrentStep(step);
+    redrawInk();
+  }
+
+  function hideSmartInkChip() {
+    pendingSmartCandidate = null;
+    if (smartInkChip) smartInkChip.style.display = "none";
+  }
+
+  function scheduleSmartInkOcr(step) {
+    if (!smartInkEnabled || !step || !smartInkChip) return;
+    if (smartOcrTimer) clearTimeout(smartOcrTimer);
+    smartOcrTimer = setTimeout(async () => {
+      try {
+        const arr = inkPathsPerStep.get(step.id) || [];
+        const penIndices = [];
+        const now = Date.now();
+        for (let i = Math.max(0, arr.length - 8); i < arr.length; i++) {
+          const p = arr[i];
+          if (p && p.tool === "pen" && (!p.createdAt || now - p.createdAt < 4500)) {
+            penIndices.push(i);
+          }
+        }
+        if (penIndices.length === 0) return;
+        let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+        for (const idx of penIndices) {
+          const b = getInkPathBounds(arr[idx]);
+          if (!b) continue;
+          minX = Math.min(minX, b.minX); minY = Math.min(minY, b.minY);
+          maxX = Math.max(maxX, b.maxX); maxY = Math.max(maxY, b.maxY);
+        }
+        if (!Number.isFinite(minX) || maxX - minX < 10 || maxY - minY < 10) return;
+        const pad = 14;
+        const w = Math.min(480, Math.max(40, Math.round(maxX - minX + pad * 2)));
+        const h = Math.min(240, Math.max(40, Math.round(maxY - minY + pad * 2)));
+        const off = document.createElement("canvas");
+        off.width = w; off.height = h;
+        const octx = off.getContext("2d");
+        octx.fillStyle = "#0f172a";
+        octx.fillRect(0, 0, w, h);
+        octx.strokeStyle = "#f8fafc";
+        octx.lineWidth = 3;
+        octx.lineCap = "round";
+        octx.lineJoin = "round";
+        for (const idx of penIndices) {
+          const pts = arr[idx].points || [];
+          if (pts.length < 2) continue;
+          octx.beginPath();
+          octx.moveTo(pts[0].x - minX + pad, pts[0].y - minY + pad);
+          for (let k = 1; k < pts.length; k++) octx.lineTo(pts[k].x - minX + pad, pts[k].y - minY + pad);
+          octx.stroke();
+        }
+        const resp = await fetch("/api/board/recognize-ink", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ imageBase64: off.toDataURL("image/png") })
+        });
+        const data = await resp.json();
+        if (!data || !data.ok) return;
+        if (data.kind === "text" && data.text && String(data.text).trim()) {
+          pendingSmartCandidate = { stepId: step.id, penIndices, kind: "text", text: String(data.text).trim(), minX, minY, maxX, maxY };
+          smartInkLabel.textContent = `✨ Convert to "${pendingSmartCandidate.text}"`;
+          smartInkChip.style.left = `${Math.max(12, Math.round(minX * camZoom + camPanX))}px`;
+          smartInkChip.style.top = `${Math.max(12, Math.round(maxY * camZoom + camPanY + 10))}px`;
+          smartInkChip.style.display = "inline-flex";
+        }
+      } catch {}
+    }, 750);
+  }
 
   function palette() {
     const isPaper = document.body.dataset.boardTheme === "paper";
@@ -2224,6 +2441,48 @@
       openBoardTextInput(sp);
       return;
     }
+    if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+      const wp = screenToWorld(sp.x, sp.y);
+      const step = steps[currentIndex];
+      const selBox = getSelectionBounds(step);
+      if (selBox && wp.x >= selBox.minX - 6 && wp.x <= selBox.maxX + 6 && wp.y >= selBox.minY - 6 && wp.y <= selBox.maxY + 6) {
+        pushUndoSnapshot(step);
+        isDraggingSelection = true;
+        selectionDragLastWorld = wp;
+        try { inkCanvas.setPointerCapture(ev.pointerId); } catch {}
+        return;
+      }
+      clearSelection();
+      const inkArr = inkPathsPerStep.get(step.id) || [];
+      let hitInk = -1;
+      for (let i = inkArr.length - 1; i >= 0; i--) {
+        const b = getInkPathBounds(inkArr[i]);
+        if (b && wp.x >= b.minX - 8 && wp.x <= b.maxX + 8 && wp.y >= b.minY - 8 && wp.y <= b.maxY + 8) {
+          hitInk = i; break;
+        }
+      }
+      const boxes = getSceneElementBoxes(step);
+      const hitEl = boxes.find((b) => wp.x >= b.minX - 6 && wp.x <= b.maxX + 6 && wp.y >= b.minY - 6 && wp.y <= b.maxY + 6);
+      if (hitInk >= 0) {
+        selectedInkIndices.add(hitInk);
+        if (inkArr[hitInk]?.groupId) selectGroupMembers(step, inkArr[hitInk].groupId);
+        pushUndoSnapshot(step);
+        isDraggingSelection = true;
+        selectionDragLastWorld = wp;
+      } else if (hitEl && typeof hitEl.elemIdx === "number") {
+        selectedElemIndices.add(hitEl.elemIdx);
+        const gid = getElemGroupId(step.elements[hitEl.elemIdx]);
+        if (gid) selectGroupMembers(step, gid);
+        pushUndoSnapshot(step);
+        isDraggingSelection = true;
+        selectionDragLastWorld = wp;
+      } else {
+        marqueeRect = { x1: wp.x, y1: wp.y, x2: wp.x, y2: wp.y };
+      }
+      try { inkCanvas.setPointerCapture(ev.pointerId); } catch {}
+      redrawInk();
+      return;
+    }
     if (activeTool === "move" && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
       const step = steps[currentIndex];
@@ -2280,12 +2539,37 @@
     pushUndoSnapshot(step);
     const stepId = step.id;
     if (!inkPathsPerStep.has(stepId)) inkPathsPerStep.set(stepId, []);
-    currentInkPath = { tool: activeTool, color: activeColor, points: [screenToWorld(sp.x, sp.y)] };
+    currentInkPath = { tool: activeTool, color: activeColor, createdAt: Date.now(), points: [screenToWorld(sp.x, sp.y)] };
     inkPathsPerStep.get(stepId).push(currentInkPath);
+  });
+
+  inkCanvas.addEventListener("dblclick", (ev) => {
+    if (isLocked) return;
+    openBoardTextInput(getScreenPos(ev));
   });
 
   inkCanvas.addEventListener("pointermove", (ev) => {
     const sp = getScreenPos(ev);
+    if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+      const wp = screenToWorld(sp.x, sp.y);
+      if (isDraggingSelection && selectionDragLastWorld) {
+        const dx = wp.x - selectionDragLastWorld.x;
+        const dy = wp.y - selectionDragLastWorld.y;
+        if (Math.abs(dx) >= 1 || Math.abs(dy) >= 1) {
+          shiftSelectionBy(steps[currentIndex], dx, dy);
+          selectionDragLastWorld = wp;
+          drawFrame();
+          redrawInk();
+        }
+        return;
+      }
+      if (marqueeRect) {
+        marqueeRect.x2 = wp.x;
+        marqueeRect.y2 = wp.y;
+        redrawInk();
+        return;
+      }
+    }
     if (isErasing && currentIndex >= 0 && steps[currentIndex]) {
       const wp = screenToWorld(sp.x, sp.y);
       if (eraseAtWorldPoint(steps[currentIndex], wp.x, wp.y)) eraseDirty = true;
@@ -2340,6 +2624,40 @@
   });
 
   inkCanvas.addEventListener("pointerup", () => {
+    if (activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+      const step = steps[currentIndex];
+      if (isDraggingSelection) {
+        isDraggingSelection = false;
+        selectionDragLastWorld = null;
+        syncCurrentStep(step);
+        return;
+      }
+      if (marqueeRect) {
+        const rx1 = Math.min(marqueeRect.x1, marqueeRect.x2);
+        const ry1 = Math.min(marqueeRect.y1, marqueeRect.y2);
+        const rx2 = Math.max(marqueeRect.x1, marqueeRect.x2);
+        const ry2 = Math.max(marqueeRect.y1, marqueeRect.y2);
+        marqueeRect = null;
+        const inkArr = inkPathsPerStep.get(step.id) || [];
+        inkArr.forEach((p, idx) => {
+          const b = getInkPathBounds(p);
+          if (b && b.maxX >= rx1 && b.minX <= rx2 && b.maxY >= ry1 && b.minY <= ry2) {
+            selectedInkIndices.add(idx);
+            if (p.groupId) selectGroupMembers(step, p.groupId);
+          }
+        });
+        const boxes = getSceneElementBoxes(step);
+        for (const b of boxes) {
+          if (typeof b.elemIdx === "number" && b.maxX >= rx1 && b.minX <= rx2 && b.maxY >= ry1 && b.minY <= ry2) {
+            selectedElemIndices.add(b.elemIdx);
+            const gid = getElemGroupId(step.elements[b.elemIdx]);
+            if (gid) selectGroupMembers(step, gid);
+          }
+        }
+        redrawInk();
+        return;
+      }
+    }
     if (isErasing) {
       isErasing = false;
       if (eraseDirty && currentIndex >= 0 && steps[currentIndex]) syncCurrentStep(steps[currentIndex]);
@@ -2384,9 +2702,10 @@
       }
     }
     if (isDrawingInk && currentInkPath && currentInkPath.tool === "pen" && currentIndex >= 0 && steps[currentIndex]) {
-      const snapped = recognizeRoughShape(currentInkPath.points);
+      const snapped = smartInkEnabled ? recognizeRoughShape(currentInkPath.points) : null;
       if (!snapped) {
         syncHighlightsToServer(steps[currentIndex]);
+        scheduleSmartInkOcr(steps[currentIndex]);
       } else {
         const step = steps[currentIndex];
         const arr = inkPathsPerStep.get(step.id) || [];
@@ -2438,6 +2757,63 @@
       if (window.localStorage) window.localStorage.setItem("meera_board_locked", String(isLocked));
     } catch (e) {}
     updateLockUI();
+  });
+
+  if (btnSelect) btnSelect.addEventListener("click", () => setActiveTool("select"));
+  if (btnGroup) btnGroup.addEventListener("click", groupCurrentSelection);
+  if (btnUngroup) btnUngroup.addEventListener("click", ungroupCurrentSelection);
+  if (btnSmartInk) {
+    btnSmartInk.addEventListener("click", () => {
+      smartInkEnabled = !smartInkEnabled;
+      btnSmartInk.classList.toggle("active", smartInkEnabled);
+      if (!smartInkEnabled) hideSmartInkChip();
+    });
+  }
+  if (btnSmartDismiss) btnSmartDismiss.addEventListener("click", hideSmartInkChip);
+  if (btnSmartApply) {
+    btnSmartApply.addEventListener("click", () => {
+      if (!pendingSmartCandidate || currentIndex < 0 || !steps[currentIndex]) return;
+      const step = steps[currentIndex];
+      if (step.id !== pendingSmartCandidate.stepId) return;
+      pushUndoSnapshot(step);
+      const arr = inkPathsPerStep.get(step.id) || [];
+      for (const idx of [...pendingSmartCandidate.penIndices].sort((a, b) => b - a)) {
+        arr.splice(idx, 1);
+      }
+      const { ox, oy, fitScale } = getCanvasFitMetrics(step);
+      const wx = Math.round((pendingSmartCandidate.minX - ox) / fitScale);
+      const wy = Math.round((pendingSmartCandidate.minY - oy) / fitScale);
+      if (!Array.isArray(step.elements)) step.elements = [];
+      const newElem = `text ${wx},${wy}|${pendingSmartCandidate.text}|${activeColor}|${notesFontPx}`;
+      step.elements.push(newElem);
+      if (!Array.isArray(step.userElements)) step.userElements = [];
+      step.userElements.push(newElem);
+      hideSmartInkChip();
+      syncCurrentStep(step);
+      drawFrame();
+      redrawInk();
+    });
+  }
+  window.addEventListener("keydown", (ev) => {
+    if (ev.target && (ev.target.tagName === "TEXTAREA" || ev.target.tagName === "INPUT")) return;
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "g") {
+      ev.preventDefault();
+      if (ev.shiftKey) ungroupCurrentSelection(); else groupCurrentSelection();
+    } else if ((ev.key === "Delete" || ev.key === "Backspace") && activeTool === "select" && currentIndex >= 0 && steps[currentIndex]) {
+      const step = steps[currentIndex];
+      if (selectedInkIndices.size + selectedElemIndices.size === 0) return;
+      ev.preventDefault();
+      pushUndoSnapshot(step);
+      const arr = inkPathsPerStep.get(step.id) || [];
+      for (const idx of [...selectedInkIndices].sort((a, b) => b - a)) arr.splice(idx, 1);
+      if (Array.isArray(step.elements)) {
+        for (const idx of [...selectedElemIndices].sort((a, b) => b - a)) step.elements.splice(idx, 1);
+      }
+      clearSelection();
+      syncCurrentStep(step);
+      drawFrame();
+      redrawInk();
+    }
   });
 
   document.querySelectorAll(".pen-btn").forEach((btn) => {
