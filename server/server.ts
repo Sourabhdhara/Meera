@@ -843,7 +843,7 @@ async function startServer() {
     return { raw, parts, groupId, origKind, kind, coords, nums };
   };
   const measureServerTextBox = (x: number, y: number, label: string, sz: number, maxW: number) => {
-    const rawLines = String(label || "").split(/\r?\n/);
+    const rawLines = String(label || "").replace(/\\n/g, "\n").split(/\r?\n/);
     let totalLines = 0;
     let widest = 50;
     const safeMax = Math.max(180, maxW);
@@ -3825,6 +3825,10 @@ async function startServer() {
                           return false;
                         })();
                         const prevHasElems = Boolean(prev && Array.isArray(prev.elements) && prev.elements.length > 0);
+                        const sanitizedArgElements = hasArgElements
+                          ? args.elements.map((el: any) => typeof el === "string" ? el.replace(/\\n/g, "\n") : el)
+                          : args.elements;
+                        if (hasArgElements) args.elements = sanitizedArgElements;
                         const hasFullNewSceneHeader = (() => {
                           if (!hasArgElements || args.elements.length < 4) return false;
                           const firstEl = parseStudyBoardElem(args.elements[0]);
@@ -4011,7 +4015,7 @@ async function startServer() {
                           id: updateExistingSlide && prev ? prev.id : `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
                           timestamp: Date.now(),
                           action: "draw",
-                          title: args.title || (shouldAppend && prev ? prev.title : "Study Board"),
+                          title: String(args.title || (shouldAppend && prev ? prev.title : "Study Board")).replace(/\\n/g, " ").trim(),
                           diagram_type: resolvedDiagramType,
                           font_style: args.font_style ? String(args.font_style) : (shouldAppend && prev && prev.font_style ? prev.font_style : "handwritten"),
                           elements: mergedElements,

@@ -985,7 +985,7 @@
   }
 
   function wrapLines(c, text, maxWidth) {
-    const rawParagraphs = String(text || "").split(/\r?\n/);
+    const rawParagraphs = String(text || "").replace(/\\n/g, "\n").split(/\r?\n/);
     const out = [];
     const safeMax = Math.max(80, maxWidth || 300);
     for (const para of rawParagraphs) {
@@ -1286,7 +1286,7 @@
     const tx = (x) => ox + (Number(x) || 0) * fitScale;
     const ty = (y, idx = -1) => oy + ((Number(y) || 0) + (firstShapeIdx >= 0 && idx >= firstShapeIdx ? diagramShiftY : 0)) * fitScale;
     const ts = (v) => (Number(v) || 0) * fitScale;
-    let lastTextBox = null;
+    const placedTextBoxes = [];
 
     elems.forEach((raw, idx) => {
       const spec = parsePrimitiveSpec(raw);
@@ -1482,7 +1482,7 @@
         const rawX = spec.x ?? nums[0] ?? 100;
         const x = tx(rawX);
         let y = ty(spec.y ?? nums[1] ?? 100, idx);
-        const content = spec.text ?? spec.content ?? spec.p1 ?? "";
+        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
         const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
         const fontScale = notesFontPx / 17;
         const sz = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
@@ -1491,23 +1491,31 @@
         const elemFont = spec.fontStyle || spec.p4 ? boardFontFamily({ font_style: spec.fontStyle || spec.p4 }) : activeBoardFont;
         const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
         const isProse = !isUserPlaced && (firstShapeIdx < 0 || idx < firstShapeIdx);
-        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 100 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
-          y = lastTextBox.bottomY + 8 * fitScale;
-        }
         ctx.font = `600 ${sz}px ${elemFont}`;
-        ctx.fillStyle = col;
-        ctx.textAlign = align === "center" || align === "right" ? align : "left";
-        ctx.textBaseline = "top";
         const lineH = Math.round(sz * 1.35);
         const maxWrapW = (layout.leftColMaxW && isProse && rawX <= 140 && (Number(spec.y ?? nums[1] ?? 100)) > 68)
           ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
           : Math.max(220 * fitScale, (isUserPlaced ? W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
         const lines = wrapLines(ctx, content, maxWrapW);
+        const textRightX = x + Math.min(maxWrapW, Math.max(40, ...lines.map((l) => measureTextWidth(ctx, l))));
+        const textH = Math.max(1, lines.length) * lineH;
+        if (!isUserPlaced) {
+          let maxCollY = -Infinity;
+          for (const pt of placedTextBoxes) {
+            if (x <= pt.rightX + 12 && textRightX >= pt.x - 12 && y < pt.bottomY + 8 && y + textH > pt.y - 4 && pt.bottomY > maxCollY) {
+              maxCollY = pt.bottomY;
+            }
+          }
+          if (Number.isFinite(maxCollY)) y = maxCollY + 10 * fitScale;
+        }
+        ctx.fillStyle = col;
+        ctx.textAlign = align === "center" || align === "right" ? align : "left";
+        ctx.textBaseline = "top";
         lines.forEach((ln, li) => {
           ctx.fillText(ln, x, y + li * lineH);
         });
-        if (isProse) {
-          lastTextBox = { x, bottomY: y + Math.max(1, lines.length) * lineH };
+        if (!isUserPlaced) {
+          placedTextBoxes.push({ x, y, rightX: textRightX, bottomY: y + textH });
         }
       }
     });
@@ -3942,7 +3950,7 @@
     const fontScale = notesFontPx / 17;
     const out = [];
     const elems = Array.isArray(step.elements) ? step.elements : [];
-    let lastTextBox = null;
+    const placedTextBoxes = [];
     for (let elemIdx = 0; elemIdx < elems.length; elemIdx++) {
       const raw = elems[elemIdx];
       const spec = parsePrimitiveSpec(raw);
@@ -3953,14 +3961,11 @@
         const rawY = Number(spec.y ?? nums[1] ?? 100);
         const x = tx(rawX);
         let y = ty(rawY, elemIdx);
-        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "");
+        const content = String(spec.text ?? spec.content ?? spec.p1 ?? "").replace(/\\n/g, "\n");
         const rawSz = parseFloat(String(spec.size ?? spec.p2 ?? ""));
         const sz = Math.max(12, Math.round((Number.isFinite(rawSz) && rawSz > 0 ? rawSz : 16) * fitScale * fontScale));
         const isUserPlaced = Array.isArray(step.userElements) && step.userElements.includes(raw);
         const isProse = !isUserPlaced && (firstShapeIdx < 0 || elemIdx < firstShapeIdx);
-        if (isProse && lastTextBox && Math.abs(x - lastTextBox.x) < 100 * fitScale && y < lastTextBox.bottomY + 6 * fitScale) {
-          y = lastTextBox.bottomY + 8 * fitScale;
-        }
         const maxW = (layout.leftColMaxW && isProse && rawX <= 140 && rawY > 68)
           ? Math.max(220 * fitScale, (layout.leftColMaxW - rawX) * fitScale)
           : Math.max(220 * fitScale, (isUserPlaced ? layout.W - x - 24 : (ox + worldW * fitScale) - x - 24 * fitScale));
@@ -3973,7 +3978,16 @@
         const estLines = Math.max(1, wrapped.length);
         const w = Math.min(estW, maxW);
         const h = estLines * Math.round(sz * 1.45);
-        if (isProse) lastTextBox = { x, bottomY: y + estLines * Math.round(sz * 1.35) };
+        if (!isUserPlaced) {
+          let maxCollY = -Infinity;
+          for (const pt of placedTextBoxes) {
+            if (x <= pt.rightX + 12 && x + w >= pt.x - 12 && y < pt.bottomY + 8 && y + h > pt.y - 4 && pt.bottomY > maxCollY) {
+              maxCollY = pt.bottomY;
+            }
+          }
+          if (Number.isFinite(maxCollY)) y = maxCollY + 10 * fitScale;
+          placedTextBoxes.push({ x, y, rightX: x + w, bottomY: y + estLines * Math.round(sz * 1.35) });
+        }
         out.push({ elemIdx, tool: "highlight_shape", kind: "rect", x: x - 8, y: y - 6, w: w + 16, h: h + 12, minX: x - 8, minY: y - 6, maxX: x + w + 8, maxY: y + h + 6, label: content });
       } else if (kind === "rect" || kind === "box") {
         const x = tx(spec.x ?? nums[0] ?? 100);
