@@ -1311,36 +1311,55 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: "imageBase64 is required." });
       }
       const keyPool = resolveBenKeyPool();
-      const apiKey = keyPool.apiKeys[0] || "";
+      const livePool = getGeminiKeyPool();
+      const fallbackKeys = Array.from(new Set([...(keyPool.apiKeys || []), ...(livePool.keys || []), livePool.workerKey, livePool.voiceKey].map((k) => String(k || "").trim()).filter(Boolean)));
+      const apiKey = fallbackKeys[0] || "";
       if (!apiKey) {
+        logError("BOARD_OCR_NO_KEY: key pool empty");
         return res.json({ ok: false, kind: "drawing" });
       }
-      const ai = new GoogleGenAI({ apiKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+      const ai = new GoogleGenAI({ apiKey });
       const prompt = [
         "Classify this small handwritten/drawn whiteboard ink snippet strictly as JSON (no markdown):",
         '{"kind":"text"|"shape"|"drawing","text":"recognized word, letter, or number if text","shape":"circle"|"rect"|"triangle"|"diamond"|"ellipse"|"arrow"|"line"}',
         "If it looks like handwritten English/Hindi letters, digits, math symbol, or a short word/label, return kind='text' and exact 'text'.",
         "If it is a geometric shape (single or multi-stroke), return kind='shape' and 'shape'. Otherwise return kind='drawing'."
       ].join(" ");
-      const result = await Promise.race([
-        callGeminiWithFallback(
-          ai,
-          {
-            contents: [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }]
-          },
-          ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
-          "meera:board_ocr",
-          apiKey
-        ),
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error("OCR timeout")), 8000))
-      ]);
+      const ocrContents = [{ role: "user", parts: [{ inlineData: { data: imageBase64, mimeType: "image/png" } }, { text: prompt }] }];
+      let result: any = null;
+      try {
+        result = await Promise.race([
+          callGeminiWithFallback(
+            ai,
+            { contents: ocrContents },
+            ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"],
+            "meera:board_ocr",
+            apiKey
+          ),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error("OCR timeout")), 7500))
+        ]);
+      } catch (poolErr: any) {
+        logError(`BOARD_OCR_POOL_FALLBACK: ${poolErr?.message || poolErr}`);
+        // Cooldowns from background memory consolidation shouldn't block live user pen OCR: try direct healthy key(s)
+        for (const directKey of fallbackKeys.slice(0, 3)) {
+          try {
+            const directAi = new GoogleGenAI({ apiKey: directKey });
+            result = await directAi.models.generateContent({
+              model: "gemini-3.1-flash-lite",
+              contents: ocrContents
+            });
+            if (result) break;
+          } catch {}
+        }
+        if (!result) throw poolErr;
+      }
       const raw = typeof result?.text === "function" ? result.text() : String(result?.text || "{}");
       const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
       const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
       const parsed = JSON.parse((jsonMatch ? jsonMatch[0] : cleaned) || "{}");
       return res.json({ ok: true, ...parsed });
     } catch (err: any) {
-      console.warn("[Board OCR] Failed:", err?.message || err);
+      logError(`BOARD_OCR_FAIL: ${err?.message || err}`);
       return res.json({ ok: false, kind: "drawing" });
     }
   });
@@ -3805,13 +3824,25 @@ async function startServer() {
                           }
                           return false;
                         })();
-                        const shouldAppend = (args.append === true || connectsToPrevDiagram || action === "highlight" || action === "edit") && Boolean(prev);
+                        const looksLikeIncrementalStep = Boolean(
+                          action === "draw" &&
+                          args.new_slide !== true &&
+                          args.append !== false &&
+                          prev &&
+                          Array.isArray(prev.elements) &&
+                          prev.elements.length > 0 &&
+                          (
+                            (hasArgElements && (args.elements.length <= 2 || /^(?:step|refined|insert|delete|next|part)\b/i.test(String(args.title || "").trim())) && args.elements.length < 4) ||
+                            (!hasArgElements && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgSvg)
+                          )
+                        );
+                        const shouldAppend = (args.append === true || connectsToPrevDiagram || looksLikeIncrementalStep || action === "highlight" || action === "edit") && Boolean(prev);
                         const targetStr = String(args.target || "").trim();
                         let resolvedNotes = Array.isArray(args.notes) && args.notes.length > 0 ? args.notes : (shouldAppend && prev ? prev.notes : []);
                         const resolvedNodes = Array.isArray(args.nodes) && args.nodes.length > 0 ? args.nodes : (shouldAppend && prev ? prev.nodes : []);
                         const resolvedSvg = hasArgSvg ? String(args.svg) : (shouldAppend && prev ? (prev.svg || "") : "");
                         const explicitNotesEdit = action === "edit" && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgElements && !hasArgSvg && resolvedNodes.length === 0;
-                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
+                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram || looksLikeIncrementalStep) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
                         let mergedElements: any[];
                         if (hasArgElements) {
                           if (isAppendOnBoard && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
@@ -3883,18 +3914,37 @@ async function startServer() {
                           }
                         }
                         let resolvedDiagramType = args.diagram_type || (hasArgElements || hasArgSvg ? "scene" : (shouldAppend && prev ? prev.diagram_type : "scene"));
-                        if (mergedElements.length === 0 && resolvedNodes.length === 0 && !resolvedSvg && Array.isArray(resolvedNotes) && resolvedNotes.length > 0) {
+                        if (resolvedNodes.length === 0 && !resolvedSvg && Array.isArray(resolvedNotes) && resolvedNotes.length > 0) {
+                          const existingTexts = new Set(mergedElements.map((el: any) => String(el || "").toLowerCase()));
+                          const noteElems: string[] = [];
                           let ny = 44;
                           const hdr = String(args.title || (shouldAppend && prev ? prev.title : "")).trim();
-                          if (hdr) {
-                            mergedElements.push(`text 54,${ny}|${hdr}|24|#fbbf24`);
-                            ny += 52;
+                          if (hdr && !mergedElements.some((el: any) => /^(?:text|label)\s/i.test(String(el || "")))) {
+                            noteElems.push(`text 44,${ny}|${hdr}|24|#fbbf24`);
+                            ny += 50;
                           }
                           for (const rawN of resolvedNotes) {
                             const txt = String(rawN || "").trim();
-                            if (!txt) continue;
-                            mergedElements.push(`text 54,${ny}|${txt}|19|#f8fafc`);
-                            ny += Math.max(1, Math.ceil((txt.length * 10.5) / 760)) * 30 + 14;
+                            if (!txt || existingTexts.has(txt.toLowerCase()) || Array.from(existingTexts).some((et) => et.includes(txt.slice(0, 24).toLowerCase()))) continue;
+                            noteElems.push(`text 44,${ny}|${txt}|18|#f8fafc`);
+                            ny += Math.max(1, Math.ceil((txt.length * 10.5) / 760)) * 28 + 14;
+                          }
+                          if (noteElems.length > 0) {
+                            // Ensure existing diagram shapes sit cleanly below newly added note text without overlapping
+                            const nb = noteElems.reduce((maxY, nel) => {
+                              const bx = getStudyBoardElemBox(nel);
+                              return bx ? Math.max(maxY, bx.y2) : maxY;
+                            }, 0);
+                            mergedElements = [
+                              ...noteElems,
+                              ...mergedElements.map((el: any) => {
+                                const bx = getStudyBoardElemBox(el);
+                                if (bx && bx.y1 < nb + 24 && bx.x1 < 560) {
+                                  return shiftStudyBoardElemY(el, Math.ceil(nb + 28 - bx.y1));
+                                }
+                                return el;
+                              })
+                            ];
                           }
                           resolvedNotes = [];
                           resolvedDiagramType = "scene";

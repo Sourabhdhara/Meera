@@ -1849,6 +1849,7 @@
       renderScene(step, W, H, pal);
     } else if (dtype === "notes") {
       renderNotesBoard(step, W, H, pal);
+      if (hasSceneContent) runScaledDiagram(() => renderScene(step, W, H, pal));
     } else if (dtype === "tree" && step.nodes && step.nodes.length > 0) {
       runScaledDiagram(() => renderTree(step, W, H, pal));
       if (hasSceneContent) runScaledDiagram(() => renderScene(step, W, H, pal));
