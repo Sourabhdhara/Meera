@@ -1494,9 +1494,41 @@ async function startServer() {
   });
 
   const activeVoiceDeliverers = new Set<(id: string, text: string) => void>();
-  const deliverToAnyLiveVoice = (id: string, text: string) => {
+  const activeLiveClients = new Set<WebSocket>();
+  const pendingSlot3Reports: Array<{ id: string; text: string }> = [];
+  const deliverToAnyLiveVoice = (id: string, text: string): boolean => {
+    let delivered = false;
     for (const fn of activeVoiceDeliverers) {
-      try { fn(id, text); } catch {}
+      try {
+        fn(id, text);
+        delivered = true;
+      } catch {}
+    }
+    return delivered;
+  };
+  const dispatchBenReportToUser = (id: string, text: string, toast?: { title: string; body: string }) => {
+    if (toast) {
+      for (const wsClient of activeLiveClients) {
+        if (wsClient.readyState === WebSocket.OPEN) {
+          try {
+            wsClient.send(JSON.stringify({
+              type: "notification",
+              title: toast.title,
+              message: toast.body,
+              duration: 7
+            }));
+          } catch {}
+        }
+      }
+    }
+    const delivered = deliverToAnyLiveVoice(id, text);
+    if (!delivered) {
+      const existingIdx = pendingSlot3Reports.findIndex((r) => r.id === id);
+      if (existingIdx >= 0) pendingSlot3Reports[existingIdx] = { id, text };
+      else {
+        pendingSlot3Reports.push({ id, text });
+        if (pendingSlot3Reports.length > 6) pendingSlot3Reports.shift();
+      }
     }
   };
 
@@ -1900,6 +1932,10 @@ async function startServer() {
   // Handle client WebSocket Connection
   wss.on("connection", async (clientWs) => {
     console.log("Client WebSocket connected to /live");
+    activeLiveClients.add(clientWs);
+    clientWs.on("close", () => {
+      activeLiveClients.delete(clientWs);
+    });
     const keyPool = getGeminiKeyPool();
     const apiKey = keyPool.voiceKey;
     const workerApiKey = keyPool.workerKey || apiKey;
@@ -2383,14 +2419,18 @@ async function startServer() {
       const buildVoiceEscalationText = (chatId: string, sender: string, question: string) =>
         `[WHATSAPP_ESCALATION_FOR_USER] Qwen (WhatsApp handler) escalated for "${sender || chatId}" (chat_id="${chatId}"): "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
 
-      const isVoiceTurnIdleForEscalation = () =>
-        Boolean(activeSession) &&
-        !isClientClosed &&
-        !isSessionClosedGlobal &&
-        !isReconnectingGlobal &&
-        !isModelSpeaking &&
-        pendingUserTurnTexts.length === 0 &&
-        (Date.now() - lastUserSpeechAt >= 1800);
+      const isVoiceTurnIdleForEscalation = () => {
+        if (pendingUserTurnTexts.length > 0 && !isModelSpeaking && Date.now() - lastUserSpeechAt >= 5000) {
+          pendingUserTurnTexts = [];
+        }
+        return Boolean(activeSession) &&
+          !isClientClosed &&
+          !isSessionClosedGlobal &&
+          !isReconnectingGlobal &&
+          !isModelSpeaking &&
+          pendingUserTurnTexts.length === 0 &&
+          (Date.now() - lastUserSpeechAt >= 1800);
+      };
 
       const scheduleVoiceEscalationRetry = (delayMs = 1500) => {
         if (isClientClosed || pendingVoiceEscalations.length === 0) return;
@@ -2429,6 +2469,9 @@ async function startServer() {
           const nextEsc = pendingVoiceEscalations[0];
           if (deliverEscalationPayloadNow(nextEsc)) {
             pendingVoiceEscalations.shift();
+            if (pendingVoiceEscalations.length > 0) {
+              scheduleVoiceEscalationRetry(900);
+            }
           } else {
             scheduleVoiceEscalationRetry(1200);
           }
@@ -2458,6 +2501,15 @@ async function startServer() {
 
       const registeredVoiceDeliver = (id: string, text: string) => deliverToVoiceWhenIdle(id, text, false);
       activeVoiceDeliverers.add(registeredVoiceDeliver);
+      if (pendingSlot3Reports.length > 0) {
+        setTimeout(() => {
+          if (isClientClosed || pendingSlot3Reports.length === 0) return;
+          const items = pendingSlot3Reports.splice(0, pendingSlot3Reports.length);
+          for (const item of items) {
+            deliverToVoiceWhenIdle(item.id, item.text, false);
+          }
+        }, 4200);
+      }
 
       const deliverWhatsAppEscalationToVoice = (escChatId: string, escSender: string, escQuestion: string) => {
         if (!escChatId) return;
@@ -3974,21 +4026,39 @@ async function startServer() {
                               message,
                               mode: "instruct"
                             }),
+                            onBackoffWait: ({ jobId, waitSec, stepsDone }) => {
+                              dispatchBenReportToUser(
+                                `slot3_backoff_${jobId}`,
+                                `[SLOT3_PROGRESS_NOTICE] agent="Ben" hit temporary Gemini rate limit after ${stepsDone} step(s) and is automatically waiting ${waitSec}s to resume cleanly. Briefly tell Sourabh in 1 sentence that Ben paused ~${waitSec}s for rate limit and will auto-resume (NOT failed).`,
+                                { title: "Ben Auto-Pause (Rate Limit)", body: `Waiting ${waitSec}s cleanly after ${stepsDone} steps before auto-resuming...` }
+                              );
+                            },
                             logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) }),
                             logError: (msg) => logError(msg),
                             onFinished: (doneJob) => {
                               if (doneJob.status === "cancelled") return;
+                              const filesCount = doneJob.checkpoint?.filesTouched?.length || 0;
                               const reportText = doneJob.proposalId
                                 ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | proposal_id="${doneJob.proposalId}". Summary: ${doneJob.summary}. Tell Sourabh clearly what fix/feature Ben sandbox-tested & staged, and ASK his permission before calling review_meera_update(proposal_id="${doneJob.proposalId}", decision="approve").`
                                 : doneJob.status === "paused_checkpoint"
                                   ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=paused_checkpoint | phase=${doneJob.phase || 1}. IMPORTANT: Ben has PAUSED and is IDLE right now waiting for Sourabh's 'Haan' — NEVER claim Ben is still running until you call run_slot3_engineer(continue_job_id="${doneJob.jobId}"). Output: ${doneJob.summary}. Tell Sourabh what Phase ${doneJob.phase || 1} Ben finished and clearly ask if he says YES to continue (pass continue_job_id="${doneJob.jobId}", or cancel_slot3_task to drop).`
-                                  : doneJob.rolledBackProposalId
-                                    ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | rolled_back_proposal="${doneJob.rolledBackProposalId}". Output: ${doneJob.summary || doneJob.error || "Rolled back safely."}. Tell Sourabh honestly that Ben caught an issue after applying and safely rolled back ${doneJob.rolledBackProposalId}.`
-                                    : doneJob.appliedProposalId
-                                      ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | applied_proposal="${doneJob.appliedProposalId}". Output: ${doneJob.summary || "Tested in sandbox, applied live, and post-apply traced cleanly."}. Briefly report Ben's exact verified changes and post-apply trace results to Sourabh in natural Hinglish.`
-                                  : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | files_modified=${doneJob.checkpoint?.filesTouched?.length || 0}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish (never claim files were changed if files_modified=0).`;
+                                  : (doneJob.status === "interrupted" || doneJob.status === "failed")
+                                    ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | files_modified=${filesCount}. IMPORTANT: Ben STOPPED right now (${doneJob.status})! Error/Reason: ${doneJob.error || doneJob.summary || "Stopped unexpectedly."}. Immediately inform Sourabh aloud what stopped Ben and ask if he wants Ben to resume from checkpoint.`
+                                    : doneJob.rolledBackProposalId
+                                      ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | rolled_back_proposal="${doneJob.rolledBackProposalId}". Output: ${doneJob.summary || doneJob.error || "Rolled back safely."}. Tell Sourabh honestly that Ben caught an issue after applying and safely rolled back ${doneJob.rolledBackProposalId}.`
+                                      : doneJob.appliedProposalId
+                                        ? `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | applied_proposal="${doneJob.appliedProposalId}". Output: ${doneJob.summary || "Tested in sandbox, applied live, and post-apply traced cleanly."}. Briefly report Ben's exact verified changes and post-apply trace results to Sourabh in natural Hinglish.`
+                                        : `[SLOT3_ENGINEER_REPORT] agent="Ben" | job_id="${doneJob.jobId}" | status=${doneJob.status} | files_modified=${filesCount}. Output: ${doneJob.summary || doneJob.error || "Completed."}. Briefly report Ben's exact observed outcome/files to Sourabh in natural Hinglish (never claim files were changed if files_modified=0).`;
                               lastBenStatusCheckAt = Date.now();
-                              deliverToVoiceWhenIdle(`slot3_${doneJob.jobId}`, reportText, false);
+                              const toastTitle = doneJob.status === "interrupted" || doneJob.status === "failed"
+                                ? `Ben Stopped (${doneJob.status})`
+                                : doneJob.proposalId
+                                  ? "Ben Update Ready for Approval"
+                                  : `Ben ${doneJob.status}`;
+                              dispatchBenReportToUser(`slot3_${doneJob.jobId}`, reportText, {
+                                title: toastTitle,
+                                body: (doneJob.summary || doneJob.error || doneJob.status).slice(0, 140)
+                              });
                             }
                           });
                           sendSafeToolResponse(

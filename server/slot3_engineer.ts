@@ -113,6 +113,7 @@ export interface BenFailoverContext {
   activeKeyIndex?: number;
   shouldAbort?: () => boolean;
   sleepFn?: (ms: number) => Promise<void>;
+  onBackoffWait?: (info: { pass: number; waitSec: number }) => void;
   logTrace?: (event: string, data?: Record<string, any>) => void;
   generateFn?: (apiKey: string, model: string, contents: any[], systemInstruction?: string, tools?: any[]) => Promise<any>;
 }
@@ -258,8 +259,12 @@ export async function callBenGeminiWithFailover(params: {
     const waitMs = (pass === 0 && quietWaitMs === 0)
       ? 2000
       : Math.max(quietWaitMs, quietPassFloors[pass]);
-    params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec: Math.round(waitMs / 1000) });
-    console.warn(`[Ben Failover] Rate/TPM bucket saturated; quiet sleep ${Math.round(waitMs / 1000)}s (pass ${pass + 1}/${quietPassFloors.length}) before gentle probe...`);
+    const waitSec = Math.round(waitMs / 1000);
+    params.ctx.logTrace?.("SLOT3_RPM_BACKOFF_WAIT", { pass: pass + 1, waitSec });
+    if (pass === 0) {
+      try { params.ctx.onBackoffWait?.({ pass: pass + 1, waitSec }); } catch {}
+    }
+    console.warn(`[Ben Failover] Rate/TPM bucket saturated; quiet sleep ${waitSec}s (pass ${pass + 1}/${quietPassFloors.length}) before gentle probe...`);
     const aborted = await sleepWithAbort(waitMs);
     if (aborted) throw new Error("Ben job cancelled.");
 
@@ -2296,6 +2301,7 @@ export function enqueueSlot3EngineerJob(params: {
   getMcpTools?: () => any[];
   callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
   onTeamMessage?: (msg: { to: "meera"; message: string }) => Promise<any> | any;
+  onBackoffWait?: (info: { jobId: string; pass: number; waitSec: number; stepsDone: number }) => void;
   logTrace: (event: string, data?: Record<string, any>) => void;
   logError: (msg: string) => void;
   onFinished: (job: Slot3JobRecord) => void;
@@ -2371,6 +2377,7 @@ async function runSlot3JobInternal(
     getMcpTools?: () => any[];
     callMcpTool?: (name: string, args: Record<string, any>) => Promise<any>;
     onTeamMessage?: (msg: { to: "meera"; message: string }) => Promise<any> | any;
+    onBackoffWait?: (info: { jobId: string; pass: number; waitSec: number; stepsDone: number }) => void;
     logTrace: (event: string, data?: Record<string, any>) => void;
     logError: (msg: string) => void;
     onFinished: (job: Slot3JobRecord) => void;
@@ -2442,10 +2449,17 @@ async function runSlot3JobInternal(
         .filter(Boolean)
     )
   );
+  let lastBackoffNoticeAt = 0;
   const failoverCtx: BenFailoverContext = {
     apiKeys: keyPoolList,
     baseSlotNumber: params.baseSlotNumber || 3,
     shouldAbort: () => cancelledJobIds.has(job.jobId) || job.status === "cancelled",
+    onBackoffWait: ({ pass, waitSec }) => {
+      const now = Date.now();
+      if (now - lastBackoffNoticeAt < 120_000) return;
+      lastBackoffNoticeAt = now;
+      params.onBackoffWait?.({ jobId: job.jobId, pass, waitSec, stepsDone: job.steps.length });
+    },
     logTrace: params.logTrace
   };
   const models = job.mode === "fast" ? SLOT3_MODELS_FAST : SLOT3_MODELS_DEEP;
