@@ -1039,6 +1039,18 @@ export async function dbDeleteAgentSchedule(id: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Maintenance: Purge stale or failed agent proposals.
+ */
+export async function dbPurgeStaleProposals(): Promise<number> {
+  const db = await getDb();
+  const stmt = db.prepare("DELETE FROM agent_proposals WHERE status IN ('failed', 'not found');");
+  const result = stmt.run();
+  stmt.free();
+  scheduleSave();
+  return result.changes();
+}
+
 export interface AgentJobDbRecord {
   job_id: string;
   goal: string;
