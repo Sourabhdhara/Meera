@@ -160,76 +160,85 @@ export async function callBenGeminiWithFailover(params: {
     return Boolean(params.ctx.shouldAbort?.());
   };
 
-  const tryLoop = async (respectCooldowns: boolean) => {
-    for (const model of params.models) {
-      if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-      let modelUnavailableEverywhere = false;
-      const orderedKeys = keyMultiplexer.rankCandidates(keys, model, "brain3:ben", respectCooldowns);
-      for (const key of orderedKeys) {
-        if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
-        const keyIdx = keys.indexOf(key);
-        const mask = maskApiKey(key);
-        const slotNum = baseSlot + Math.max(0, keyIdx);
-        const releaseLease = keyMultiplexer.acquireSpecificLease("brain3:ben", key);
-        try {
-          const res = params.ctx.generateFn
-            ? await params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
-            : await getBenAiClient(key).models.generateContent({
-                model,
-                contents: params.contents,
-                ...((params.systemInstruction || params.tools)
-                  ? {
-                      config: {
-                        ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
-                        ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
-                      }
-                    }
-                  : {})
-              });
+  const unavailableModels = new Set<string>();
 
-          keyMultiplexer.reportSuccess(key);
-          if (params.ctx.activeKeyIndex !== keyIdx) {
-            const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
-            if (params.ctx.activeKeyIndex !== undefined) {
-              params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
-                fromSlot: prevSlot,
-                toSlot: slotNum,
-                model,
-                keyMask: mask
-              });
+  const tryLoop = async (respectCooldowns: boolean) => {
+    const orderedKeys = keyMultiplexer.rankCandidates(keys, undefined, "brain3:ben", respectCooldowns);
+    for (const key of orderedKeys) {
+      if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
+      const candidateModels = params.models.filter(
+        (m) => !unavailableModels.has(m) && (!respectCooldowns || !keyMultiplexer.isInCooldown(key, m))
+      );
+      if (candidateModels.length === 0) continue;
+
+      const keyIdx = keys.indexOf(key);
+      const mask = maskApiKey(key);
+      const slotNum = baseSlot + Math.max(0, keyIdx);
+      const releaseLease = keyMultiplexer.acquireSpecificLease("brain3:ben", key);
+      try {
+        for (const model of candidateModels) {
+          if (params.ctx.shouldAbort?.()) throw new Error("Ben job cancelled.");
+          try {
+            const res = params.ctx.generateFn
+              ? await params.ctx.generateFn(key, model, params.contents, params.systemInstruction, params.tools)
+              : await getBenAiClient(key).models.generateContent({
+                  model,
+                  contents: params.contents,
+                  ...((params.systemInstruction || params.tools)
+                    ? {
+                        config: {
+                          ...(params.systemInstruction ? { systemInstruction: params.systemInstruction } : {}),
+                          ...(params.tools ? { tools: [{ functionDeclarations: params.tools }] } : {})
+                        }
+                      }
+                    : {})
+                });
+
+            keyMultiplexer.reportSuccess(key);
+            if (params.ctx.activeKeyIndex !== keyIdx) {
+              const prevSlot = baseSlot + (params.ctx.activeKeyIndex ?? 0);
+              if (params.ctx.activeKeyIndex !== undefined) {
+                params.ctx.logTrace?.("SLOT3_KEY_SWITCHED", {
+                  fromSlot: prevSlot,
+                  toSlot: slotNum,
+                  model,
+                  keyMask: mask
+                });
+              }
+              params.ctx.activeKeyIndex = keyIdx;
             }
-            params.ctx.activeKeyIndex = keyIdx;
-          }
-          return { res, modelUsed: model, keySlotUsed: slotNum };
-        } catch (err: any) {
-          lastErr = err;
-          const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
-          const msg = String(err?.message || err);
-          if (kind === "model_not_found") {
-            modelUnavailableEverywhere = true;
+            return { res, modelUsed: model, keySlotUsed: slotNum };
+          } catch (err: any) {
+            lastErr = err;
+            const { kind, cooldownMs } = keyMultiplexer.reportError(key, model, err);
+            const msg = String(err?.message || err);
+            if (kind === "model_not_found") {
+              unavailableModels.add(model);
+              params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
+                slot: slotNum,
+                model,
+                reason: kind,
+                keyMask: mask,
+                error: msg.slice(0, 140)
+              });
+              continue;
+            }
             params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
               slot: slotNum,
               model,
               reason: kind,
+              cooldownSec: Math.round(cooldownMs / 1000),
               keyMask: mask,
               error: msg.slice(0, 140)
             });
-            break;
+            console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); falling back model/key via multiplexer...`);
+            // If the key itself failed auth, stop trying other models on this key and switch key immediately.
+            if (kind === "auth") break;
           }
-          params.ctx.logTrace?.("SLOT3_KEY_FAILED", {
-            slot: slotNum,
-            model,
-            reason: kind,
-            cooldownSec: Math.round(cooldownMs / 1000),
-            keyMask: mask,
-            error: msg.slice(0, 140)
-          });
-          console.warn(`[Ben Failover] Slot ${slotNum} (${mask}) on ${model} failed (${kind}: ${msg.slice(0, 120)}); rotating via multiplexer...`);
-        } finally {
-          releaseLease();
         }
+      } finally {
+        releaseLease();
       }
-      if (modelUnavailableEverywhere) continue;
     }
     return null;
   };

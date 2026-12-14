@@ -828,34 +828,44 @@ export async function callGeminiWithFallback(
   fallbackKey?: string
 ): Promise<any> {
   const poolKeys = resolveMemoryPoolKeys(fallbackKey);
+  const orderedKeys = poolKeys.length > 0
+    ? keyMultiplexer.rankCandidates(poolKeys, undefined, holderId, true)
+    : [];
+  const attemptKeys = orderedKeys.length > 0 ? orderedKeys : (poolKeys.length === 0 ? ["__default_ai__"] : []);
   let lastErr: any = null;
-  for (const m of models) {
-    const orderedKeys = poolKeys.length > 0
-      ? keyMultiplexer.rankCandidates(poolKeys, m, holderId, true)
-      : [];
-    if (poolKeys.length > 0 && orderedKeys.length === 0) continue;
-    const attemptKeys = orderedKeys.length > 0 ? orderedKeys : ["__default_ai__"];
-    for (const k of attemptKeys) {
-      const release = k !== "__default_ai__" ? keyMultiplexer.acquireSpecificLease(holderId, k) : () => { };
-      try {
-        const client = k === "__default_ai__"
-          ? ai
-          : new GoogleGenAI({ apiKey: k, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
-        const res = await client.models.generateContent({
-          model: m,
-          contents: req.contents,
-          config: req.config
-        });
-        if (k !== "__default_ai__") keyMultiplexer.reportSuccess(k);
-        return res;
-      } catch (err: any) {
-        lastErr = err;
-        if (k !== "__default_ai__") keyMultiplexer.reportError(k, m, err);
-        const status = err?.status || err?.code;
-        console.warn(`[Gemini Multiplexer] ${m} notice (${status || err?.message}). Rotating...`);
-      } finally {
-        release();
+  for (const k of attemptKeys) {
+    const candidateModels = k === "__default_ai__"
+      ? models
+      : models.filter((m) => !keyMultiplexer.isInCooldown(k, m));
+    if (candidateModels.length === 0) continue;
+
+    const release = k !== "__default_ai__" ? keyMultiplexer.acquireSpecificLease(holderId, k) : () => { };
+    try {
+      const client = k === "__default_ai__"
+        ? ai
+        : new GoogleGenAI({ apiKey: k, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+      for (const m of candidateModels) {
+        try {
+          const res = await client.models.generateContent({
+            model: m,
+            contents: req.contents,
+            config: req.config
+          });
+          if (k !== "__default_ai__") keyMultiplexer.reportSuccess(k);
+          return res;
+        } catch (err: any) {
+          lastErr = err;
+          let kind: string = "other";
+          if (k !== "__default_ai__") {
+            kind = keyMultiplexer.reportError(k, m, err).kind;
+          }
+          const status = err?.status || err?.code;
+          console.warn(`[Gemini Multiplexer] ${m} notice (${status || err?.message}). Falling back model/key...`);
+          if (kind === "auth") break;
+        }
       }
+    } finally {
+      release();
     }
   }
   throw lastErr || new Error("All multiplexed keys and fallback models exhausted");
