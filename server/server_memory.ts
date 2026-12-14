@@ -1179,7 +1179,9 @@ export async function synthesizeSessionEpisode(
     await dbInsertEpisode(localEpisode);
     console.log(`[Episodic Memory] Persisted session snapshot to disk: "${localEpisode.title}" (${localEpisode.id})`);
   } catch (dbErr: any) {
-    console.warn("[Episodic Memory] Local snapshot db error:", dbErr?.message || dbErr);
+    if (dbErr?.code !== 'EPIPE') {
+      console.warn("[Episodic Memory] Local snapshot db error:", dbErr?.message || dbErr);
+    }
   }
 
   // 2. If API key exists, asynchronously enrich with Gemini AI using multi-model fallback
