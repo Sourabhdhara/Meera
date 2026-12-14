@@ -68,6 +68,20 @@
   let activeColor = "#fbbf24";
   let isDrawingInk = false;
   let isLocked = false;
+  try {
+    isLocked = window.localStorage && window.localStorage.getItem("meera_board_locked") === "true";
+  } catch (e) {}
+
+  function updateLockUI() {
+    if (btnLockMode) {
+      btnLockMode.innerText = isLocked ? "🔒" : "🔓";
+      btnLockMode.title = isLocked ? "Unlock Board" : "Lock Board";
+    }
+    if (inkCanvas) {
+      inkCanvas.style.pointerEvents = isLocked ? "none" : "auto";
+    }
+  }
+  updateLockUI();
   let currentInkPath = null;
   let ws = null;
 
@@ -2420,13 +2434,10 @@
 
   btnLockMode.addEventListener("click", () => {
     isLocked = !isLocked;
-    btnLockMode.innerText = isLocked ? "🔒" : "🔓";
-    btnLockMode.title = isLocked ? "Unlock Board" : "Lock Board";
-    if (isLocked) {
-      inkCanvas.style.pointerEvents = "none";
-    } else {
-      inkCanvas.style.pointerEvents = "auto";
-    }
+    try {
+      if (window.localStorage) window.localStorage.setItem("meera_board_locked", String(isLocked));
+    } catch (e) {}
+    updateLockUI();
   });
 
   document.querySelectorAll(".pen-btn").forEach((btn) => {
