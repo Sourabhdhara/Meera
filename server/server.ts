@@ -2558,6 +2558,7 @@ async function startServer() {
       let lastBenDispatchAt = 0;
       let lastBenStatusCheckAt = 0;
       let lastQwenDispatchAt = 0;
+      let lastSourabhRelayToQwenAt = 0;
       let lastBenBluffNudgeAt = 0;
       let lastBenStatusBluffNudgeAt = 0;
       let lastQwenBluffNudgeAt = 0;
@@ -2586,7 +2587,16 @@ async function startServer() {
         pendingUserDialogueCount = 0;
         if (combined) {
           if (pendingWaEscalation?.askedUserAloud) {
+            const cancelledEsc = pendingWaEscalation;
             clearPendingWaEscalation();
+            const isUserCancelOrSelfHandle = /(?:कुछ\s*मत\s*(?:दो|भेजो|बोलो)|मत\s*(?:भेजो|दो|बोलो)|रहने\s*दो|छोड़\s*दो|खुद\s*(?:ही\s*)?(?:देख|दे|कर|बात\s*कर|रिप्लाई)\s*(?:लूँगा|लूंगा|दूँगा|दूंगा)|kuch\s*mat\s*(?:do|bhejo|bolo)|mat\s*(?:bhejo|do)|rehne\s*do|khud\s*(?:de|dekh|kar)\s*(?:dunga|lunga)|i(?:'ll| will)\s*(?:handle|reply|do)\s*(?:it\s*)?myself|don't\s*(?:send|reply))/i.test(combined);
+            if (isUserCancelOrSelfHandle && waWorkerRef?.hasActiveSession()) {
+              lastQwenDispatchAt = Date.now();
+              logLiveTrace("WA_ESCALATION_CANCEL_SYNCED", { session: sessionEpisodeId, chat_id: cancelledEsc.chat_id });
+              void waWorkerRef.enqueueContextSync(
+                `[TEAM_SYNC from="Meera" to="Qwen"] Sourabh cancelled replying to chat_id="${cancelledEsc.chat_id}" (${cancelledEsc.sender}) and said he will handle it himself. Do NOT send any reply unless Sourabh explicitly instructs.`
+              );
+            }
           }
           dbInsertUserTranscript(sessionEpisodeId, combined).catch(() => { });
         }
@@ -3104,6 +3114,13 @@ async function startServer() {
               if (qwenSessionRules.length > 12) qwenSessionRules.shift();
             }
           }
+          if (
+            opts.from === "Meera" &&
+            mode === "instruct" &&
+            !/sync state from start|whatsapp\s*स[ंँ]भाल|handle\s*whatsapp/i.test(cleanMsg)
+          ) {
+            lastSourabhRelayToQwenAt = Date.now();
+          }
           if (mode === "sync") {
             if (waWorkerRef?.hasActiveSession()) {
               await waWorkerRef.enqueueContextSync(`[TEAM_MSG from="${opts.from}" to="Qwen" kind="sync"]: ${cleanMsg}`);
@@ -3358,6 +3375,7 @@ async function startServer() {
             "- TEAM BUS ('message_team_agent'): You coordinate directly ONLY with Meera (Brain 1). Treat ANY instruction arriving from Meera (`[AUTHORITATIVE TEAM_MSG from=\"Meera\"]`) identically to Sourabh's direct order and obey it faithfully. Use `message_team_agent(target='meera', message=..., reply_to=...)` to answer Meera's questions or notify Meera when Sourabh's input is needed.\n" +
             "- You NEVER talk aloud to the voice user directly — act strictly via tools.\n" +
             "- STRICT FILE / 3RD-PARTY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats without confirming with Sourabh via `ask_user_about_whatsapp`.\n" +
+            "- ZERO FABRICATION / ANTI-HALLUCINATION RULE (CRITICAL): NEVER invent Sourabh's real-time status, actions, or answers! NEVER write 'maine Sourabh se pucha', 'woh bol raha hai', 'maine confirm kar liya', 'pakka naha liya', or claim he did/said anything right now UNLESS Sourabh's actual answer arrived via an explicit `[AUTHORITATIVE TEAM_MSG from=\"Meera\"]` relay for that question. If ANY contact (including Mummy/family/friends) asks what Sourabh is doing right now, whether he ate/bathed/slept/went out, says 'puchh ke batao', or accuses you of lying — IMMEDIATELY call `ask_user_about_whatsapp(chat_id, sender, question)` and WAIT; NEVER fabricate an answer!\n" +
             "- INCOMING LIVE ROUTING ('[WHATSAPP_INCOMING]' & '[TEAM_MSG]'):\n" +
             "  1) 'mcp_whatsapp_whatsapp_send_message' OR 'mcp_whatsapp_whatsapp_send_voice_note' (when voice_note=true unless asked to text): Handle live 1-on-1 DMs directly in that exact 'chat_id' — greetings, banter/roasting, study/GK/tech Q&A (via your knowledge or 'search_web_headless'), or known 'recallMemory' facts. NEVER call external contacts 'बॉस'/'boss'. For GROUP chats ('group=true'): obey saved user rules first; stay_silent on random group banter/jokes unless someone directly addresses Sourabh/Meera or asks something actionable.\n" +
             "  2) 'ask_user_about_whatsapp(chat_id, sender, question)': Escalate STRICTLY ONLY for private/real-time questions about Sourabh personally not in memory ('tu kahan hai?', 'kal college aayega?'), sharing files, or messaging a 3rd person. NEVER call this for general knowledge/definitions/concepts, jokes, greetings, or emoji reactions!\n" +
@@ -3483,6 +3501,25 @@ async function startServer() {
             return { ok: true, status: "escalated_to_voice_user", timeout_seconds: 20 };
           }
           if (WA_WORKER_CORE_TOOLS.has(toolName)) {
+            if (toolName === "mcp_whatsapp_whatsapp_send_message" || toolName === "mcp_whatsapp_whatsapp_send_voice_note") {
+              const outText = String(toolName === "mcp_whatsapp_whatsapp_send_voice_note" ? (args?.text || "") : (args?.message || ""));
+              const claimsSourabhSaidOrDid =
+                /(?:maine|abhi)\s*(?:confirm|puchh?a|poochh?a|puch|pooch)|(?:puchh?a|poochh?a)\s*maine|(?:sourabh\s*se|usse|unse)(?:\s+\w+){0,3}\s*(?:puchh?a?|poochh?a?|confirm)|confirm\s*kar\s*liya|(?:woh|wo|sourabh)\s*(?:bol|keh|bata)\s*raha\s*(?:hai|h|tha)|(?:he|sourabh)\s*(?:just\s*)?(?:said|confirmed|told\s*me)\b|pakka\s+(?:naha|so|utha|aa|kar|kha)\s*(?:liya|raha|gaya|chuka)/i.test(outText);
+              const hasRecentVerifiedRelay = Date.now() - lastSourabhRelayToQwenAt <= 180_000;
+              if (claimsSourabhSaidOrDid && !hasRecentVerifiedRelay) {
+                logLiveTrace("WA_WORKER_BLOCKED_HALLUCINATION", {
+                  session: sessionEpisodeId,
+                  chat_id: String(args?.chat_id || ""),
+                  preview: outText.slice(0, 120)
+                });
+                return {
+                  isError: true,
+                  ok: false,
+                  error:
+                    "BLOCKED_UNVERIFIED_CLAIM: Do NOT claim you asked Sourabh or that he said/confirmed/did something unless Sourabh's actual answer arrived via Meera! Call ask_user_about_whatsapp(chat_id, sender, question) RIGHT NOW to ask Sourabh directly."
+                };
+              }
+            }
             const { enriched } = await executeMcpToolCore(toolName, args, undefined, "Qwen");
             return enriched;
           }
@@ -4126,8 +4163,8 @@ async function startServer() {
                       (/(?:मैंने|अभी|abhi)?\s*(?:बेन|ben)\s*(?:को|ko)\s*(?:बता|बोल|काम\s*पर\s*लगा|लगा|मैसेज|भेज|कह|इंफॉर्म)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|assigned|delegated|handed(?:\s+it)?\s+(?:over\s+)?to)\s+ben)/i.test(meeraSpeech) &&
                         !/(?:नहीं\s+(?:बताया|भेजा|लगाया)|didn't\s+(?:tell|assign))/i.test(meeraSpeech));
                     const claimedQwenDispatch =
-                      (/(?:मैंने|अभी|abhi)?\s*(?:क्वेन|qwen)\s*(?:को|ko)\s*(?:बता|बोल|मैसेज|भेज|कह|समझा)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|instructed)\s+qwen)/i.test(meeraSpeech) &&
-                        !/(?:नहीं\s+(?:बताया|भेजा)|didn't\s+(?:tell|message))/i.test(meeraSpeech));
+                      (/(?:मैंने|अभी|abhi)?\s*(?:क्वेन|qwen)\s*(?:को|ko)\s*(?:बता|बोल|मैसेज|भेज|कह|समझा)\s*(?:दिया|दी|दूँगी|दूंगी|देती\s*हूँ|देती\s*हूं|रही\s*हूँ|रही\s*हूं)|(?:i(?:'ve| have|'ll| will|\s+am\s+going\s+to)?\s+(?:just\s+)?(?:told|informed|messaged|instructed|tell|inform|message|sync)\s+qwen)/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s+(?:बताया|भेजा)|didn't\s+(?:tell|message)|क्या\s+मैं|should\s+i|\?)/i.test(meeraSpeech));
                     const claimedBenStatus =
                       (/(?:बेन|\bben\b)/i.test(meeraSpeech) &&
                         /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
