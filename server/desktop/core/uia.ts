@@ -45,7 +45,7 @@ export interface UIAMatchResult {
 function normalize(s?: string): string {
   return (s || "")
     .toLowerCase()
-    .replace(/[^\w\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -349,8 +349,9 @@ export class UIAutomationEngine {
 
     const normTgt = normalize(rawTgt);
     const phonTgt = phoneticKey(rawTgt);
+    if (!normTgt) return { found: false };
     const tgtTokens = normTgt.split(" ").filter(w => w.length > 1);
-    const phonTokens = tgtTokens.map(phoneticKey);
+    const phonTokens = tgtTokens.map(phoneticKey).filter(Boolean);
 
     // Identify requested control type hint (e.g. "search input", "save button", "view menu")
     let typeHint: string | undefined;
@@ -372,6 +373,7 @@ export class UIAutomationEngine {
     // Strategy 1: Exact Name Match
     for (const el of elements) {
       const elNorm = normalize(el.name);
+      if (!elNorm) continue;
       if (elNorm === normTgt || (cleanTgt && elNorm === cleanTgt)) {
         if (!typeHint || el.type === typeHint || (typeHint === "Edit" && (el.type === "Edit" || el.type === "ComboBox" || el.type === "Document"))) {
           return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_exact_name" };
@@ -382,7 +384,8 @@ export class UIAutomationEngine {
     // Strategy 2: Phonetic Name Match
     for (const el of elements) {
       const elPhon = phoneticKey(el.name);
-      if (elPhon === phonTgt || (cleanPhon && elPhon === cleanPhon)) {
+      if (!elPhon) continue;
+      if ((phonTgt && elPhon === phonTgt) || (cleanPhon && elPhon === cleanPhon)) {
         return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_phonetic_name" };
       }
     }
@@ -416,7 +419,8 @@ export class UIAutomationEngine {
       for (const el of elements) {
         const elNorm = normalize(el.name);
         const elPhon = phoneticKey(el.name);
-        if (elNorm.includes(effectiveTarget) || elPhon.includes(effectivePhon)) {
+        if (!elNorm) continue;
+        if (elNorm.includes(effectiveTarget) || (effectivePhon && elPhon.includes(effectivePhon))) {
           if (!typeHint || el.type === typeHint || (typeHint === "Edit" && (el.type === "Edit" || el.type === "ComboBox" || el.type === "Document"))) {
             return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_substring" };
           }

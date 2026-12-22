@@ -275,17 +275,18 @@ public class WinDesktopManager {
 export class WindowEngine {
   private runPowerShell(script: string, timeoutMs: number = 6000): Promise<{ ok: boolean; stdout: string; stderr: string }> {
     return new Promise((resolve) => {
-      const cleanScript = `[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal';\r\n$ProgressPreference = 'SilentlyContinue';\r\n` + script;
-      const encoded = Buffer.from(cleanScript, "utf16le").toString("base64");
+      const cleanScript = `[System.Diagnostics.Process]::GetCurrentProcess().PriorityClass = 'BelowNormal';\r\n$ProgressPreference = 'SilentlyContinue';\r\n` + script + "\r\n";
       const child = spawn("powershell.exe", [
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy", "Bypass",
-        "-EncodedCommand", encoded
+        "-Command", "-"
       ], {
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"]
+        stdio: ["pipe", "pipe", "pipe"]
       });
+      child.stdin?.on("error", () => {});
+      child.stdin?.end(cleanScript, "utf8");
 
       let stdout = "";
       let stderr = "";
