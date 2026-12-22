@@ -241,6 +241,15 @@ class GeminiKeyMultiplexer {
     return crypto.createHash("sha256").update(apiKey).digest("hex").slice(0, 16);
   }
 
+  getKeyIdForKey(apiKey: string): string {
+    const clean = String(apiKey || "").trim();
+    return clean ? this.getKeyId(clean) : "";
+  }
+
+  getPinnedKey(holderId: string): string | undefined {
+    return this.pinnedKeys.get(holderId);
+  }
+
   private getState(apiKey: string, now = Date.now()): MultiplexKeyState {
     const id = this.getKeyId(apiKey);
     const todayId = getGeminiPacificDayId(now);

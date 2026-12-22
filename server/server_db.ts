@@ -16,6 +16,18 @@ let initPromise: Promise<Database> | null = null;
 
 // Debounced disk flush to maximize SQLite write performance without blocking
 let saveTimer: NodeJS.Timeout | null = null;
+let lastBackupRotateAtMs = 0;
+const BACKUP_ROTATE_INTERVAL_MS = 30_000;
+
+function writeFileSynced(filePath: string, data: Buffer): void {
+  const fd = fs.openSync(filePath, "w");
+  try {
+    fs.writeFileSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
 export function flushToDiskSync(): void {
   if (!dbInstance) return;
@@ -27,28 +39,48 @@ export function flushToDiskSync(): void {
     }
     const data = dbInstance.export();
     const buffer = Buffer.from(data);
-    // Keep the last known-good SQLite image before replacing the live file.
-    // This makes a sudden power loss recoverable even if the next write is
-    // interrupted or the live file is later zero-filled.
-    if (fs.existsSync(dbPath)) {
-      const backupPath = `${dbPath}.backup`;
+    const nowMs = Date.now();
+    const backupPath = `${dbPath}.backup`;
+    const shouldRotateBackup = !fs.existsSync(backupPath) || (nowMs - lastBackupRotateAtMs >= BACKUP_ROTATE_INTERVAL_MS);
+    // Keep last known-good SQLite images before replacing the live file.
+    if (shouldRotateBackup && fs.existsSync(dbPath)) {
       try {
         const existing = fs.readFileSync(dbPath);
         const header = Buffer.from("SQLite format 3\u0000", "ascii");
         if (existing.length >= 100 && existing.subarray(0, 16).equals(header)) {
-          fs.copyFileSync(dbPath, backupPath);
+          // Rotate .backup.2 -> .backup.3, .backup.1 -> .backup.2, .backup -> .backup.1
+          for (let gen = 2; gen >= 1; gen--) {
+            const src = `${dbPath}.backup.${gen}`;
+            const dst = `${dbPath}.backup.${gen + 1}`;
+            if (fs.existsSync(src)) {
+              try { fs.copyFileSync(src, dst); } catch {}
+            }
+          }
+          if (fs.existsSync(backupPath)) {
+            try { fs.copyFileSync(backupPath, `${dbPath}.backup.1`); } catch {}
+          }
+          const bakTmp = `${backupPath}.tmp.${nowMs}`;
+          writeFileSynced(bakTmp, existing);
+          fs.renameSync(bakTmp, backupPath);
+          lastBackupRotateAtMs = nowMs;
         }
       } catch (backupErr) {
         console.warn("[SQLite] Could not refresh database backup:", backupErr);
       }
     }
-    const tmpPath = `${dbPath}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmpPath, buffer);
+    const tmpPath = `${dbPath}.tmp.${nowMs}`;
+    writeFileSynced(tmpPath, buffer);
     fs.renameSync(tmpPath, dbPath);
-    // Also seed the backup on the first successful save, when no previous
-    // live database existed yet.
-    try { fs.copyFileSync(dbPath, `${dbPath}.backup`); } catch (backupErr) {
-      console.warn("[SQLite] Could not write database backup:", backupErr);
+    // Seed initial backup immediately on first-ever save when no backup exists yet.
+    if (!fs.existsSync(backupPath)) {
+      try {
+        const bakTmp = `${backupPath}.tmp.${nowMs}`;
+        writeFileSynced(bakTmp, buffer);
+        fs.renameSync(bakTmp, backupPath);
+        lastBackupRotateAtMs = nowMs;
+      } catch (backupErr) {
+        console.warn("[SQLite] Could not seed initial database backup:", backupErr);
+      }
     }
   } catch (err) {
     console.error("[SQLite] Error saving database to disk:", err);
@@ -90,6 +122,19 @@ export async function getDb(): Promise<Database> {
     }
 
     const backupPath = `${dbPath}.backup`;
+    const backupCandidates = [
+      backupPath,
+      `${dbPath}.backup.1`,
+      `${dbPath}.backup.2`,
+      `${dbPath}.backup.3`
+    ];
+    const archiveCorrupt = (filePath: string) => {
+      try {
+        if (fs.existsSync(filePath)) {
+          fs.renameSync(filePath, `${filePath}.corrupt.${Date.now()}`);
+        }
+      } catch {}
+    };
     const isValidSqlite = (filePath: string): boolean => {
       try {
         const bytes = fs.readFileSync(filePath);
@@ -106,25 +151,26 @@ export async function getDb(): Promise<Database> {
     };
 
     const liveDbUsable = fs.existsSync(dbPath) && isValidSqlite(dbPath);
-    const backupDbUsable = fs.existsSync(backupPath) && isValidSqlite(backupPath);
+    const usableBackupPath = !liveDbUsable
+      ? backupCandidates.find((p) => fs.existsSync(p) && isValidSqlite(p))
+      : undefined;
 
     if (liveDbUsable) {
       db = new SQL.Database(fs.readFileSync(dbPath));
       dbRecoveryState = "NORMAL";
       console.log(`[SQLite] Opened database from ${dbPath}`);
-    } else if (backupDbUsable) {
-      // The live DB is bad, but the last known-good backup is usable: replace
-      // the live file with the backup so all saved memories/settings return.
-      try { fs.unlinkSync(dbPath); } catch {}
-      fs.copyFileSync(backupPath, dbPath);
-      db = new SQL.Database(fs.readFileSync(dbPath));
+    } else if (usableBackupPath) {
+      // Live DB is bad, restore from newest verified backup generation and archive corrupt file.
+      archiveCorrupt(dbPath);
+      const restoreBuf = fs.readFileSync(usableBackupPath);
+      writeFileSynced(dbPath, restoreBuf);
+      db = new SQL.Database(restoreBuf);
       dbRecoveryState = "RESTORED_FROM_BACKUP";
-      console.warn(`[SQLite] Restored corrupted database from ${backupPath}`);
+      console.warn(`[SQLite] Restored corrupted database from ${usableBackupPath}`);
     } else {
-      // Live DB and backup are missing or unusable (both corrupt or fresh setup).
-      // Start clean; unified notification triggers: "Database is missing or corrupted. Fresh new database created."
-      try { if (fs.existsSync(dbPath)) fs.unlinkSync(dbPath); } catch {}
-      try { if (fs.existsSync(backupPath)) fs.unlinkSync(backupPath); } catch {}
+      // Archive corrupt files instead of deleting so manual recovery remains possible.
+      archiveCorrupt(dbPath);
+      for (const bp of backupCandidates) archiveCorrupt(bp);
       dbRecoveryState = "FRESH_DB_CREATED";
       console.warn("[SQLite] Database is missing or corrupted. Fresh new database initialized.");
       db = new SQL.Database();

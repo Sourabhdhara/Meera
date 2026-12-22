@@ -1241,8 +1241,9 @@ async function startServer() {
     const brief = String(planPrompt || "").trim();
     if (!brief) return null;
     const keyPool = resolveBenKeyPool();
-    const livePool = getGeminiKeyPool();
-    const pool = Array.from(new Set([...(keyPool.apiKeys || []), ...(livePool.keys || []), fallbackKey, livePool.workerKey, livePool.voiceKey].map((k) => String(k || "").trim()).filter(Boolean)));
+    const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
+    const nonVoiceKeys = (keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter((k) => k && (!pinnedVoiceKey || k !== pinnedVoiceKey));
+    const pool = Array.from(new Set(nonVoiceKeys));
     const key = pool[0];
     if (!key) return null;
     const plannerAi = new GoogleGenAI({ apiKey: key });
@@ -1478,11 +1479,11 @@ async function startServer() {
         return res.status(400).json({ ok: false, error: "imageBase64 is required." });
       }
       const keyPool = resolveBenKeyPool();
-      const livePool = getGeminiKeyPool();
-      const fallbackKeys = Array.from(new Set([...(keyPool.apiKeys || []), ...(livePool.keys || []), livePool.workerKey, livePool.voiceKey].map((k) => String(k || "").trim()).filter(Boolean)));
+      const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
+      const fallbackKeys = Array.from(new Set((keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter((k) => k && (!pinnedVoiceKey || k !== pinnedVoiceKey))));
       const apiKey = fallbackKeys[0] || "";
       if (!apiKey) {
-        logError("BOARD_OCR_NO_KEY: key pool empty");
+        logError("BOARD_OCR_NO_KEY: non-voice key pool empty");
         return res.json({ ok: false, kind: "drawing" });
       }
       const ai = new GoogleGenAI({ apiKey });
@@ -1796,16 +1797,20 @@ async function startServer() {
 
   const resolveBenKeyPool = () => {
     const livePool = getGeminiKeyPool();
-    const reserve = (livePool.reserveKeys || []).map((k) => String(k || "").trim()).filter(Boolean);
+    const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
+    const isNotVoice = (k: string) => Boolean(k) && (!pinnedVoiceKey || k !== pinnedVoiceKey);
+    const reserve = (livePool.reserveKeys || []).map((k) => String(k || "").trim()).filter(isNotVoice);
     if (reserve.length > 0) {
       return { apiKeys: reserve, baseSlotNumber: 3, usingLabel: `slot3+_dynamic_pool(${reserve.length})` };
     }
-    const fallbackKey = livePool.workerKey || livePool.voiceKey || "";
-    const slotNum = livePool.workerKey ? 2 : 1;
+    const nonVoiceFallback = [livePool.workerKey, ...(livePool.keys || [])]
+      .map((k) => String(k || "").trim())
+      .find(isNotVoice) || "";
+    const slotNum = nonVoiceFallback ? Math.max(1, (livePool.keys || []).indexOf(nonVoiceFallback) + 1) : 0;
     return {
-      apiKeys: fallbackKey ? [fallbackKey] : [],
+      apiKeys: nonVoiceFallback ? [nonVoiceFallback] : [],
       baseSlotNumber: slotNum,
-      usingLabel: livePool.workerKey ? "slot_2_fallback" : "slot_1_shared"
+      usingLabel: nonVoiceFallback ? `slot_${slotNum}_non_voice` : "voice_only_locked"
     };
   };
 
@@ -2208,7 +2213,15 @@ async function startServer() {
     console.log("Client WebSocket connected to /live");
     activeLiveClients.add(clientWs);
     const keyPool = getGeminiKeyPool();
-    const initialVoiceKey = keyMultiplexer.rankCandidates(keyPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true)[0] || keyPool.voiceKey || "";
+    const bootSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
+    let persistedVoiceKeyId = typeof bootSettings?.lastWorkingVoiceKeyId === "string" ? bootSettings.lastWorkingVoiceKeyId.trim() : "";
+    const savedVoiceKey = persistedVoiceKeyId
+      ? keyPool.keys.find((k) => keyMultiplexer.getKeyIdForKey(k) === persistedVoiceKeyId && !keyMultiplexer.isInCooldown(k, "gemini-3.1-flash-live-preview"))
+      : undefined;
+    const initialVoiceKey = savedVoiceKey
+      || keyMultiplexer.rankCandidates(keyPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true)[0]
+      || keyPool.voiceKey
+      || "";
     let apiKey = initialVoiceKey;
     const workerApiKey = keyPool.workerKey || apiKey;
     const reserveApiKeys = keyPool.reserveKeys || [];
@@ -3639,6 +3652,12 @@ async function startServer() {
                   receivedAnyUpstreamPacket = true;
                   reconnectionAttempts = 0;
                   keyMultiplexer.reportSuccess(apiKey);
+                  const activeKeyId = keyMultiplexer.getKeyIdForKey(apiKey);
+                  if (activeKeyId && activeKeyId !== persistedVoiceKeyId) {
+                    persistedVoiceKeyId = activeKeyId;
+                    dbSetSettingsPatch({ lastWorkingVoiceKeyId: activeKeyId }).catch(() => {});
+                    console.log(`[KeyVault] Persisted healthy Voice key slot ${Math.max(1, getGeminiKeyPool().keys.indexOf(apiKey) + 1)} (${activeKeyId}).`);
+                  }
                 }
                 if ((message as any)?.sessionResumptionUpdate?.newHandle) {
                   resumptionHandle = (message as any).sessionResumptionUpdate.newHandle;
@@ -5202,7 +5221,7 @@ async function startServer() {
           clientWs.send(JSON.stringify({ type: "status", status: "connected" }));
 
           // Warm Open-Loop Continuity Greeting (Proactive Initiative)
-          if (!hasGreetedThisSession && !isReconnect) {
+          if (!hasGreetedThisSession) {
             if (greetingTimer) clearTimeout(greetingTimer);
             greetingTimer = setTimeout(async () => {
               if (

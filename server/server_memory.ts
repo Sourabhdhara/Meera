@@ -200,13 +200,15 @@ const memoryClusterIndex = new MemoryClusterIndex();
 
 function resolveMemoryPoolKeys(fallbackKey?: string): string[] {
   const pool = getGeminiKeyPool();
-  const reserve = (pool?.reserveKeys || []).map((k) => String(k || "").trim()).filter(Boolean);
-  // Keep Slot 1 (Meera) & Slot 2 (Qwen) isolated whenever the 10-key reserve pool exists;
-  // consolidation/embeddings rotate strictly across the remaining reserve keys via keyMultiplexer.
+  const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
+  const notVoice = (k: string) => Boolean(k) && (!pinnedVoiceKey || k !== pinnedVoiceKey);
+  const reserve = (pool?.reserveKeys || []).map((k) => String(k || "").trim()).filter(notVoice);
+  // Plan A strict Voice isolation: keep the active Voice key (Slot 1 or failover slot)
+  // and Slot 2 (Qwen) out of background memory/embedding rotations whenever reserve keys exist.
   if (reserve.length > 0) return reserve;
-  const merged = new Set<string>((pool?.keys || []).filter(Boolean));
+  const merged = new Set<string>((pool?.keys || []).map((k) => String(k || "").trim()).filter(notVoice));
   const cleanFallback = String(fallbackKey || "").trim();
-  if (cleanFallback) merged.add(cleanFallback);
+  if (cleanFallback && notVoice(cleanFallback)) merged.add(cleanFallback);
   return Array.from(merged);
 }
 
