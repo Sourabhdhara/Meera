@@ -8,8 +8,6 @@ import * as fs from "fs";
 import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
-import { MEERA_CORE_REGISTRY } from "./dispatcher/registry";
-import { pruneTools } from "./dispatcher/pruner";
 import {
   setCachedExtLlmConfig,
   getCachedExtLlmConfig,
@@ -2847,31 +2845,6 @@ async function startServer() {
               };
             }
           }
-          // Phase 3 read-only shadow evaluation: logs pruner hit/miss without altering execution or logging private content.
-          try {
-            const shadowBrain = sourceBrain === "Qwen" ? "qwen" : "meera";
-            if (MEERA_CORE_REGISTRY.some((t) => t.name === actualToolName)) {
-              const latestUtterance = dialogueHistory
-                .filter((d) => d.role === "user")
-                .slice(-1)[0]?.text || "";
-              if (latestUtterance) {
-                const picked = pruneTools({
-                  query: latestUtterance,
-                  brain: shadowBrain,
-                  tools: MEERA_CORE_REGISTRY,
-                  alwaysOnNames: ["recallMemory", "message_team_agent", "find_tools"],
-                  maxTools: 12,
-                });
-                const inTop12 = picked.some((t) => t.name === actualToolName);
-                logLiveTrace(inTop12 ? "DISPATCHER_SHADOW_HIT" : "DISPATCHER_SHADOW_MISS", {
-                  session: sessionEpisodeId,
-                  brain: shadowBrain,
-                  tool: actualToolName,
-                  pickedCount: picked.length,
-                });
-              }
-            }
-          } catch { }
           logCommand(`MCP_CALL ${actualToolName} ${JSON.stringify(mcpArgs)}`);
           const rawOutput = await mcpManager.call(actualToolName, mcpArgs);
 
