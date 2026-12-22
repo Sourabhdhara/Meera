@@ -1235,7 +1235,7 @@ export async function synthesizeSessionEpisode(
     }
   }
 
-  // 2. Prefer external free text LLM (Groq/OpenRouter) first so Gemini Slot 3+ stays reserved for Ben/OCR/Embeddings.
+  // 2. Prefer external free text LLM (Groq) first so Gemini Slot 3+ stays reserved for Ben/OCR/Embeddings.
   const cleanKey = resolveMemoryPoolKeys(apiKey)[0] || "";
   const extFirstEpisode = isExtLlmConfigured();
   if (!extFirstEpisode && !cleanKey) return localEpisode;

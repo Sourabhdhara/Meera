@@ -1,11 +1,11 @@
 /**
- * Optional zero-dependency OpenAI-compatible text LLM client (Groq / OpenRouter).
+ * Optional zero-dependency Groq text LLM client.
  * Used as a free-tier offload for background text tasks (Memory Consolidation,
- * Session Diary, Study Board AI Planner) so Gemini keys stay dedicated to Live Voice & Qwen.
+ * Session Diary, Study Board AI Planner) so Gemini keys stay dedicated to Live Voice, Qwen & Ben.
  * Strictly opt-in: returns null whenever disabled or unconfigured.
  */
 
-export type ExtLlmProvider = "none" | "groq" | "openrouter";
+export type ExtLlmProvider = "none" | "groq";
 
 export interface ExtLlmConfig {
   provider: ExtLlmProvider;
@@ -13,34 +13,28 @@ export interface ExtLlmConfig {
   model: string;
 }
 
-const PROVIDER_DEFAULTS: Record<Exclude<ExtLlmProvider, "none">, { baseUrl: string; modelsUrl: string; defaultModel: string }> = {
-  groq: {
-    baseUrl: "https://api.groq.com/openai/v1/chat/completions",
-    modelsUrl: "https://api.groq.com/openai/v1/models",
-    defaultModel: "openai/gpt-oss-20b"
-  },
-  openrouter: {
-    baseUrl: "https://openrouter.ai/api/v1/chat/completions",
-    modelsUrl: "https://openrouter.ai/api/v1/models",
-    defaultModel: "openrouter/free"
-  }
-};
+const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
+const GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b";
 
 export function normalizeExtLlmProvider(raw: any): ExtLlmProvider {
   const s = String(raw || "").trim().toLowerCase();
-  if (s === "groq" || s === "openrouter") return s;
+  if (s === "groq") return "groq";
   return "none";
 }
 
 export function getExtLlmDefaultModel(provider: ExtLlmProvider): string {
-  if (provider === "none") return "";
-  return PROVIDER_DEFAULTS[provider].defaultModel;
+  return provider === "groq" ? GROQ_DEFAULT_MODEL : "";
 }
 
 let cachedExtLlmConfig: ExtLlmConfig = { provider: "none", apiKey: "", model: "" };
 
 export function setCachedExtLlmConfig(cfg: Partial<ExtLlmConfig>): void {
   const provider = normalizeExtLlmProvider(cfg.provider);
+  if (provider === "none") {
+    cachedExtLlmConfig = { provider: "none", apiKey: "", model: "" };
+    return;
+  }
   const apiKey = String(cfg.apiKey || "").trim();
   const model = String(cfg.model || "").trim() || getExtLlmDefaultModel(provider);
   cachedExtLlmConfig = { provider, apiKey, model };
@@ -67,11 +61,8 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
   const cfg = opts.configOverride || cachedExtLlmConfig;
   if (!cfg || cfg.provider === "none" || !cfg.apiKey) return null;
 
-  const meta = PROVIDER_DEFAULTS[cfg.provider];
-  const primaryModel = cfg.model || meta.defaultModel;
-  const fallbackModels = cfg.provider === "openrouter"
-    ? Array.from(new Set([primaryModel, "openrouter/free", "google/gemma-4-31b-it:free", "nvidia/nemotron-3.5-lightning:free"]))
-    : Array.from(new Set([primaryModel, "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"]));
+  const primaryModel = cfg.model || GROQ_DEFAULT_MODEL;
+  const fallbackModels = Array.from(new Set([primaryModel, "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"]));
   const messages: Array<{ role: "system" | "user"; content: string }> = [];
   if (opts.system && opts.system.trim()) {
     messages.push({ role: "system", content: opts.system.trim() });
@@ -82,10 +73,6 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
     "Content-Type": "application/json",
     "Authorization": `Bearer ${cfg.apiKey}`
   };
-  if (cfg.provider === "openrouter") {
-    headers["HTTP-Referer"] = "http://127.0.0.1:3000";
-    headers["X-Title"] = "MEERA";
-  }
 
   let lastErr: any = null;
   for (const model of fallbackModels) {
@@ -101,7 +88,7 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
     const timeoutMs = Math.max(3000, Math.min(opts.timeoutMs || 20000, 45000));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(meta.baseUrl, {
+      const res = await fetch(GROQ_CHAT_URL, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
@@ -131,7 +118,7 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
 
 async function discoverGroqChatModels(apiKey: string): Promise<string[]> {
   try {
-    const res = await fetch(PROVIDER_DEFAULTS.groq.modelsUrl, {
+    const res = await fetch(GROQ_MODELS_URL, {
       headers: { "Authorization": `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(8000)
     });
@@ -159,9 +146,9 @@ async function discoverGroqChatModels(apiKey: string): Promise<string[]> {
 export async function validateExtLlmConfig(
   cfg: ExtLlmConfig
 ): Promise<{ ok: boolean; error?: string; sample?: string; resolvedModel?: string }> {
-  const candidates = cfg.provider === "groq"
-    ? Array.from(new Set([cfg.model || PROVIDER_DEFAULTS.groq.defaultModel, ...(await discoverGroqChatModels(cfg.apiKey))]))
-    : [cfg.model || PROVIDER_DEFAULTS.openrouter.defaultModel];
+  const candidates = Array.from(
+    new Set([cfg.model || GROQ_DEFAULT_MODEL, ...(await discoverGroqChatModels(cfg.apiKey))])
+  );
 
   let lastErr = "Provider returned an empty response.";
   for (const candidateModel of candidates) {
