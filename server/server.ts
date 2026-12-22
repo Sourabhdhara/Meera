@@ -3890,6 +3890,14 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "reauthorize_google_workspace",
+                    description: "Archives expired/old Google Workspace (Gmail, Drive, Docs, Sheets) OAuth tokens and restarts the google-docs MCP server so Chrome opens a fresh Google OAuth sign-in tab. Use whenever Sourabh explicitly says 'Google re-authorize karo', 'Gmail login dubara kholo', or 'account switch karo'.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {}
+                    }
+                  },
+                  {
                     name: "review_meera_update",
                     description: "Approves (applies + builds + git commits with rollback snapshot), rejects, OR rolls back an applied MEERA update proposal when Sourabh confirms or reports an issue.",
                     parameters: {
@@ -5067,6 +5075,42 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, result);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
+                        }
+                      })();
+                    } else if (fc.name === "reauthorize_google_workspace") {
+                      (async () => {
+                        try {
+                          const cfgDir = path.join(os.homedir(), ".config", "google-docs-mcp");
+                          const stamp = Date.now();
+                          const archived: string[] = [];
+                          for (const entry of ["accounts.json", "token.json", "accounts"]) {
+                            const full = path.join(cfgDir, entry);
+                            if (fs.existsSync(full)) {
+                              try {
+                                fs.renameSync(full, `${full}.expired.${stamp}.bak`);
+                                archived.push(entry);
+                              } catch { }
+                            }
+                          }
+                          logLiveTrace("MCP_MANUAL_REAUTH_TRIGGERED", { session: sessionEpisodeId, server: "google-docs", archived });
+                          const reauthTsMap: Map<string, number> = ((globalThis as any).__meeraGoogleReauthTs ||= new Map<string, number>());
+                          reauthTsMap.set("google-docs", stamp);
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            ok: true,
+                            status: "reauth_started",
+                            archived,
+                            message: "Archived old Google tokens and restarting google-docs MCP. Chrome should open the fresh Google OAuth sign-in tab in a few seconds. Tell Sourabh to click Allow in Chrome; do NOT claim sign-in is already finished."
+                          });
+                          void (async () => {
+                            try {
+                              await mcpManager.stop("google-docs");
+                              await mcpManager.start("google-docs");
+                            } catch (reErr: any) {
+                              logError(`GOOGLE_DOCS_MANUAL_REAUTH_FAIL: ${reErr?.message || reErr}`);
+                            }
+                          })();
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
                       })();
                     } else if (fc.name === "mcp_open_config") {

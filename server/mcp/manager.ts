@@ -263,6 +263,7 @@ export class McpManager {
 
   async stop(id: string) {
     this.manuallyStopped.add(id);
+    this.pendingAuthUrls.delete(id);
     const child = this.processes.get(id);
     if (child) {
       try {
