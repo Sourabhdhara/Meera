@@ -171,3 +171,158 @@ export async function validateExtLlmConfig(
   }
   return { ok: false, error: lastErr };
 }
+
+function normalizeSchemaTypes(node: any): any {
+  if (!node || typeof node !== "object") return node;
+  if (Array.isArray(node)) return node.map(normalizeSchemaTypes);
+  const out: Record<string, any> = {};
+  for (const [k, v] of Object.entries(node)) {
+    if (k === "type" && typeof v === "string") {
+      out[k] = v.toLowerCase();
+    } else if (k === "properties" && v && typeof v === "object") {
+      const props: Record<string, any> = {};
+      for (const [pk, pv] of Object.entries(v)) props[pk] = normalizeSchemaTypes(pv);
+      out[k] = props;
+    } else {
+      out[k] = normalizeSchemaTypes(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Gemini-compatible tool-calling adapter backed by Groq (used by Ben fallback on RPM/RPD).
+ * Converts Gemini contents + functionDeclarations -> OpenAI chat/tools -> Gemini-shaped response.
+ */
+export async function callExtLlmGeminiCompat(params: {
+  contents: any[];
+  systemInstruction?: string;
+  tools?: any[];
+  timeoutMs?: number;
+}): Promise<{ res: any; modelUsed: string } | null> {
+  const cfg = cachedExtLlmConfig;
+  if (!cfg || cfg.provider !== "groq" || !cfg.apiKey) return null;
+
+  const messages: Array<Record<string, any>> = [];
+  if (params.systemInstruction && params.systemInstruction.trim()) {
+    messages.push({ role: "system", content: params.systemInstruction.trim() });
+  }
+
+  for (const item of params.contents || []) {
+    const role = item?.role === "model" ? "assistant" : "user";
+    const parts: any[] = Array.isArray(item?.parts) ? item.parts : [];
+    const textParts: string[] = [];
+    const toolCalls: any[] = [];
+    const toolResponses: any[] = [];
+
+    for (const p of parts) {
+      if (typeof p?.text === "string" && p.text) textParts.push(p.text);
+      else if (p?.functionCall) {
+        toolCalls.push({
+          id: `call_${Math.random().toString(36).slice(2, 10)}`,
+          type: "function",
+          function: {
+            name: String(p.functionCall.name || ""),
+            arguments: JSON.stringify(p.functionCall.args || {})
+          }
+        });
+      } else if (p?.functionResponse) {
+        toolResponses.push({
+          name: String(p.functionResponse.name || "tool"),
+          response: p.functionResponse.response
+        });
+      }
+    }
+
+    if (toolResponses.length > 0) {
+      const compact = toolResponses
+        .map((tr) => `[TOOL_RESULT ${tr.name}]: ${JSON.stringify(tr.response ?? {}).slice(0, 6000)}`)
+        .join("\n");
+      messages.push({ role: "user", content: compact });
+    } else if (toolCalls.length > 0) {
+      messages.push({
+        role: "assistant",
+        content: textParts.join("\n") || null,
+        tool_calls: toolCalls
+      });
+    } else if (textParts.length > 0) {
+      messages.push({ role, content: textParts.join("\n") });
+    }
+  }
+
+  const openaiTools = (params.tools || []).map((t: any) => ({
+    type: "function",
+    function: {
+      name: String(t.name || ""),
+      description: String(t.description || "").slice(0, 300),
+      parameters: normalizeSchemaTypes(t.parameters || { type: "object", properties: {} })
+    }
+  }));
+
+  const fallbackModels = Array.from(
+    new Set(["openai/gpt-oss-120b", cfg.model || GROQ_DEFAULT_MODEL, "openai/gpt-oss-20b"])
+  );
+
+  for (const model of fallbackModels) {
+    const body: Record<string, any> = {
+      model,
+      messages,
+      temperature: 0.2
+    };
+    if (openaiTools.length > 0) {
+      body.tools = openaiTools;
+      body.tool_choice = "auto";
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Math.max(8000, params.timeoutMs || 35000));
+    try {
+      const res = await fetch(GROQ_CHAT_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": `Bearer ${cfg.apiKey}`
+        },
+        body: JSON.stringify(body),
+        signal: controller.signal
+      });
+      if (!res.ok) {
+        if (res.status === 404 || res.status === 429 || res.status === 413) continue;
+        return null;
+      }
+      const json: any = await res.json();
+      const msg = json?.choices?.[0]?.message;
+      if (!msg) continue;
+      const outText = typeof msg.content === "string" ? msg.content : "";
+      const outParts: any[] = [];
+      if (outText) outParts.push({ text: outText });
+      const functionCalls: Array<{ name: string; args: Record<string, any> }> = [];
+      for (const tc of Array.isArray(msg.tool_calls) ? msg.tool_calls : []) {
+        const fnName = String(tc?.function?.name || "");
+        let parsedArgs: Record<string, any> = {};
+        try {
+          parsedArgs = JSON.parse(String(tc?.function?.arguments || "{}"));
+        } catch {
+          parsedArgs = {};
+        }
+        if (fnName) {
+          functionCalls.push({ name: fnName, args: parsedArgs });
+          outParts.push({ functionCall: { name: fnName, args: parsedArgs } });
+        }
+      }
+      return {
+        modelUsed: `groq/${model}`,
+        res: {
+          text: outText,
+          functionCalls,
+          candidates: [{ content: { role: "model", parts: outParts } }],
+          usageMetadata: json?.usage ? { totalTokenCount: Number(json.usage.total_tokens) || 0 } : undefined
+        }
+      };
+    } catch {
+      continue;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return null;
+}

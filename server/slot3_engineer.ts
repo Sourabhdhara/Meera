@@ -10,6 +10,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import puppeteer from "puppeteer-core";
 import { executeDesktopTool, getDesktopToolSchemas } from "./desktop/index";
 import { isProtectedPath } from "./dispatcher/guards";
+import { callExtLlmGeminiCompat, isExtLlmConfigured } from "./ext_llm";
 import {
   AgentJobDbRecord,
   AgentProposalRecord,
@@ -330,6 +331,20 @@ export async function callBenGeminiWithFailover(params: {
 
   const firstAttempt = await tryLoop(true);
   if (firstAttempt) return firstAttempt;
+
+  // Fallback to Groq (both RPM & RPD exhaustion) so Ben never stalls when all Gemini Slot 3+ keys are in cooldown.
+  if (!params.ctx.generateFn && isExtLlmConfigured()) {
+    const groqOut = await callExtLlmGeminiCompat({
+      contents: params.contents,
+      systemInstruction: params.systemInstruction,
+      tools: params.tools
+    });
+    if (groqOut) {
+      params.ctx.logTrace?.("SLOT3_GROQ_FALLBACK", { model: groqOut.modelUsed });
+      console.log(`[Ben Failover] All Gemini Slot 3+ keys in cooldown; continued seamlessly on ${groqOut.modelUsed}.`);
+      return { res: groqOut.res, modelUsed: groqOut.modelUsed, keySlotUsed: 0 };
+    }
+  }
 
   // During sustained 429/TPM backoff, wait quietly for the whole sliding window to drain
   // rather than waking early on 1 key and firing 40 retries.
