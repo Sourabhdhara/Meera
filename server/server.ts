@@ -2207,13 +2207,16 @@ async function startServer() {
   wss.on("connection", async (clientWs) => {
     console.log("Client WebSocket connected to /live");
     activeLiveClients.add(clientWs);
-    clientWs.on("close", () => {
-      activeLiveClients.delete(clientWs);
-    });
     const keyPool = getGeminiKeyPool();
-    const apiKey = keyPool.voiceKey;
+    const initialVoiceKey = keyMultiplexer.rankCandidates(keyPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true)[0] || keyPool.voiceKey || "";
+    let apiKey = initialVoiceKey;
     const workerApiKey = keyPool.workerKey || apiKey;
     const reserveApiKeys = keyPool.reserveKeys || [];
+
+    clientWs.on("close", () => {
+      activeLiveClients.delete(clientWs);
+      keyMultiplexer.releaseHold("brain1:voice");
+    });
 
     if (!apiKey) {
       console.error("No Gemini API key configured.");
@@ -2226,26 +2229,21 @@ async function startServer() {
     }
 
     try {
-      const ai = new GoogleGenAI({
-        apiKey: apiKey,
+      const createGeminiClient = (key: string) => new GoogleGenAI({
+        apiKey: key,
         httpOptions: {
           headers: {
             'User-Agent': 'aistudio-build',
           }
         }
       });
+      let ai = createGeminiClient(apiKey);
       const workerAi = (!workerApiKey || workerApiKey === apiKey)
         ? ai
-        : new GoogleGenAI({
-            apiKey: workerApiKey,
-            httpOptions: {
-              headers: {
-                'User-Agent': 'aistudio-build',
-              }
-            }
-          });
+        : createGeminiClient(workerApiKey);
+      const initialVoiceSlot = Math.max(1, keyPool.keys.indexOf(apiKey) + 1);
       console.log(
-        `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot1 | Brain2=${keyPool.keys.length >= 2 ? "Slot2(isolated)" : "Slot1(shared)"} | Reserve=${reserveApiKeys.length}`
+        `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot${initialVoiceSlot} | Brain2=${keyPool.keys.length >= 2 ? "Slot2(isolated)" : "Slot1(shared)"} | Reserve=${reserveApiKeys.length}`
       );
       keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
 
@@ -3220,7 +3218,7 @@ async function startServer() {
         return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? Math.round(parsed) : fallback;
       };
 
-      const scheduleReconnect = (baseDelayMs: number) => {
+      const scheduleReconnect = (baseDelayMs: number, fastSwitch = false) => {
         if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
         if (reconnectTimer) clearTimeout(reconnectTimer);
 
@@ -3236,20 +3234,55 @@ async function startServer() {
           return;
         }
 
-        reconnectionAttempts++;
+        if (!fastSwitch) reconnectionAttempts++;
         isReconnecting = true;
         isReconnectingGlobal = true;
-        // Exponential backoff with ceiling: 2s, 4s, 8s, 16s...
-        const delay = Math.min(20000, Math.max(baseDelayMs, 2000 * Math.pow(2, reconnectionAttempts - 1)));
+        const delay = fastSwitch
+          ? Math.max(250, baseDelayMs)
+          : Math.min(20000, Math.max(baseDelayMs, 2000 * Math.pow(2, Math.max(0, reconnectionAttempts - 1))));
         console.log(`[Gemini Live] Scheduling reconnect attempt #${reconnectionAttempts} in ${(delay / 1000).toFixed(1)}s...`);
         clientWs.send(JSON.stringify({ type: "status", status: "reconnecting" }));
         reconnectTimer = setTimeout(() => {
           connectGeminiLive(true);
         }, delay);
       };
+      const rotateVoiceKeyOnFailure = (errText: string, wsCode?: number): { quotaOrAuth: boolean; rotated: boolean } => {
+        const quotaOrAuth = wsCode === 1011 || /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b/i.test(errText);
+        if (!quotaOrAuth) return { quotaOrAuth: false, rotated: false };
+        keyMultiplexer.reportError(apiKey, "gemini-3.1-flash-live-preview", errText || `code ${wsCode}`);
+        const latestPool = getGeminiKeyPool();
+        const healthy = keyMultiplexer.rankCandidates(latestPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true);
+        const nextKey = healthy.find((k) => k !== apiKey) || healthy[0];
+        if (nextKey && nextKey !== apiKey) {
+          const fromSlot = Math.max(1, latestPool.keys.indexOf(apiKey) + 1);
+          const toSlot = Math.max(1, latestPool.keys.indexOf(nextKey) + 1);
+          apiKey = nextKey;
+          ai = createGeminiClient(apiKey);
+          resumptionHandle = undefined;
+          reconnectionAttempts = 0;
+          keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
+          console.warn(`[Gemini Live] Quota/1011 failover: switching Voice Slot ${fromSlot} -> Slot ${toSlot}`);
+          logLiveTrace("VOICE_KEY_SWITCHED", { session: sessionEpisodeId, fromSlot, toSlot, code: wsCode, reason: errText.slice(0, 120) });
+          return { quotaOrAuth: true, rotated: true };
+        }
+        return { quotaOrAuth: true, rotated: false };
+      };
 
       const connectGeminiLive = async (isReconnect = false) => {
         if (isClientClosed) return;
+        const livePoolNow = getGeminiKeyPool();
+        if (livePoolNow.keys.length > 1 && keyMultiplexer.isInCooldown(apiKey, "gemini-3.1-flash-live-preview")) {
+          const candidate = keyMultiplexer.rankCandidates(livePoolNow.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true)[0];
+          if (candidate && candidate !== apiKey) {
+            const fromSlot = Math.max(1, livePoolNow.keys.indexOf(apiKey) + 1);
+            const toSlot = Math.max(1, livePoolNow.keys.indexOf(candidate) + 1);
+            apiKey = candidate;
+            ai = createGeminiClient(apiKey);
+            resumptionHandle = undefined;
+            keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
+            console.log(`[Gemini Live] Pre-connect Voice key rotated off cooldown: Slot ${fromSlot} -> Slot ${toSlot}`);
+          }
+        }
         currentModelResponseText = "";
         isModelSpeaking = false;
         let isSessionClosed = false;
@@ -3602,7 +3635,11 @@ async function startServer() {
             config: liveConfig,
             callbacks: {
               onmessage: async (message: LiveServerMessage) => {
-                receivedAnyUpstreamPacket = true;
+                if (!receivedAnyUpstreamPacket) {
+                  receivedAnyUpstreamPacket = true;
+                  reconnectionAttempts = 0;
+                  keyMultiplexer.reportSuccess(apiKey);
+                }
                 if ((message as any)?.sessionResumptionUpdate?.newHandle) {
                   resumptionHandle = (message as any).sessionResumptionUpdate.newHandle;
                 }
@@ -4906,9 +4943,10 @@ async function startServer() {
                   resumptionHandle = undefined;
                 }
                 if (!receivedAnyUpstreamPacket || ev?.code === 1007) disableLanguageHintsIfRejected(reason, ev?.code);
+                const keyFail = rotateVoiceKeyOnFailure(reason, ev?.code);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
-                  scheduleReconnect(1500);
+                  scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 1500), keyFail.rotated);
                 } else if (clientWs.readyState === WebSocket.OPEN) {
                   clientWs.send(JSON.stringify({ type: "status", status: "session_closed" }));
                 }
@@ -4923,8 +4961,9 @@ async function startServer() {
                 console.error("[Gemini Live] Upstream error:", errText);
                 logLiveTrace("GEMINI_ERROR", { session: sessionEpisodeId, err: errText });
                 if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(errText);
+                const keyFail = rotateVoiceKeyOnFailure(errText, err?.code);
                 if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
-                  scheduleReconnect(2000);
+                  scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 2000), keyFail.rotated);
                 }
               }
             }
@@ -4968,7 +5007,6 @@ async function startServer() {
           };
           isReconnecting = false;
           isReconnectingGlobal = false;
-          reconnectionAttempts = 0;
           logLiveTrace("LIVE_CONNECTED", { session: sessionEpisodeId, isReconnect, voice: activeVoiceName });
 
           // Flush any WhatsApp escalation or queued Ben/Qwen team message while reconnecting or speaking
@@ -5255,11 +5293,13 @@ async function startServer() {
           }
         } catch (err: any) {
           console.error("Error connecting to Gemini Live API:", err);
-          disableLanguageHintsIfRejected(String(err?.message || err || ""), err?.code);
+          const errStr = String(err?.message || err || "");
+          disableLanguageHintsIfRejected(errStr, err?.code);
           // Reset resumption handle on error so next retry starts with clean session
           resumptionHandle = undefined;
+          const keyFail = rotateVoiceKeyOnFailure(errStr, err?.code);
           if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
-            scheduleReconnect(2000);
+            scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 2000), keyFail.rotated);
           } else {
             clientWs.send(JSON.stringify({
               type: "error",
