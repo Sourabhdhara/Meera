@@ -54,6 +54,29 @@
           </div>
           <div id="vault-slots-list" class="vault-slots" hidden></div>
         </div>
+        <div class="vault-card" id="ext-llm-card">
+          <div class="vault-head">
+            <div>
+              <strong>Optional Free Text LLM (Groq / OpenRouter)</strong>
+              <small>Keeps Memory Consolidation, Session Diary &amp; Study Board Planner alive without touching your Gemini Voice/Qwen keys. No credit card required.</small>
+            </div>
+          </div>
+          <label class="vault-label" for="ext-llm-provider">Provider</label>
+          <select id="ext-llm-provider" class="field">
+            <option value="none">Off (Gemini pool only)</option>
+            <option value="groq">Groq (Auto / Fast Free)</option>
+            <option value="openrouter">OpenRouter (Free models)</option>
+          </select>
+          <label class="vault-label" for="ext-llm-key">API Key</label>
+          <input id="ext-llm-key" class="field" type="password" placeholder="gsk_... or sk-or-v1-...">
+          <label class="vault-label" for="ext-llm-model">Model (optional override)</label>
+          <input id="ext-llm-model" class="field" type="text" placeholder="Leave blank for recommended default">
+          <div class="vault-actions">
+            <button type="button" class="action" id="btn-ext-llm-save">Save &amp; Test</button>
+            <button type="button" class="action vault-secondary" id="btn-ext-llm-clear">Disable</button>
+          </div>
+          <small id="ext-llm-status">Checking optional LLM status…</small>
+        </div>
         <h2>Voice &amp; appearance</h2>
         <div class="row">
           <div class="field-group">

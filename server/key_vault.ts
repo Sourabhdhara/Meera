@@ -191,7 +191,7 @@ export type GeminiApiErrorKind = "rpd_quota" | "rpm_quota" | "transient" | "auth
 
 export function classifyGeminiApiError(err: any): GeminiApiErrorKind {
   const msg = String(err?.message || err || "");
-  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily|per\s+day/i.test(msg)) return "rpd_quota";
+  if (/PerDay|RequestsPerDay|GenerateRequestsPerDay|daily|per\s+day|quota_limit_value["']?\s*:\s*["']?0\b/i.test(msg)) return "rpd_quota";
   if (/429|RESOURCE_EXHAUSTED|quota|rate.?limit|too many requests|PerMinute/i.test(msg)) return "rpm_quota";
   if (/API_KEY_INVALID|invalid api key|PERMISSION_DENIED|\b401\b|\b403\b/i.test(msg)) return "auth";
   if (/404|not found|is not supported/i.test(msg)) return "model_not_found";

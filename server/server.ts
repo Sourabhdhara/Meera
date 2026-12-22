@@ -9,6 +9,15 @@ import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
 import {
+  setCachedExtLlmConfig,
+  getCachedExtLlmConfig,
+  normalizeExtLlmProvider,
+  getExtLlmDefaultModel,
+  isExtLlmConfigured,
+  callExtLlmText,
+  validateExtLlmConfig
+} from "./ext_llm";
+import {
   loadMemories,
   addMemory,
   deleteMemory,
@@ -414,9 +423,21 @@ const transcribeViaLive = async (ai: GoogleGenAI, pcm16kBuf: Buffer): Promise<{ 
       if (lastTranscriptTimer) clearTimeout(lastTranscriptTimer);
       lastTranscriptTimer = setTimeout(() => finish(), 900);
     };
-    const timer = setTimeout(() => finish("Live STT timeout (12000ms)"), 12000);
+    let sessionReady = false;
+    let closedBeforeReady = false;
+    let rejectConnect: (err: Error) => void = () => { };
+    const connectAbortPromise = new Promise<never>((_, reject) => {
+      rejectConnect = reject;
+    });
+    const timer = setTimeout(() => {
+      if (!sessionReady) {
+        closedBeforeReady = true;
+        rejectConnect(new Error("Live STT connect timeout (12000ms)"));
+      }
+      finish("Live STT timeout (12000ms)");
+    }, 12000);
     try {
-      liveSess = await ai.live.connect({
+      const connectCall = ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
         config: {
           responseModalities: [Modality.AUDIO],
@@ -448,10 +469,31 @@ const transcribeViaLive = async (ai: GoogleGenAI, pcm16kBuf: Buffer): Promise<{ 
               }
             }
           },
-          onclose: (ev: any) => finish(`Live closed (${ev?.code || ""}: ${ev?.reason || ""})`),
-          onerror: (err: any) => finish(`Live error: ${err?.message || err}`)
+          onclose: (ev: any) => {
+            const msg = `Live closed (${ev?.code || ""}: ${ev?.reason || ""})`;
+            if (!sessionReady && !closedBeforeReady) {
+              closedBeforeReady = true;
+              rejectConnect(new Error(msg));
+            }
+            finish(msg);
+          },
+          onerror: (err: any) => {
+            const msg = `Live error: ${err?.message || err}`;
+            if (!sessionReady && !closedBeforeReady) {
+              closedBeforeReady = true;
+              rejectConnect(new Error(msg));
+            }
+            finish(msg);
+          }
         }
       });
+      connectCall.then((lateSess: any) => {
+        if (closedBeforeReady || settled) {
+          try { lateSess.close(); } catch { }
+        }
+      }).catch(() => { });
+      liveSess = await Promise.race([connectCall, connectAbortPromise]);
+      sessionReady = true;
 
       if (settled) return;
       const CHUNK = 6400; // 200ms @ 16kHz 16-bit mono
@@ -492,23 +534,36 @@ const transcribeAudioFileWithGemini = async (
       return null;
     }
 
-    const poolKeys = getGeminiKeyPool()?.keys || [];
-    const lease = poolKeys.length > 0 ? keyMultiplexer.acquireFreeKey("meera:wa_stt", poolKeys, "gemini-3.1-flash-live-preview") : null;
-    try {
-      const sttAi = lease?.key
-        ? new GoogleGenAI({ apiKey: lease.key, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
-        : ai;
-      const { transcript, reason } = await transcribeViaLive(sttAi, pcm16k);
-      if (transcript) {
-        if (lease?.key) keyMultiplexer.reportSuccess(lease.key);
-        return transcript;
+    // Prefer non-Voice keys first so WhatsApp STT never competes with active Voice call unless no other key exists.
+    const allPoolKeys = getGeminiKeyPool()?.keys || [];
+    const pinnedVoice = keyMultiplexer.getPinnedKey("brain1:voice");
+    const nonVoiceKeys = allPoolKeys.filter((k) => Boolean(k) && k !== pinnedVoice);
+    const orderedCandidates = nonVoiceKeys.length > 0
+      ? [...keyMultiplexer.rankCandidates(nonVoiceKeys, "gemini-3.1-flash-live-preview", "meera:wa_stt", true), ...(pinnedVoice ? [pinnedVoice] : [])]
+      : allPoolKeys;
+    const tryKeys = orderedCandidates.length > 0 ? orderedCandidates : [""];
+    let lastReason = "empty transcript";
+    for (const candidateKey of tryKeys) {
+      const release = candidateKey ? keyMultiplexer.acquireSpecificLease("meera:wa_stt", candidateKey) : () => { };
+      try {
+        const sttAi = candidateKey
+          ? new GoogleGenAI({ apiKey: candidateKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+          : ai;
+        const { transcript, reason } = await transcribeViaLive(sttAi, pcm16k);
+        if (transcript) {
+          if (candidateKey) keyMultiplexer.reportSuccess(candidateKey);
+          return transcript;
+        }
+        lastReason = reason || lastReason;
+        if (candidateKey && reason) keyMultiplexer.reportError(candidateKey, "gemini-3.1-flash-live-preview", reason);
+        const retryable = /quota|rate.?limit|429|resource_exhausted|1011|closed|timeout/i.test(String(reason || ""));
+        if (!retryable) break;
+      } finally {
+        release();
       }
-      if (lease?.key && reason) keyMultiplexer.reportError(lease.key, "gemini-3.1-flash-live-preview", reason);
-      logError(`WA_VOICE_STT failed (bytes=${audioBuf.length}, pcm=${pcm16k.length}, mime=${cleanMime}): ${reason || "empty transcript"}`);
-      return null;
-    } finally {
-      lease?.release();
     }
+    logError(`WA_VOICE_STT failed (bytes=${audioBuf.length}, pcm=${pcm16k.length}, mime=${cleanMime}): ${lastReason}`);
+    return null;
   } catch (err: any) {
     logError(`WA_VOICE_STT fatal: ${err?.message || err}`);
     return null;
@@ -536,9 +591,21 @@ const synthesizeViaLiveFallback = async (
       else if (chunks.length === 0) reject(new Error("Live TTS returned zero audio chunks."));
       else resolve({ buf: Buffer.concat(chunks), sampleRate });
     };
-    const timer = setTimeout(() => finish(new Error("Live TTS synthesis timed out (15s).")), 45000);
+    let sessionReady = false;
+    let closedBeforeReady = false;
+    let rejectConnect: (err: Error) => void = () => { };
+    const connectAbortPromise = new Promise<never>((_, reject) => {
+      rejectConnect = reject;
+    });
+    const timer = setTimeout(() => {
+      if (!sessionReady) {
+        closedBeforeReady = true;
+        rejectConnect(new Error("Live TTS connect timed out (25s)."));
+      }
+      finish(new Error("Live TTS synthesis timed out (25s)."));
+    }, 25000);
     try {
-      liveSess = await ai.live.connect({
+      const connectCall = ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
         config: {
           responseModalities: [Modality.AUDIO],
@@ -563,13 +630,31 @@ const synthesizeViaLiveFallback = async (
             }
           },
           onclose: (ev: any) => {
-            if (!settled) finish(chunks.length > 0 ? undefined : new Error(`Live TTS closed (${ev?.code || ""})`));
+            const err = new Error(`Live TTS closed (${ev?.code || ""}: ${ev?.reason || ""})`);
+            if (!sessionReady && !closedBeforeReady) {
+              closedBeforeReady = true;
+              rejectConnect(err);
+            }
+            if (!settled) finish(chunks.length > 0 ? undefined : err);
           },
           onerror: (err: any) => {
-            if (!settled) finish(err instanceof Error ? err : new Error(String(err?.message || err)));
+            const e = err instanceof Error ? err : new Error(String(err?.message || err));
+            if (!sessionReady && !closedBeforeReady) {
+              closedBeforeReady = true;
+              rejectConnect(e);
+            }
+            if (!settled) finish(e);
           }
         }
       });
+      connectCall.then((lateSess: any) => {
+        if (closedBeforeReady || settled) {
+          try { lateSess.close(); } catch { }
+        }
+      }).catch(() => { });
+      liveSess = await Promise.race([connectCall, connectAbortPromise]);
+      sessionReady = true;
+      if (settled) return;
       liveSess.sendClientContent({
         turns: [{ role: "user", parts: [{ text: spokenText }] }],
         turnComplete: true
@@ -588,21 +673,35 @@ const synthesizeMeeraVoiceToTempWav = async (
   const cleanText = String(spokenText || "").trim();
   if (!cleanText) throw new Error("Voice note 'text' cannot be empty.");
 
-  const poolKeys = getGeminiKeyPool()?.keys || [];
-  const lease = poolKeys.length > 0 ? keyMultiplexer.acquireFreeKey("meera:wa_tts", poolKeys, "gemini-3.1-flash-live-preview") : null;
-  let audioRes: { buf: Buffer; sampleRate: number };
-  try {
-    const ttsAi = lease?.key
-      ? new GoogleGenAI({ apiKey: lease.key, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
-      : ai;
-    audioRes = await synthesizeViaLiveFallback(ttsAi, cleanText, voiceName);
-    if (lease?.key) keyMultiplexer.reportSuccess(lease.key);
-  } catch (err) {
-    if (lease?.key) keyMultiplexer.reportError(lease.key, "gemini-3.1-flash-live-preview", err);
-    throw err;
-  } finally {
-    lease?.release();
+  // Prefer non-Voice keys first so WhatsApp TTS never competes with active Voice call unless no other key exists.
+  const allPoolKeys = getGeminiKeyPool()?.keys || [];
+  const pinnedVoice = keyMultiplexer.getPinnedKey("brain1:voice");
+  const nonVoiceKeys = allPoolKeys.filter((k) => Boolean(k) && k !== pinnedVoice);
+  const orderedCandidates = nonVoiceKeys.length > 0
+    ? [...keyMultiplexer.rankCandidates(nonVoiceKeys, "gemini-3.1-flash-live-preview", "meera:wa_tts", true), ...(pinnedVoice ? [pinnedVoice] : [])]
+    : allPoolKeys;
+  const tryKeys = orderedCandidates.length > 0 ? orderedCandidates : [""];
+  let audioRes: { buf: Buffer; sampleRate: number } | null = null;
+  let lastErr: any = null;
+  for (const candidateKey of tryKeys) {
+    const release = candidateKey ? keyMultiplexer.acquireSpecificLease("meera:wa_tts", candidateKey) : () => { };
+    try {
+      const ttsAi = candidateKey
+        ? new GoogleGenAI({ apiKey: candidateKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+        : ai;
+      audioRes = await synthesizeViaLiveFallback(ttsAi, cleanText, voiceName);
+      if (candidateKey) keyMultiplexer.reportSuccess(candidateKey);
+      break;
+    } catch (err: any) {
+      lastErr = err;
+      if (candidateKey) keyMultiplexer.reportError(candidateKey, "gemini-3.1-flash-live-preview", err);
+      const retryable = /quota|rate.?limit|429|resource_exhausted|1011|closed|timeout/i.test(String(err?.message || err));
+      if (!retryable) throw err;
+    } finally {
+      release();
+    }
   }
+  if (!audioRes) throw lastErr || new Error("Live TTS synthesis failed on all available keys.");
   const { buf: audioBuf, sampleRate } = audioRes;
 
   await fs.promises.mkdir(WA_VOICE_SERVER_TMP, { recursive: true });
@@ -776,6 +875,11 @@ async function startServer() {
     if (Array.isArray(initialSettings?.studyBoardSteps)) {
       studyBoardSteps.push(...initialSettings.studyBoardSteps.slice(-40));
     }
+    setCachedExtLlmConfig({
+      provider: initialSettings?.extLlmProvider,
+      apiKey: initialSettings?.extLlmApiKey,
+      model: initialSettings?.extLlmModel
+    });
   } catch { }
   let activeBoardStepIndex = studyBoardSteps.length - 1;
   const clampBoardIndex = () => {
@@ -1242,11 +1346,16 @@ async function startServer() {
     if (!brief) return null;
     const keyPool = resolveBenKeyPool();
     const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
-    const nonVoiceKeys = (keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter((k) => k && (!pinnedVoiceKey || k !== pinnedVoiceKey));
-    const pool = Array.from(new Set(nonVoiceKeys));
+    const pinnedWorkerKey = keyMultiplexer.getPinnedKey("brain2:qwen");
+    const isBgKey = (k: string) =>
+      Boolean(k) &&
+      (!pinnedVoiceKey || k !== pinnedVoiceKey) &&
+      (!pinnedWorkerKey || k !== pinnedWorkerKey);
+    const bgKeys = (keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter(isBgKey);
+    const pool = Array.from(new Set(bgKeys));
     const key = pool[0];
-    if (!key) return null;
-    const plannerAi = new GoogleGenAI({ apiKey: key });
+    const extFirstPlanner = isExtLlmConfigured();
+    if (!extFirstPlanner && !key) return null;
     const existingSpatial = appendMode && contextStep ? analyzeStudyBoardLayout(contextStep) : null;
     const boardContextText = existingSpatial && existingSpatial.layoutMap.length > 0
       ? `EXISTING BOARD ELEMENTS (DO NOT overlap or erase — append into freeSpace):\n${existingSpatial.layoutMap.slice(-18).join("\n")}\nFREE SPACE: ${existingSpatial.freeSpace.join(" | ")}`
@@ -1264,23 +1373,42 @@ async function startServer() {
       "LAYOUT RULES: Keep >=24px gap between all boxes/nodes and prose. Use multi-node trees/splits cleanly (root -> left/right children with exact arrow endpoints). Return STRICT JSON ONLY: {\"title\":\"...\",\"elements\":[...],\"caption\":\"...\"}."
     ].join("\n\n");
     try {
-      const res: any = await Promise.race([
-        callGeminiWithFallback(
-          plannerAi,
-          {
-            contents: [{ role: "user", parts: [{ text: prompt }] }],
-            config: {
-              responseMimeType: "application/json",
-              thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
-            }
-          },
-          ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-          "meera:board_planner",
-          key
-        ),
-        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Board planner timeout")), 6500))
-      ]);
-      const raw = typeof res?.text === "function" ? res.text() : String(res?.text || "{}");
+      let raw = "";
+      if (extFirstPlanner) {
+        try {
+          const extOut = await callExtLlmText({
+            system: "Return strict JSON ONLY matching {\"title\":\"...\",\"elements\":[...],\"caption\":\"...\"}.",
+            prompt,
+            jsonMode: true,
+            temperature: 0.2,
+            timeoutMs: 9000
+          });
+          if (extOut) raw = extOut;
+        } catch (extErr: any) {
+          console.warn("[Study Board Planner] ExtLLM primary failed, falling back to Gemini Slot 3+:", extErr?.message || extErr);
+        }
+      }
+      if (!raw && key) {
+        const plannerAi = new GoogleGenAI({ apiKey: key });
+        const res: any = await Promise.race([
+          callGeminiWithFallback(
+            plannerAi,
+            {
+              contents: [{ role: "user", parts: [{ text: prompt }] }],
+              config: {
+                responseMimeType: "application/json",
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW }
+              }
+            },
+            ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            "meera:board_planner",
+            key
+          ),
+          new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Board planner timeout")), 6500))
+        ]);
+        raw = typeof res?.text === "function" ? res.text() : String(res?.text || "");
+      }
+      raw = raw || "{}";
       const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
       const m = cleaned.match(/\{[\s\S]*\}/);
       const parsed = JSON.parse((m ? m[0] : cleaned) || "{}");
@@ -1480,7 +1608,12 @@ async function startServer() {
       }
       const keyPool = resolveBenKeyPool();
       const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
-      const fallbackKeys = Array.from(new Set((keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter((k) => k && (!pinnedVoiceKey || k !== pinnedVoiceKey))));
+      const pinnedWorkerKey = keyMultiplexer.getPinnedKey("brain2:qwen");
+      const isBgKey = (k: string) =>
+        Boolean(k) &&
+        (!pinnedVoiceKey || k !== pinnedVoiceKey) &&
+        (!pinnedWorkerKey || k !== pinnedWorkerKey);
+      const fallbackKeys = Array.from(new Set((keyPool.apiKeys || []).map((k) => String(k || "").trim()).filter(isBgKey)));
       const apiKey = fallbackKeys[0] || "";
       if (!apiKey) {
         logError("BOARD_OCR_NO_KEY: non-voice key pool empty");
@@ -1539,6 +1672,9 @@ async function startServer() {
     try {
       await dbRemoveObsoleteSettings();
       const settings = await dbGetAllSettings();
+      if ("extLlmApiKey" in settings) {
+        delete settings.extLlmApiKey;
+      }
       if (process.platform === "win32") {
         settings.autoStart = await getWindowsAutoStartEnabled();
       }
@@ -1656,23 +1792,46 @@ async function startServer() {
         return res.status(400).json({ error: "No valid API key found." });
       }
 
-      // Validate active key(s) by listing models — checks auth only, never penalizing 429 quota.
-      for (let i = 0; i < Math.min(pool.keys.length, 2); i++) {
-        const candidateKey = pool.keys[i];
-        try {
-          const test = new GoogleGenAI({ apiKey: candidateKey });
-          const pager = await test.models.list();
-          await pager[Symbol.asyncIterator]().next();
-        } catch (e: any) {
-          const msg = String(e?.message || e);
-          const isAuthError = /API[_ ]?KEY|PERMISSION_DENIED|UNAUTHENTICATED|invalid|401|403/i.test(msg);
-          if (isAuthError) {
-            logError(`APIKEY_VALIDATION_REJECTED (slot ${i + 1}): ${msg}`);
-            return res.status(400).json({
-              error: `Key in Slot ${i + 1} was rejected by Google. Check it and try again.`,
-            });
+      // Validate active key(s) in parallel — checks auth AND detects regional zero-quota blocks clearly.
+      const checkCount = Math.min(pool.keys.length, 4);
+      const slotHealth: Array<{ slot: number; status: "ok" | "quota_zero" | "soft_fail" | "auth_error"; message: string }> = [];
+      const warnings: string[] = [];
+      const validationResults = await Promise.all(
+        pool.keys.slice(0, checkCount).map(async (candidateKey, i) => {
+          try {
+            const test = new GoogleGenAI({ apiKey: candidateKey });
+            const pager = await test.models.list();
+            await pager[Symbol.asyncIterator]().next();
+            return { slot: i + 1, status: "ok" as const, message: "Healthy", authRejected: false };
+          } catch (e: any) {
+            const msg = String(e?.message || e);
+            const isAuthError = /API[_ ]?KEY|PERMISSION_DENIED|UNAUTHENTICATED|invalid|401|403/i.test(msg);
+            if (isAuthError) {
+              logError(`APIKEY_VALIDATION_REJECTED (slot ${i + 1}): ${msg}`);
+              return { slot: i + 1, status: "auth_error" as const, message: "Rejected by Google (invalid key).", authRejected: true };
+            }
+            const isZeroQuota = /quota_limit_value["']?\s*:\s*["']?0\b/i.test(msg);
+            if (isZeroQuota) {
+              const locMatch = msg.match(/"quota_location"\s*:\s*"([^"]+)"/i);
+              const projMatch = msg.match(/project_number:(\d+)/i);
+              const detail = `Slot ${i + 1} has 0 quota in ${locMatch?.[1] || "this region"}${projMatch?.[1] ? ` (project ${projMatch[1]})` : ""} — create a key in a NEW Google Cloud project.`;
+              logError(`APIKEY_VALIDATION_ZERO_QUOTA (slot ${i + 1}): ${msg}`);
+              return { slot: i + 1, status: "quota_zero" as const, message: detail, authRejected: false };
+            }
+            logError(`APIKEY_VALIDATION_SOFT_FAIL (slot ${i + 1}, saving anyway): ${msg}`);
+            return { slot: i + 1, status: "soft_fail" as const, message: `Slot ${i + 1} check warning (saved anyway).`, authRejected: false };
           }
-          logError(`APIKEY_VALIDATION_SOFT_FAIL (slot ${i + 1}, saving anyway): ${msg}`);
+        })
+      );
+      for (const r of validationResults) {
+        if (r.authRejected) {
+          return res.status(400).json({
+            error: `Key in Slot ${r.slot} was rejected by Google. Check it and try again.`,
+          });
+        }
+        slotHealth.push({ slot: r.slot, status: r.status, message: r.message });
+        if (r.status === "quota_zero" || r.status === "soft_fail") {
+          warnings.push(r.message);
         }
       }
 
@@ -1683,7 +1842,7 @@ async function startServer() {
           : pool.keys[0];
 
       await setGeminiApiKey(valueToStore);
-      logCommand(`APIKEY_SAVED (slots=${pool.keys.length}, bundle=${pool.isBundle})`);
+      logCommand(`APIKEY_SAVED (slots=${pool.keys.length}, bundle=${pool.isBundle}, warnings=${warnings.length})`);
       // Close stale WebSocket sessions so clients reconnect with the newly saved key(s)
       wss.clients.forEach((client) => {
         try {
@@ -1696,11 +1855,64 @@ async function startServer() {
         isBundle: pool.isBundle,
         keyCount: pool.keys.length,
         slots: pool.slots,
+        slotHealth,
+        warnings,
         ...(pool.keys.length > 1 ? { masterKey: valueToStore } : {})
       });
     } catch (e: any) {
       logError(`APIKEY_SAVE_ERROR: ${e?.message || e}`);
       res.status(500).json({ error: e?.message || "Failed to save API key." });
+    }
+  });
+
+  app.get("/api/config/ext-llm", async (_req, res) => {
+    const cfg = getCachedExtLlmConfig();
+    res.json({
+      provider: cfg.provider,
+      hasKey: Boolean(cfg.apiKey),
+      model: cfg.model || getExtLlmDefaultModel(cfg.provider)
+    });
+  });
+
+  app.post("/api/config/ext-llm", async (req, res) => {
+    try {
+      const provider = normalizeExtLlmProvider(req.body?.provider);
+      const rawKey = String(req.body?.apiKey || "").trim();
+      const rawModel = String(req.body?.model || "").trim();
+      if (provider === "none") {
+        setCachedExtLlmConfig({ provider: "none", apiKey: "", model: "" });
+        await dbSetSettingsPatch({ extLlmProvider: "none", extLlmApiKey: "", extLlmModel: "" });
+        return res.json({ ok: true, provider: "none", hasKey: false, model: "" });
+      }
+      const existing = getCachedExtLlmConfig();
+      const finalKey = rawKey || existing.apiKey;
+      if (!finalKey) {
+        return res.status(400).json({ error: "API key is required for the selected provider." });
+      }
+      const finalModel = rawModel || getExtLlmDefaultModel(provider);
+      const check = await validateExtLlmConfig({ provider, apiKey: finalKey, model: finalModel });
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error || "Provider validation failed." });
+      }
+      const savedModel = check.resolvedModel || finalModel;
+      setCachedExtLlmConfig({ provider, apiKey: finalKey, model: savedModel });
+      await dbSetSettingsPatch({ extLlmProvider: provider, extLlmApiKey: finalKey, extLlmModel: savedModel });
+      logCommand(`EXT_LLM_SAVED (provider=${provider}, model=${savedModel})`);
+      res.json({ ok: true, provider, hasKey: true, model: savedModel });
+    } catch (e: any) {
+      logError(`EXT_LLM_SAVE_ERROR: ${e?.message || e}`);
+      res.status(500).json({ error: e?.message || "Failed to save external LLM config." });
+    }
+  });
+
+  app.delete("/api/config/ext-llm", async (_req, res) => {
+    try {
+      setCachedExtLlmConfig({ provider: "none", apiKey: "", model: "" });
+      await dbSetSettingsPatch({ extLlmProvider: "none", extLlmApiKey: "", extLlmModel: "" });
+      logCommand("EXT_LLM_REMOVED");
+      res.json({ ok: true, provider: "none", hasKey: false, model: "" });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Failed to remove external LLM config." });
     }
   });
 
@@ -1798,19 +2010,23 @@ async function startServer() {
   const resolveBenKeyPool = () => {
     const livePool = getGeminiKeyPool();
     const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
-    const isNotVoice = (k: string) => Boolean(k) && (!pinnedVoiceKey || k !== pinnedVoiceKey);
-    const reserve = (livePool.reserveKeys || []).map((k) => String(k || "").trim()).filter(isNotVoice);
+    const pinnedWorkerKey = keyMultiplexer.getPinnedKey("brain2:qwen");
+    const isBgAllowed = (k: string) =>
+      Boolean(k) &&
+      (!pinnedVoiceKey || k !== pinnedVoiceKey) &&
+      (!pinnedWorkerKey || k !== pinnedWorkerKey);
+    const reserve = (livePool.reserveKeys || []).map((k) => String(k || "").trim()).filter(isBgAllowed);
     if (reserve.length > 0) {
       return { apiKeys: reserve, baseSlotNumber: 3, usingLabel: `slot3+_dynamic_pool(${reserve.length})` };
     }
-    const nonVoiceFallback = [livePool.workerKey, ...(livePool.keys || [])]
+    const bgFallback = (livePool.keys || [])
       .map((k) => String(k || "").trim())
-      .find(isNotVoice) || "";
-    const slotNum = nonVoiceFallback ? Math.max(1, (livePool.keys || []).indexOf(nonVoiceFallback) + 1) : 0;
+      .filter(isBgAllowed);
+    const slotNum = bgFallback[0] ? Math.max(1, (livePool.keys || []).indexOf(bgFallback[0]) + 1) : 0;
     return {
-      apiKeys: nonVoiceFallback ? [nonVoiceFallback] : [],
+      apiKeys: bgFallback,
       baseSlotNumber: slotNum,
-      usingLabel: nonVoiceFallback ? `slot_${slotNum}_non_voice` : "voice_only_locked"
+      usingLabel: bgFallback.length > 0 ? `slot_${slotNum}_bg_isolated(${bgFallback.length})` : "voice_and_qwen_locked"
     };
   };
 
@@ -2215,6 +2431,7 @@ async function startServer() {
     const keyPool = getGeminiKeyPool();
     const bootSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
     let persistedVoiceKeyId = typeof bootSettings?.lastWorkingVoiceKeyId === "string" ? bootSettings.lastWorkingVoiceKeyId.trim() : "";
+    let persistedWorkerKeyId = typeof bootSettings?.lastWorkingWorkerKeyId === "string" ? bootSettings.lastWorkingWorkerKeyId.trim() : "";
     const savedVoiceKey = persistedVoiceKeyId
       ? keyPool.keys.find((k) => keyMultiplexer.getKeyIdForKey(k) === persistedVoiceKeyId && !keyMultiplexer.isInCooldown(k, "gemini-3.1-flash-live-preview"))
       : undefined;
@@ -2223,12 +2440,21 @@ async function startServer() {
       || keyPool.voiceKey
       || "";
     let apiKey = initialVoiceKey;
-    const workerApiKey = keyPool.workerKey || apiKey;
+    const nonVoicePoolKeys = keyPool.keys.filter((k) => Boolean(k) && k !== apiKey);
+    const savedWorkerKey = persistedWorkerKeyId
+      ? nonVoicePoolKeys.find((k) => keyMultiplexer.getKeyIdForKey(k) === persistedWorkerKeyId && !keyMultiplexer.isInCooldown(k, "gemini-3.1-flash-live-preview"))
+      : undefined;
+    const initialWorkerKey = savedWorkerKey
+      || keyMultiplexer.rankCandidates(nonVoicePoolKeys, "gemini-3.1-flash-live-preview", "brain2:qwen", true)[0]
+      || (keyPool.workerKey && keyPool.workerKey !== apiKey ? keyPool.workerKey : "")
+      || apiKey;
+    let workerApiKey = initialWorkerKey;
     const reserveApiKeys = keyPool.reserveKeys || [];
 
     clientWs.on("close", () => {
       activeLiveClients.delete(clientWs);
       keyMultiplexer.releaseHold("brain1:voice");
+      keyMultiplexer.releaseHold("brain2:qwen");
     });
 
     if (!apiKey) {
@@ -2251,14 +2477,23 @@ async function startServer() {
         }
       });
       let ai = createGeminiClient(apiKey);
-      const workerAi = (!workerApiKey || workerApiKey === apiKey)
-        ? ai
-        : createGeminiClient(workerApiKey);
+      let workerAi: GoogleGenAI | null = !workerApiKey
+        ? null
+        : (workerApiKey === apiKey ? ai : createGeminiClient(workerApiKey));
       const initialVoiceSlot = Math.max(1, keyPool.keys.indexOf(apiKey) + 1);
+      const initialWorkerSlot = workerApiKey ? Math.max(1, keyPool.keys.indexOf(workerApiKey) + 1) : 0;
+      const brain2Label = !workerApiKey
+        ? "none(no_key)"
+        : (workerApiKey === apiKey
+          ? `Slot${initialWorkerSlot}(shared_with_voice)`
+          : `Slot${initialWorkerSlot}(isolated)`);
       console.log(
-        `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot${initialVoiceSlot} | Brain2=${keyPool.keys.length >= 2 ? "Slot2(isolated)" : "Slot1(shared)"} | Reserve=${reserveApiKeys.length}`
+        `[KeyVault] Session keys active: total=${keyPool.keys.length} | Brain1=Slot${initialVoiceSlot}(locked) | Brain2=${brain2Label} | Reserve=${Math.max(0, keyPool.keys.length - (workerApiKey && workerApiKey !== apiKey ? 2 : 1))}`
       );
       keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
+      if (workerApiKey && workerApiKey !== apiKey) {
+        keyMultiplexer.setPinnedHold("brain2:qwen", workerApiKey);
+      }
 
       clientWs.send(JSON.stringify({ type: "status", status: "connecting_gemini" }));
 
@@ -2425,7 +2660,8 @@ async function startServer() {
       let lastConsolidatedTurnCount = 0;
       let lastConsolidatedAtMs = 0;
       const runConsolidatedSync = async (force = false) => {
-        const memKey = workerApiKey || apiKey;
+        const memKey = resolveBenKeyPool().apiKeys[0] || "";
+        if (!memKey && !isExtLlmConfigured()) return;
         const turnDelta = dialogueHistory.length - lastConsolidatedTurnCount;
         const timeDelta = Date.now() - lastConsolidatedAtMs;
         if (!force && turnDelta < 6 && timeDelta < 90000) return;
@@ -2973,27 +3209,132 @@ async function startServer() {
         };
       };
 
+      const rotateWorkerKeyOnFailure = (
+        failedKey: string,
+        errText: string,
+        wsCode?: number
+      ): { quotaOrAuth: boolean; rotated: boolean } => {
+        const isPreConnectCooldown = /pre-connect cooldown/i.test(errText);
+        const quotaOrAuth =
+          isPreConnectCooldown ||
+          wsCode === 1011 ||
+          /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b|1011/i.test(errText);
+        if (!quotaOrAuth) return { quotaOrAuth: false, rotated: false };
+        const cleanFailed = String(failedKey || workerApiKey || "").trim();
+        if (cleanFailed && !isPreConnectCooldown) {
+          const reasonForCooldown = errText || (wsCode === 1011 ? "quota code 1011" : `code ${wsCode}`);
+          keyMultiplexer.reportError(cleanFailed, "gemini-3.1-flash-live-preview", reasonForCooldown);
+        }
+        const latestPool = getGeminiKeyPool();
+        // Auto-reserve 2 separate healthy keys whenever available:
+        // 1) Meera Voice (locked) + 2) Qwen (locked).
+        // If only 1 healthy key exists (single key OR multi-key bundle where others are 1011/cooldown),
+        // gracefully fall back to sharing Meera Voice's healthy key instead of leaving Qwen dead.
+        const nonVoicePool = latestPool.keys.filter((k) => Boolean(k) && k !== apiKey);
+        const healthyNonVoice = keyMultiplexer.rankCandidates(nonVoicePool, "gemini-3.1-flash-live-preview", "brain2:qwen", true);
+        const dedicatedNext = healthyNonVoice.find((k) => k !== cleanFailed) || healthyNonVoice[0];
+        const voiceSlotNum = Math.max(1, latestPool.keys.indexOf(apiKey) + 1);
+        if (dedicatedNext && (dedicatedNext !== cleanFailed || !workerAi)) {
+          const fromSlot = cleanFailed ? Math.max(1, latestPool.keys.indexOf(cleanFailed) + 1) : 0;
+          const toSlot = Math.max(1, latestPool.keys.indexOf(dedicatedNext) + 1);
+          workerApiKey = dedicatedNext;
+          workerAi = createGeminiClient(workerApiKey);
+          keyMultiplexer.setPinnedHold("brain2:qwen", workerApiKey);
+          console.warn(`[WA Worker] Plan A failover: switching Qwen Slot ${fromSlot || "none"} -> Slot ${toSlot} (isolated)`);
+          logLiveTrace("WORKER_KEY_SWITCHED", {
+            session: sessionEpisodeId,
+            fromSlot,
+            toSlot,
+            shared: false,
+            code: wsCode,
+            reason: errText.slice(0, 120)
+          });
+          return { quotaOrAuth: true, rotated: true };
+        }
+        const canShareVoiceKey =
+          Boolean(apiKey) &&
+          cleanFailed !== apiKey &&
+          !keyMultiplexer.isInCooldown(apiKey, "gemini-3.1-flash-live-preview");
+        if (canShareVoiceKey) {
+          workerApiKey = apiKey;
+          workerAi = ai;
+          keyMultiplexer.releaseHold("brain2:qwen");
+          console.warn(`[WA Worker] All non-Voice keys unavailable — sharing Voice Slot ${voiceSlotNum} temporarily so Qwen stays alive.`);
+          logLiveTrace("WORKER_SHARED_VOICE_FALLBACK", {
+            session: sessionEpisodeId,
+            voiceSlot: voiceSlotNum,
+            code: wsCode,
+            reason: errText.slice(0, 120)
+          });
+          return { quotaOrAuth: true, rotated: true };
+        }
+        if (cleanFailed && cleanFailed === workerApiKey) {
+          workerApiKey = "";
+          workerAi = null;
+          keyMultiplexer.releaseHold("brain2:qwen");
+        }
+        logLiveTrace("WORKER_NO_HEALTHY_KEY", {
+          session: sessionEpisodeId,
+          voiceSlot: voiceSlotNum,
+          code: wsCode,
+          reason: errText.slice(0, 120)
+        });
+        return { quotaOrAuth: true, rotated: false };
+      };
+
       const waWorker = new WhatsAppIsolatedWorker({
-        ai: workerAi,
         getWorkerApiKey: () => workerApiKey,
+        getWorkerClient: () => {
+          // If Qwen is temporarily sharing Voice's key and a separate key has recovered off cooldown,
+          // automatically promote Qwen back onto its own isolated slot.
+          if (workerApiKey === apiKey) {
+            const latestPool = getGeminiKeyPool();
+            if (latestPool.keys.length >= 2) {
+              const nonVoice = latestPool.keys.filter((k) => Boolean(k) && k !== apiKey);
+              const recovered = keyMultiplexer.rankCandidates(nonVoice, "gemini-3.1-flash-live-preview", "brain2:qwen", true)[0];
+              if (recovered) {
+                workerApiKey = recovered;
+                workerAi = createGeminiClient(workerApiKey);
+                keyMultiplexer.setPinnedHold("brain2:qwen", workerApiKey);
+                const toSlot = Math.max(1, latestPool.keys.indexOf(workerApiKey) + 1);
+                logLiveTrace("WORKER_KEY_PROMOTED", { session: sessionEpisodeId, toSlot });
+              }
+            }
+          }
+          return workerApiKey && workerAi ? { key: workerApiKey, ai: workerAi } : null;
+        },
+        onWorkerConnected: (activeKey) => {
+          // Only persist dedicated non-Voice keys so fallback sharing never pins Qwen to Voice's slot hash.
+          if (!activeKey || activeKey === apiKey) return;
+          const activeWorkerId = keyMultiplexer.getKeyIdForKey(activeKey);
+          if (activeWorkerId && activeWorkerId !== persistedWorkerKeyId) {
+            persistedWorkerKeyId = activeWorkerId;
+            dbSetSettingsPatch({ lastWorkingWorkerKeyId: activeWorkerId }).catch(() => { });
+            console.log(`[KeyVault] Persisted healthy Qwen key slot ${Math.max(1, getGeminiKeyPool().keys.indexOf(activeKey) + 1)} (${activeWorkerId}).`);
+          }
+        },
+        rotateWorkerKey: rotateWorkerKeyOnFailure,
         getSpeechVoiceName: () => activeSpeechVoiceName,
         logTrace: (event, data) => logLiveTrace(event, { session: sessionEpisodeId, ...(data || {}) }),
         logError: (msg) => logError(msg),
         getSystemInstruction: async () => {
-          const memKey = workerApiKey || apiKey;
+          const memKey = resolveBenKeyPool().apiKeys[0] || "";
           const [allMemories, workerRecentTurns, workerRecentEpisodes] = await Promise.all([
             loadMemories(memKey),
-            dbGetRecentDialogueTurns(28),
-            dbGetRecentEpisodes(3)
+            dbGetRecentDialogueTurns(10),
+            dbGetRecentEpisodes(1)
           ]);
-          const relevantMemories = allMemories.filter((m) =>
-            m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice"
-          );
+          const relevantMemories = allMemories
+            .filter((m) =>
+              m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice"
+            )
+            .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0))
+            .slice(0, 14);
           const waSafetyDirective =
             coreDirectivesList.find((d) => /^WHATSAPP RULES:/i.test(d)) ||
             "WHATSAPP RULES: Handle WhatsApp messages politely as Meera (personal companion, NEVER 'assistant'/'bot'). Call ask_user_about_whatsapp ONLY when unknown personal user details or messaging another contact is requested.";
           const currentSessionLines = dialogueHistory
-            .slice(-30)
+            .slice(-12)
             .map(formatWorkerContextLine)
             .filter(Boolean);
           waWorkerSyncedDialogueIndex = dialogueHistory.length;
@@ -3262,10 +3603,13 @@ async function startServer() {
       const rotateVoiceKeyOnFailure = (errText: string, wsCode?: number): { quotaOrAuth: boolean; rotated: boolean } => {
         const quotaOrAuth = wsCode === 1011 || /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b/i.test(errText);
         if (!quotaOrAuth) return { quotaOrAuth: false, rotated: false };
-        keyMultiplexer.reportError(apiKey, "gemini-3.1-flash-live-preview", errText || `code ${wsCode}`);
+        keyMultiplexer.reportError(apiKey, "gemini-3.1-flash-live-preview", errText || (wsCode === 1011 ? "quota code 1011" : `code ${wsCode}`));
         const latestPool = getGeminiKeyPool();
         const healthy = keyMultiplexer.rankCandidates(latestPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true);
-        const nextKey = healthy.find((k) => k !== apiKey) || healthy[0];
+        // Prefer an unheld healthy key first so Voice does not displace Qwen unless necessary.
+        const nextKey = healthy.find((k) => k !== apiKey && k !== workerApiKey)
+          || healthy.find((k) => k !== apiKey)
+          || healthy[0];
         if (nextKey && nextKey !== apiKey) {
           const fromSlot = Math.max(1, latestPool.keys.indexOf(apiKey) + 1);
           const toSlot = Math.max(1, latestPool.keys.indexOf(nextKey) + 1);
@@ -3273,6 +3617,12 @@ async function startServer() {
           ai = createGeminiClient(apiKey);
           resumptionHandle = undefined;
           reconnectionAttempts = 0;
+          if (workerApiKey === apiKey && latestPool.keys.length >= 2) {
+            // Voice takes priority — immediately release Qwen from this slot.
+            workerApiKey = "";
+            workerAi = null;
+            waWorker.resetSession();
+          }
           keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
           console.warn(`[Gemini Live] Quota/1011 failover: switching Voice Slot ${fromSlot} -> Slot ${toSlot}`);
           logLiveTrace("VOICE_KEY_SWITCHED", { session: sessionEpisodeId, fromSlot, toSlot, code: wsCode, reason: errText.slice(0, 120) });
@@ -3285,13 +3635,19 @@ async function startServer() {
         if (isClientClosed) return;
         const livePoolNow = getGeminiKeyPool();
         if (livePoolNow.keys.length > 1 && keyMultiplexer.isInCooldown(apiKey, "gemini-3.1-flash-live-preview")) {
-          const candidate = keyMultiplexer.rankCandidates(livePoolNow.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true)[0];
+          const candidates = keyMultiplexer.rankCandidates(livePoolNow.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true);
+          const candidate = candidates.find((k) => k !== apiKey && k !== workerApiKey) || candidates[0];
           if (candidate && candidate !== apiKey) {
             const fromSlot = Math.max(1, livePoolNow.keys.indexOf(apiKey) + 1);
             const toSlot = Math.max(1, livePoolNow.keys.indexOf(candidate) + 1);
             apiKey = candidate;
             ai = createGeminiClient(apiKey);
             resumptionHandle = undefined;
+            if (workerApiKey === apiKey && livePoolNow.keys.length >= 2) {
+              workerApiKey = "";
+              workerAi = null;
+              waWorker.resetSession();
+            }
             keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
             console.log(`[Gemini Live] Pre-connect Voice key rotated off cooldown: Slot ${fromSlot} -> Slot ${toSlot}`);
           }
@@ -5531,7 +5887,7 @@ async function startServer() {
 
         // Episodic Diary Consolidation: synthesize session episode if conversation has substance
         if (dialogueHistory.length >= 1) {
-          const endKey = workerApiKey || apiKey;
+          const endKey = resolveBenKeyPool().apiKeys[0] || "";
           synthesizeSessionEpisode(endKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
             .then((ep) => {
               if (ep) {

@@ -2,6 +2,7 @@ import { GoogleGenAI, Type } from "@google/genai";
 import { Memory, MemoryCategory, MemoryEpisode, MemoryTransaction, SearchOptions } from "./src/lib/memoryTypes";
 import { getGeminiApiKey, getGeminiKeyPool } from "./server_paths";
 import { keyMultiplexer } from "./key_vault";
+import { callExtLlmText, isExtLlmConfigured } from "./ext_llm";
 import {
   getDb,
   dbGetAllMemories,
@@ -201,14 +202,18 @@ const memoryClusterIndex = new MemoryClusterIndex();
 function resolveMemoryPoolKeys(fallbackKey?: string): string[] {
   const pool = getGeminiKeyPool();
   const pinnedVoiceKey = keyMultiplexer.getPinnedKey("brain1:voice");
-  const notVoice = (k: string) => Boolean(k) && (!pinnedVoiceKey || k !== pinnedVoiceKey);
-  const reserve = (pool?.reserveKeys || []).map((k) => String(k || "").trim()).filter(notVoice);
-  // Plan A strict Voice isolation: keep the active Voice key (Slot 1 or failover slot)
-  // and Slot 2 (Qwen) out of background memory/embedding rotations whenever reserve keys exist.
+  const pinnedWorkerKey = keyMultiplexer.getPinnedKey("brain2:qwen");
+  const isBackgroundAllowed = (k: string) =>
+    Boolean(k) &&
+    (!pinnedVoiceKey || k !== pinnedVoiceKey) &&
+    (!pinnedWorkerKey || k !== pinnedWorkerKey);
+  const reserve = (pool?.reserveKeys || []).map((k) => String(k || "").trim()).filter(isBackgroundAllowed);
+  // Plan A strict isolation: keep both active Voice (Brain 1) and Qwen (Brain 2) keys
+  // out of background memory/embedding rotations.
   if (reserve.length > 0) return reserve;
-  const merged = new Set<string>((pool?.keys || []).map((k) => String(k || "").trim()).filter(notVoice));
+  const merged = new Set<string>((pool?.keys || []).map((k) => String(k || "").trim()).filter(isBackgroundAllowed));
   const cleanFallback = String(fallbackKey || "").trim();
-  if (cleanFallback && notVoice(cleanFallback)) merged.add(cleanFallback);
+  if (cleanFallback && isBackgroundAllowed(cleanFallback)) merged.add(cleanFallback);
   return Array.from(merged);
 }
 
@@ -898,15 +903,23 @@ export async function processConversationSlice(
   if (dialogueHistory.length < 2) {
     return null;
   }
+  const safePool = resolveMemoryPoolKeys(apiKey);
+  const extFirst = isExtLlmConfigured();
+  if (!extFirst && safePool.length === 0) {
+    return null;
+  }
+  const safeKey = safePool[0] || "";
 
   isConsolidating = true;
-  console.log("[SQLite VectorMemory] Initiating cognition pipeline for dialogue slice length:", dialogueHistory.length);
+  console.log(`[SQLite VectorMemory] Initiating cognition pipeline (${extFirst ? "ext_llm_primary" : "gemini_bg"}) for dialogue slice length:`, dialogueHistory.length);
 
   try {
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-    });
+    const ai = safeKey
+      ? new GoogleGenAI({
+          apiKey: safeKey,
+          httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        })
+      : null;
 
     const spokenTurns = dialogueHistory.filter(
       (line) => (line.role === "user" || line.role === "model") && !/^\[(?:WHATSAPP|MCP)\b/i.test((line.text || "").trim())
@@ -966,53 +979,69 @@ ${dialogueContext}
   - 1-2: Minor or short-term notes.
 - ID: For ADD, leave blank. For UPDATE or REMOVE, provide the exact 'id' from the "Current user memories" list.`;
 
-    const response = await callGeminiWithFallback(ai, {
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            transactions: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  action: {
-                    type: Type.STRING,
-                    description: "ADD, UPDATE, or REMOVE transaction.",
-                    enum: ["ADD", "UPDATE", "REMOVE"]
-                  },
-                  id: {
-                    type: Type.STRING,
-                    description: "Specific ID of the existing memory being modified or deleted (leave blank/null for ADD)."
-                  },
-                  category: {
-                    type: Type.STRING,
-                    description: "The Memory category classification.",
-                    enum: ["identity", "preference", "goal", "project", "relationship", "emotional", "behavior", "practice"]
-                  },
-                  text: {
-                    type: Type.STRING,
-                    description: "The memory summarized as a concise declarative statement in third-person."
-                  },
-                  importance: {
-                    type: Type.INTEGER,
-                    description: "Importance from 1 to 5."
-                  }
-                },
-                required: ["action", "category", "text"]
-              }
-            }
-          },
-          required: ["transactions"]
-        }
+    let rawResultText: string | undefined;
+    if (extFirst) {
+      try {
+        const extOut = await callExtLlmText({
+          system: "Return strict JSON ONLY matching: {\"transactions\":[{\"action\":\"ADD\"|\"UPDATE\"|\"REMOVE\",\"id\":\"optional\",\"category\":\"identity\"|\"preference\"|\"goal\"|\"project\"|\"relationship\"|\"emotional\"|\"behavior\"|\"practice\",\"text\":\"...\",\"importance\":1-5}]}.",
+          prompt,
+          jsonMode: true,
+          temperature: 0.2
+        });
+        if (extOut) rawResultText = extOut;
+      } catch (extErr: any) {
+        console.warn("[SQLite VectorMemory] ExtLLM primary failed, falling back to Gemini Slot 3+:", extErr?.message || extErr);
       }
-    });
+    }
+    if (!rawResultText && ai) {
+      const response = await callGeminiWithFallback(ai, {
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              transactions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    action: {
+                      type: Type.STRING,
+                      description: "ADD, UPDATE, or REMOVE transaction.",
+                      enum: ["ADD", "UPDATE", "REMOVE"]
+                    },
+                    id: {
+                      type: Type.STRING,
+                      description: "Specific ID of the existing memory being modified or deleted (leave blank/null for ADD)."
+                    },
+                    category: {
+                      type: Type.STRING,
+                      description: "The Memory category classification.",
+                      enum: ["identity", "preference", "goal", "project", "relationship", "emotional", "behavior", "practice"]
+                    },
+                    text: {
+                      type: Type.STRING,
+                      description: "The memory summarized as a concise declarative statement in third-person."
+                    },
+                    importance: {
+                      type: Type.INTEGER,
+                      description: "Importance from 1 to 5."
+                    }
+                  },
+                  required: ["action", "category", "text"]
+                }
+              }
+            },
+            required: ["transactions"]
+          }
+        }
+      });
+      rawResultText = typeof response.text === "function" ? (response as any).text() : response.text;
+    }
 
-    const rawResultText = typeof response.text === "function" ? (response as any).text() : response.text;
-    const resultText = rawResultText?.trim() || "{}";
-    const resultObj = JSON.parse(resultText);
+    const resultText = (rawResultText || "{}").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    const resultObj = JSON.parse(resultText || "{}");
     const transactions: MemoryTransaction[] = resultObj.transactions || [];
 
     if (transactions.length === 0) {
@@ -1206,16 +1235,12 @@ export async function synthesizeSessionEpisode(
     }
   }
 
-  // 2. If API key exists, asynchronously enrich with Gemini AI using multi-model fallback
-  const cleanKey = (apiKey || "").trim();
-  if (!cleanKey) return localEpisode;
+  // 2. Prefer external free text LLM (Groq/OpenRouter) first so Gemini Slot 3+ stays reserved for Ben/OCR/Embeddings.
+  const cleanKey = resolveMemoryPoolKeys(apiKey)[0] || "";
+  const extFirstEpisode = isExtLlmConfigured();
+  if (!extFirstEpisode && !cleanKey) return localEpisode;
 
   try {
-    const ai = new GoogleGenAI({
-      apiKey: cleanKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
-    });
-
     const transcript = dialogueHistory
       .slice(-30)
       .map(d => {
@@ -1238,16 +1263,35 @@ Output strictly in JSON:
   "keyTakeaways": ["Key decision, exact topic/phrase discussed, task done, or open loop 1", "Key takeaway 2"]
 }`;
 
-    const res = await callGeminiWithFallback(ai, {
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json"
+    let rawText = "";
+    if (extFirstEpisode) {
+      try {
+        const extOut = await callExtLlmText({
+          system: "Return strict JSON ONLY with keys title, summary, keyTakeaways.",
+          prompt,
+          jsonMode: true,
+          temperature: 0.2
+        });
+        if (extOut) rawText = extOut;
+      } catch (extErr: any) {
+        console.warn("[Episodic Memory] ExtLLM primary failed, falling back to Gemini Slot 3+:", extErr?.message || extErr);
       }
-    }, GEMINI_TEXT_MODELS, "meera:episode", cleanKey);
-
-    const rawText = typeof res.text === "function" ? (res as any).text() : res.text;
-    const text = rawText?.trim() || "{}";
-    const data = JSON.parse(text);
+    }
+    if (!rawText && cleanKey) {
+      const ai = new GoogleGenAI({
+        apiKey: cleanKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const res = await callGeminiWithFallback(ai, {
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json"
+        }
+      }, GEMINI_TEXT_MODELS, "meera:episode", cleanKey);
+      rawText = (typeof res.text === "function" ? (res as any).text() : res.text) || "";
+    }
+    const text = (rawText || "{}").trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    const data = JSON.parse(text || "{}");
     if (data.title && data.summary) {
       const enrichedEpisode: MemoryEpisode = {
         id: localEpisode.id,

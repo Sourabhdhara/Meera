@@ -170,12 +170,29 @@ document.querySelector('#api-key-form').addEventListener('submit', async (event)
       const outEl = document.querySelector('#vault-master-output');
       if (outEl) outEl.value = res.masterKey;
     }
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    const baseMsg = res.keyCount > 1
+      ? `Master Key active (${res.keyCount} keys assigned cleanly).`
+      : 'Gemini API key saved.';
     showFeedback(
-      res.keyCount > 1
-        ? `Master Key active (${res.keyCount} keys assigned cleanly).`
-        : 'Gemini API key saved.'
+      warnings.length > 0 ? `${baseMsg} ⚠ ${warnings.join(' | ')}` : baseMsg,
+      warnings.length > 0
     );
     await refreshKeySummary();
+    if (Array.isArray(res.slotHealth) && res.slotHealth.length > 0) {
+      const slotsBox = document.querySelector('#vault-slots-list');
+      if (slotsBox) {
+        const healthMap = new Map(res.slotHealth.map((h) => [h.slot, h]));
+        const lines = (res.slots || []).map((s) => {
+          const h = healthMap.get(s.index);
+          const tag = !h ? '' : h.status === 'ok' ? ' [OK]' : h.status === 'quota_zero' ? ' [0 QUOTA — use new project]' : ' [WARN]';
+          return `Slot ${s.index} (${s.mask}) → ${s.role}${tag}`;
+        });
+        slotsBox.textContent = lines.join('\n');
+        slotsBox.style.whiteSpace = 'pre-line';
+        slotsBox.hidden = false;
+      }
+    }
   } catch (err) {
     showFeedback(err?.message || 'Could not save the Gemini API key.', true);
   } finally {
@@ -220,8 +237,26 @@ document.querySelector('#btn-vault-activate')?.addEventListener('click', async (
       passphrase: passEl?.value || ''
     }));
     if (outEl && res.masterKey) outEl.value = res.masterKey;
-    renderSlotList(res.slots || []);
-    showFeedback(`Activated ${res.keyCount} key(s) for MEERA.`);
+    const warnings = Array.isArray(res.warnings) ? res.warnings : [];
+    const healthMap = new Map((res.slotHealth || []).map((h) => [h.slot, h]));
+    const slotsBox = document.querySelector('#vault-slots-list');
+    if (slotsBox && Array.isArray(res.slots) && res.slots.length > 0) {
+      slotsBox.textContent = res.slots.map((s) => {
+        const h = healthMap.get(s.index);
+        const tag = !h ? '' : h.status === 'ok' ? ' [OK]' : h.status === 'quota_zero' ? ' [0 QUOTA — use new project]' : ' [WARN]';
+        return `Slot ${s.index} (${s.mask}) → ${s.role}${tag}`;
+      }).join('\n');
+      slotsBox.style.whiteSpace = 'pre-line';
+      slotsBox.hidden = false;
+    } else {
+      renderSlotList(res.slots || []);
+    }
+    showFeedback(
+      warnings.length > 0
+        ? `Activated ${res.keyCount} key(s). ⚠ ${warnings.join(' | ')}`
+        : `Activated ${res.keyCount} key(s) for MEERA.`,
+      warnings.length > 0
+    );
     await refreshKeySummary();
   } catch (err) {
     showFeedback(err?.message || 'Failed to activate keys.', true);
@@ -480,9 +515,69 @@ document.querySelector('#log-auto-refresh')?.addEventListener('change', () => {
   syncLogAutoRefresh();
 });
 
+async function refreshExtLlmStatus() {
+  const providerEl = document.querySelector('#ext-llm-provider');
+  const modelEl = document.querySelector('#ext-llm-model');
+  const statusEl = document.querySelector('#ext-llm-status');
+  if (!providerEl || !statusEl) return;
+  try {
+    const info = await request('/api/config/ext-llm');
+    providerEl.value = info.provider || 'none';
+    if (modelEl && info.model) modelEl.value = info.model;
+    statusEl.textContent = info.hasKey && info.provider !== 'none'
+      ? `Active: ${info.provider.toUpperCase()} (${info.model})`
+      : 'Off — background tasks use Gemini reserve pool only.';
+  } catch {
+    statusEl.textContent = 'Could not read optional LLM status.';
+  }
+}
+
+document.querySelector('#ext-llm-provider')?.addEventListener('change', () => {
+  const modelEl = document.querySelector('#ext-llm-model');
+  if (modelEl) modelEl.value = '';
+});
+
+document.querySelector('#btn-ext-llm-save')?.addEventListener('click', async () => {
+  const providerEl = document.querySelector('#ext-llm-provider');
+  const keyEl = document.querySelector('#ext-llm-key');
+  const modelEl = document.querySelector('#ext-llm-model');
+  const btn = document.querySelector('#btn-ext-llm-save');
+  if (!providerEl || !btn) return;
+  btn.disabled = true;
+  try {
+    const res = await request('/api/config/ext-llm', post({
+      provider: providerEl.value,
+      apiKey: (keyEl?.value || '').trim(),
+      model: (modelEl?.value || '').trim()
+    }));
+    if (keyEl) keyEl.value = '';
+    showFeedback(
+      res.provider !== 'none'
+        ? `Optional LLM active: ${res.provider.toUpperCase()} (${res.model}).`
+        : 'Optional LLM disabled.'
+    );
+    await refreshExtLlmStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not validate external LLM key.', true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.querySelector('#btn-ext-llm-clear')?.addEventListener('click', async () => {
+  try {
+    await request('/api/config/ext-llm', { method: 'DELETE' });
+    showFeedback('Optional LLM disabled.');
+    await refreshExtLlmStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not disable optional LLM.', true);
+  }
+});
+
 document.querySelector('#close').addEventListener('click', () => {
   stopLogAutoRefresh();
   window.close();
 });
 void loadSettings();
 void refreshKeySummary();
+void refreshExtLlmStatus();

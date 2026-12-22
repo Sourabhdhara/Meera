@@ -2,8 +2,11 @@ import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
 import { keyMultiplexer } from "./key_vault";
 
 export interface WhatsAppWorkerDeps {
-  ai: GoogleGenAI;
+  ai?: GoogleGenAI;
   getWorkerApiKey?: () => string | undefined;
+  getWorkerClient?: () => { key: string; ai: GoogleGenAI } | null;
+  onWorkerConnected?: (activeKey: string) => void;
+  rotateWorkerKey?: (failedKey: string, errText: string, wsCode?: number) => { quotaOrAuth: boolean; rotated: boolean };
   getSystemInstruction: () => Promise<string>;
   getToolDeclarations: () => any[];
   executeToolCall: (name: string, args: any, ctx?: { prompt?: string }) => Promise<any>;
@@ -34,6 +37,8 @@ export class WhatsAppIsolatedWorker {
   private currentPromptText = "";
   private currentTurnOutputText = "";
   private pendingSyncNotes: string[] = [];
+  private activeSessionKey = "";
+  private lastClosedQuotaRetry = false;
   private queue: Promise<any> = Promise.resolve();
 
   constructor(deps: WhatsAppWorkerDeps) {
@@ -74,6 +79,7 @@ export class WhatsAppIsolatedWorker {
   resetSession(): void {
     const old = this.session;
     this.session = null;
+    this.activeSessionKey = "";
     this.goAwayPending = false;
     this.pendingSyncNotes = [];
     keyMultiplexer.releaseHold("brain2:qwen");
@@ -105,12 +111,35 @@ export class WhatsAppIsolatedWorker {
     if (this.connectPromise) return this.connectPromise;
 
     this.connectPromise = (async () => {
+      let active = this.deps.getWorkerClient?.()
+        || (this.deps.ai ? { key: this.deps.getWorkerApiKey?.() || "", ai: this.deps.ai } : null);
+      if ((!active?.ai || (active.key && keyMultiplexer.isInCooldown(active.key, "gemini-3.1-flash-live-preview"))) && this.deps.rotateWorkerKey) {
+        this.deps.rotateWorkerKey(active?.key || "", "pre-connect cooldown");
+        active = this.deps.getWorkerClient?.() || null;
+      }
+      if (!active?.ai) {
+        throw new Error("No healthy non-Voice Gemini key available for Qwen.");
+      }
+
       const systemInstruction = await this.deps.getSystemInstruction();
       const tools = this.deps.getToolDeclarations();
       const voiceName = this.deps.getSpeechVoiceName() || "Despina";
-
+      const sessionKey = active.key;
+      let receivedAnyPacket = false;
+      let closedBeforeReady = false;
+      let sessionReady = false;
+      let rejectConnect: (err: Error) => void = () => { };
+      const connectAbortPromise = new Promise<never>((_, reject) => {
+        rejectConnect = reject;
+      });
+      const connectTimer = setTimeout(() => {
+        if (!sessionReady) {
+          closedBeforeReady = true;
+          rejectConnect(new Error("WA_WORKER live.connect timeout (12s) before setupComplete."));
+        }
+      }, 12000);
       let sess: any = null;
-      sess = await this.deps.ai.live.connect({
+      const connectCall = active.ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
         config: {
           responseModalities: [Modality.AUDIO],
@@ -124,6 +153,13 @@ export class WhatsAppIsolatedWorker {
         },
         callbacks: {
           onmessage: async (message: LiveServerMessage) => {
+            if (!receivedAnyPacket) {
+              receivedAnyPacket = true;
+              if (sessionKey) {
+                keyMultiplexer.reportSuccess(sessionKey);
+                this.deps.onWorkerConnected?.(sessionKey);
+              }
+            }
             if ((message as any)?.goAway) {
               this.goAwayPending = true;
             }
@@ -194,12 +230,40 @@ export class WhatsAppIsolatedWorker {
             }
           },
           onclose: (ev: any) => {
+            const closeCode = Number(ev?.code || 0);
+            const closeReason = String(ev?.reason || "");
+            const isQuotaOrAuth =
+              closeCode === 1011 ||
+              /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b/i.test(closeReason);
+            const isCurrentSession = !this.session || this.session === sess;
             if (this.session === sess) {
               this.session = null;
+              this.activeSessionKey = "";
               keyMultiplexer.releaseHold("brain2:qwen");
             }
-            this.deps.logTrace("WA_WORKER_CLOSED", { code: ev?.code, reason: ev?.reason || "" });
-            if (this.activeTurnFinish) {
+            this.deps.logTrace("WA_WORKER_CLOSED", { code: ev?.code, reason: closeReason });
+            let rotated = false;
+            if (isQuotaOrAuth && this.deps.rotateWorkerKey) {
+              rotated = Boolean(this.deps.rotateWorkerKey(sessionKey, closeReason, closeCode)?.rotated);
+            }
+            // @google/genai's live.connect() awaits setupCompletePromise forever if WS closes before setupComplete.
+            // Reject connectAbortPromise immediately so ensureSession()/queue never deadlock.
+            if (!sessionReady) {
+              if (closedBeforeReady) return;
+              closedBeforeReady = true;
+              clearTimeout(connectTimer);
+              const err = new Error(
+                `WA_WORKER closed before setupComplete (code=${closeCode || 0}, reason=${closeReason || "unknown"})`
+              ) as Error & { rotationHandled?: boolean; quotaOrAuth?: boolean; rotated?: boolean };
+              err.rotationHandled = isQuotaOrAuth;
+              err.quotaOrAuth = isQuotaOrAuth;
+              err.rotated = rotated;
+              rejectConnect(err);
+              return;
+            }
+            if (this.activeTurnFinish && isCurrentSession) {
+              const canRetryTurn = isQuotaOrAuth && rotated && this.turnToolCallsCount === 0 && !this.currentTurnOutputText.trim();
+              this.lastClosedQuotaRetry = canRetryTurn;
               const done = this.activeTurnFinish;
               this.activeTurnFinish = null;
               done();
@@ -210,10 +274,28 @@ export class WhatsAppIsolatedWorker {
           }
         }
       });
+      connectCall.then((lateSess: any) => {
+        if (closedBeforeReady || this.disposed) {
+          try { lateSess.close(); } catch { }
+        }
+      }).catch(() => { });
+
+      try {
+        sess = await Promise.race([connectCall, connectAbortPromise]);
+      } finally {
+        clearTimeout(connectTimer);
+      }
+      sessionReady = true;
+
+      if (closedBeforeReady || this.disposed) {
+        try { sess.close(); } catch { }
+        throw new Error("WhatsApp worker session closed before ready.");
+      }
 
       this.session = sess;
+      this.activeSessionKey = sessionKey;
       this.goAwayPending = false;
-      keyMultiplexer.setPinnedHold("brain2:qwen", this.deps.getWorkerApiKey?.());
+      keyMultiplexer.setPinnedHold("brain2:qwen", sessionKey || this.deps.getWorkerApiKey?.());
       this.deps.logTrace("WA_WORKER_CONNECTED", { toolCount: tools.length });
       return sess;
     })();
@@ -234,15 +316,28 @@ export class WhatsAppIsolatedWorker {
     this.currentPromptText = composedPrompt;
     this.currentTurnOutputText = "";
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      const maxAttempts = 12;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        this.lastClosedQuotaRetry = false;
         let sess: any;
         try {
           sess = await this.ensureSession();
         } catch (connErr: any) {
-          this.deps.logError(`WA_WORKER connect attempt ${attempt + 1} failed: ${connErr?.message || connErr}`);
+          const msg = String(connErr?.message || connErr);
+          this.deps.logError(`WA_WORKER connect attempt ${attempt + 1} failed: ${msg}`);
+          const activeKey = this.activeSessionKey || this.deps.getWorkerApiKey?.() || "";
           this.resetSession();
-          if (attempt === 1) return "";
-          continue;
+          if (connErr?.rotationHandled) {
+            if (connErr.rotated) continue;
+            return "";
+          }
+          const isQuotaOrAuth = /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b|1011/i.test(msg);
+          if (isQuotaOrAuth && this.deps.rotateWorkerKey) {
+            const rot = this.deps.rotateWorkerKey(activeKey, msg);
+            if (rot.rotated) continue;
+          }
+          if (!isQuotaOrAuth && attempt === 0 && !/no healthy non-voice/i.test(msg)) continue;
+          return "";
         }
 
         this.currentTurnOutputText = "";
@@ -259,7 +354,7 @@ export class WhatsAppIsolatedWorker {
             if (this.activeTurnFinish === onDone) this.activeTurnFinish = null;
             resolve(success);
           };
-          const onDone = () => finish(true);
+          const onDone = () => finish(!this.lastClosedQuotaRetry);
           const turnTimeout = setTimeout(() => {
             this.deps.logTrace("WA_WORKER_TURN_TIMEOUT", { promptPreview: promptText.slice(0, 80) });
             finish(true);
@@ -286,6 +381,7 @@ export class WhatsAppIsolatedWorker {
           }
           return captured;
         }
+        if (!this.lastClosedQuotaRetry && attempt >= 1) return "";
       }
       return "";
     } finally {
