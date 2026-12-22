@@ -156,8 +156,7 @@ function getBenAiClient(apiKey: string): GoogleGenAI {
   let client = aiClientsByKey.get(apiKey);
   if (!client) {
     client = new GoogleGenAI({
-      apiKey,
-      httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      apiKey
     });
     aiClientsByKey.set(apiKey, client);
   }

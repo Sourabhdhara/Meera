@@ -230,8 +230,7 @@ export async function generateEmbedding(apiKey: string, text: string): Promise<n
     const release = keyMultiplexer.acquireSpecificLease("meera:embed", candidateKey);
     try {
       const ai = new GoogleGenAI({
-        apiKey: candidateKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        apiKey: candidateKey
       });
       const res = await Promise.race([
         ai.models.embedContent({
@@ -855,7 +854,7 @@ export async function callGeminiWithFallback(
     try {
       const client = k === "__default_ai__"
         ? ai
-        : new GoogleGenAI({ apiKey: k, httpOptions: { headers: { "User-Agent": "aistudio-build" } } });
+        : new GoogleGenAI({ apiKey: k });
       for (const m of candidateModels) {
         try {
           const res = await client.models.generateContent({
@@ -916,8 +915,7 @@ export async function processConversationSlice(
   try {
     const ai = safeKey
       ? new GoogleGenAI({
-          apiKey: safeKey,
-          httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+          apiKey: safeKey
         })
       : null;
 
@@ -1279,8 +1277,7 @@ Output strictly in JSON:
     }
     if (!rawText && cleanKey) {
       const ai = new GoogleGenAI({
-        apiKey: cleanKey,
-        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+        apiKey: cleanKey
       });
       const res = await callGeminiWithFallback(ai, {
         contents: prompt,

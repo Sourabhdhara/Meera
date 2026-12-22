@@ -55,21 +55,38 @@ export function enrichMcpErrorOutput(
 
   if (/(?:auth(?:entication|orize|orization)?\s+required|awaiting_authentication|invalid_grant|token\s+expired|access_denied|unauthorized|401\b|auth_url)/i.test(text)) {
     const isDenied403 = /403|access_denied/i.test(text);
+    const isInvalidGrant = /invalid_grant|token\s+expired/i.test(text);
+    const hasExplicitUrl = /https?:\/\/[^\s"'<>()]+/i.test(text);
     diagnosis = {
       category: "auth_required",
       explanation: isDenied403
         ? "OAuth login was blocked (403 access_denied), usually because the Google account is not listed under Test Users in Google Cloud Console."
-        : "This MCP server requires browser OAuth authorization before executing the tool.",
+        : isInvalidGrant
+          ? "The saved OAuth token has expired or been revoked (invalid_grant). MEERA is attempting to archive the expired token and restart the MCP server to start a fresh localhost OAuth login."
+          : hasExplicitUrl
+            ? "This MCP server emitted a real OAuth URL that MEERA opened in the user's browser."
+            : "This MCP server requires OAuth re-authentication, and NO OAuth URL was returned in this error output.",
       next_steps: isDenied403
         ? [
             "Inform the user to add that Gmail address under Google Auth Platform -> Audience -> Test Users.",
             "Do NOT fabricate manual OAuth URLs via open_web_url."
           ]
-        : [
-            "MEERA's OAuth interceptor automatically opens the real authorization URL in the user's browser.",
-            "Ask the user to approve access in their browser, then retry the tool once.",
-            "Do NOT construct or guess OAuth URLs yourself with open_web_url."
-          ]
+        : isInvalidGrant
+          ? [
+              "Tell the user honestly that the saved Google OAuth token expired (invalid_grant) — do NOT claim a link is already open unless the user confirms seeing Chrome.",
+              "Tell the user MEERA is restarting google-docs for fresh OAuth login (or they can click Restart on google-docs in Menu -> MCP).",
+              "Wait for the user to finish Google sign-in before retrying."
+            ]
+          : hasExplicitUrl
+            ? [
+                "Ask the user to approve access in the browser tab that just opened, then retry the tool once.",
+                "Do NOT construct or guess OAuth URLs yourself with open_web_url."
+              ]
+            : [
+                "Be honest: NO browser link was returned or opened automatically for this error.",
+                "Tell the user to restart/re-link this MCP server from Menu -> MCP so a fresh OAuth browser tab opens.",
+                "Do NOT construct or guess OAuth URLs yourself with open_web_url."
+              ]
     };
   } else if (/(?:invalid_type|invalid\s+param|invalid_argument|validation|zoderror|unknown\s+node|missing\s+required|required\s+parameter|expected\s+\w+|bad\s+request|400\b)/i.test(text)) {
     diagnosis = {

@@ -547,7 +547,7 @@ const transcribeAudioFileWithGemini = async (
       const release = candidateKey ? keyMultiplexer.acquireSpecificLease("meera:wa_stt", candidateKey) : () => { };
       try {
         const sttAi = candidateKey
-          ? new GoogleGenAI({ apiKey: candidateKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+          ? new GoogleGenAI({ apiKey: candidateKey })
           : ai;
         const { transcript, reason } = await transcribeViaLive(sttAi, pcm16k);
         if (transcript) {
@@ -687,7 +687,7 @@ const synthesizeMeeraVoiceToTempWav = async (
     const release = candidateKey ? keyMultiplexer.acquireSpecificLease("meera:wa_tts", candidateKey) : () => { };
     try {
       const ttsAi = candidateKey
-        ? new GoogleGenAI({ apiKey: candidateKey, httpOptions: { headers: { "User-Agent": "aistudio-build" } } })
+        ? new GoogleGenAI({ apiKey: candidateKey })
         : ai;
       audioRes = await synthesizeViaLiveFallback(ttsAi, cleanText, voiceName);
       if (candidateKey) keyMultiplexer.reportSuccess(candidateKey);
@@ -2469,12 +2469,7 @@ async function startServer() {
 
     try {
       const createGeminiClient = (key: string) => new GoogleGenAI({
-        apiKey: key,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          }
-        }
+        apiKey: key
       });
       let ai = createGeminiClient(apiKey);
       let workerAi: GoogleGenAI | null = !workerApiKey
@@ -5105,6 +5100,38 @@ async function startServer() {
                             }
 
                             if (isErrorFlag) {
+                              if (/invalid_grant/i.test(rawText)) {
+                                const srvId = dynamicMcpTools.find((t: any) => t.name === actualToolName)?._mcpServer || "";
+                                if (srvId === "google-docs") {
+                                  const reauthTsMap: Map<string, number> = ((globalThis as any).__meeraGoogleReauthTs ||= new Map<string, number>());
+                                  const lastTs = reauthTsMap.get(srvId) || 0;
+                                  if (Date.now() - lastTs > 60_000) {
+                                    reauthTsMap.set(srvId, Date.now());
+                                    const cfgDir = path.join(os.homedir(), ".config", "google-docs-mcp");
+                                    const stamp = Date.now();
+                                    const archived: string[] = [];
+                                    for (const entry of ["accounts.json", "token.json", "accounts"]) {
+                                      const full = path.join(cfgDir, entry);
+                                      if (fs.existsSync(full)) {
+                                        try {
+                                          fs.renameSync(full, `${full}.expired.${stamp}.bak`);
+                                          archived.push(entry);
+                                        } catch { }
+                                      }
+                                    }
+                                    logLiveTrace("MCP_AUTO_REAUTH_TRIGGERED", { session: sessionEpisodeId, server: srvId, archived });
+                                    void (async () => {
+                                      try {
+                                        await mcpManager.stop("google-docs");
+                                        await mcpManager.start("google-docs");
+                                      } catch (reErr: any) {
+                                        logError(`GOOGLE_DOCS_AUTO_REAUTH_FAIL: ${reErr?.message || reErr}`);
+                                      }
+                                    })();
+                                  }
+                                }
+                                return;
+                              }
                               const cliAuthMatch = rawText.match(/(?:run|execute)\s+[`"']?([a-z0-9._-]+(?:\s+[^\s`"'\n]+)*?\s+(?:auth|login)(?:\s+[^`"'\n]*)?)[`"']?/i);
                               if (cliAuthMatch) {
                                 const serverId = dynamicMcpTools.find((t: any) => t.name === actualToolName)?._mcpServer || actualToolName;
