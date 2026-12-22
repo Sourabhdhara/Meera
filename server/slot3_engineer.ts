@@ -9,6 +9,7 @@ import { pathToFileURL } from "node:url";
 import { GoogleGenAI, Type } from "@google/genai";
 import puppeteer from "puppeteer-core";
 import { executeDesktopTool, getDesktopToolSchemas } from "./desktop/index";
+import { isProtectedPath } from "./dispatcher/guards";
 import {
   AgentJobDbRecord,
   AgentProposalRecord,
@@ -2941,6 +2942,12 @@ async function runSlot3JobInternal(
           limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
         }, workingDir);
       } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
+        // Phase 3 read-only shadow check for Ben (zero behavior change, no private content logged).
+        try {
+          if (isProtectedPath({ tool: tName, args: tArgs || {}, brain: "ben", provenance: "brain_summary" })) {
+            console.log(`[Dispatcher Shadow][ben] protected_path_flagged tool=${tName}`);
+          }
+        } catch { }
         if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
           output = {
             ok: false,
