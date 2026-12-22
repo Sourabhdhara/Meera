@@ -17,7 +17,13 @@ const IGNORED_AUTH_HOSTS = new Set([
  */
 export function extractOAuthUrl(rawText: string, options?: { isError?: boolean; requireAuthContext?: boolean }): string | null {
   const text = String(rawText || "");
-  if (!text || /scopes?\s*[:=]/i.test(text) || /authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(text)) {
+  const textWithoutUrls = text.replace(/https?:\/\/[^\s"'<>()]+/gi, " ");
+  if (
+    !text ||
+    /granted\s+scopes?\s*[:=]/i.test(textWithoutUrls) ||
+    /(?:^|[\s,{])scopes?\s*[:=]/i.test(textWithoutUrls) ||
+    /authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(text)
+  ) {
     return null;
   }
 

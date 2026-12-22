@@ -189,7 +189,7 @@ export class McpManager {
           }
           continue;
         }
-        if (/authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(txt)) {
+        if (/authorization (?:complete|successful)|authentication successful|authenticated successfully|token stored to|using saved credentials/i.test(txt)) {
           this.pendingAuthUrls.delete(config.id);
           continue;
         }
@@ -429,6 +429,17 @@ export class McpManager {
       return value.replace(/^([A-Za-z]):\\\1:\\+/i, "$1:\\");
     }));
     if (!current || current.killed || current.exitCode !== null) await this.start(id);
+    const alreadyPendingUrl = this.pendingAuthUrls.get(id);
+    if (alreadyPendingUrl) {
+      openExternalUrl(alreadyPendingUrl);
+      return {
+        isError: true,
+        content: [{
+          type: "text",
+          text: `Authentication required for '${id}'. The browser authorization page has been opened (${alreadyPendingUrl}). Ask the user to sign in and approve permissions in their browser, then retry.`
+        }]
+      };
+    }
     // Do not restart the MCP for a tool-level error. Invalid file paths,
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
