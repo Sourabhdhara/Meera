@@ -369,6 +369,83 @@ export class InputEngine {
     });
   }
 
+  public async sweepCursor(
+    pattern: "sweep" | "circle" | "random" = "sweep",
+    moves: number = 6
+  ): Promise<{ ok: boolean; aborted?: boolean; moves_completed: number; result: string }> {
+    let w = 1440;
+    let h = 900;
+    try {
+      const info = await this.getMousePosition();
+      if (info.screen_width > 200) w = info.screen_width;
+      if (info.screen_height > 200) h = info.screen_height;
+    } catch { }
+
+    const count = Math.max(3, Math.min(10, Math.round(moves)));
+    const padX = Math.max(80, Math.round(w * 0.08));
+    const padY = Math.max(80, Math.round(h * 0.10));
+    const minX = padX, maxX = Math.max(padX + 100, w - padX);
+    const minY = padY, maxY = Math.max(padY + 100, h - padY);
+    const cx = Math.round(w / 2);
+    const cy = Math.round(h / 2);
+
+    const points: Array<{ x: number; y: number }> = [];
+    if (pattern === "circle") {
+      const rx = Math.round((maxX - minX) * 0.36);
+      const ry = Math.round((maxY - minY) * 0.36);
+      for (let i = 0; i < count; i++) {
+        const angle = (2 * Math.PI * i) / count;
+        points.push({ x: Math.round(cx + rx * Math.cos(angle)), y: Math.round(cy + ry * Math.sin(angle)) });
+      }
+      points.push({ x: cx, y: cy });
+    } else if (pattern === "random") {
+      for (let i = 0; i < count; i++) {
+        points.push({
+          x: Math.round(minX + Math.random() * (maxX - minX)),
+          y: Math.round(minY + Math.random() * (maxY - minY))
+        });
+      }
+    } else {
+      const sweepTemplate = [
+        { x: minX, y: minY },
+        { x: maxX, y: minY },
+        { x: minX, y: maxY },
+        { x: maxX, y: maxY },
+        { x: cx, y: minY },
+        { x: cx, y: maxY },
+        { x: cx, y: cy }
+      ];
+      for (let i = 0; i < count; i++) {
+        points.push(sweepTemplate[i % sweepTemplate.length]);
+      }
+    }
+
+    let completed = 0;
+    for (let i = 0; i < points.length; i++) {
+      const pt = points[i];
+      const res = await this.moveMouse(pt.x, pt.y, {
+        label: `Sweep (${pattern}) ${i + 1}/${points.length}`,
+        step: String((i % 99) + 1).padStart(2, "0"),
+        state: "moving",
+        lingerMs: 1100
+      });
+      if (!res.ok && res.aborted) {
+        return {
+          ok: false,
+          aborted: true,
+          moves_completed: completed,
+          result: `${res.result} Completed ${completed}/${points.length} moves.`
+        };
+      }
+      completed++;
+    }
+    return {
+      ok: true,
+      moves_completed: completed,
+      result: `Swept cursor smoothly across ${completed} points (${pattern} pattern) with live HUD.`
+    };
+  }
+
   public async smoothMoveMouse(x: number, y: number, steps: number = 18, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; abortReason?: string; x: number; y: number; result: string }> {
     const rx = Math.round(x);
     const ry = Math.round(y);

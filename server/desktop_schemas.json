@@ -390,7 +390,7 @@
   },
   {
     "name": "move_mouse",
-    "description": "Moves the mouse cursor to specific (x, y) coordinates on the screen with smooth gliding motion.",
+    "description": "Moves the cursor to (x, y) OR sweeps across the whole screen (pattern='sweep'|'circle'|'random'). Always use this directly for cursor moves/sweeps — never delegate cursor movement to Ben.",
     "parameters": {
       "type": "OBJECT",
       "properties": {
@@ -402,12 +402,17 @@
         },
         "smooth": {
           "type": "BOOLEAN"
+        },
+        "pattern": {
+          "type": "STRING",
+          "description": "Optional: 'point' (default), 'sweep', 'circle', or 'random' to move cursor across the screen."
+        },
+        "moves": {
+          "type": "INTEGER",
+          "description": "Optional number of sweep points (3-10, default 6)."
         }
       },
-      "required": [
-        "x",
-        "y"
-      ]
+      "required": []
     }
   },
   {

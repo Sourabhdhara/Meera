@@ -118,8 +118,13 @@ public class WinStationCapture {
 
 export class ScreenEngine {
   public capture(targetPath?: string): Promise<{ ok: boolean; path: string; width: number; height: number; result?: string; error?: string }> {
-    const dest = targetPath
-      ? path.resolve(targetPath.startsWith("~/") ? path.join(os.homedir(), targetPath.slice(1)) : targetPath)
+    const rawTarget = (targetPath || "").trim();
+    const dest = rawTarget
+      ? (rawTarget.startsWith("~/")
+          ? path.resolve(path.join(os.homedir(), rawTarget.slice(2)))
+          : (!/[\\/]/.test(rawTarget)
+              ? path.join(os.homedir(), "Desktop", rawTarget)
+              : path.resolve(rawTarget)))
       : path.join(os.homedir(), "Desktop", `Screenshot_${Date.now()}.png`);
 
     const dir = path.dirname(dest);

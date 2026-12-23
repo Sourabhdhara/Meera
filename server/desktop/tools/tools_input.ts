@@ -59,9 +59,18 @@ export class PasteTextTool extends BaseTool {
 
 export class MoveMouseTool extends BaseTool {
   name = "move_mouse";
-  description = "Moves the mouse cursor to specific (x, y) coordinates on the screen with smooth gliding motion.";
+  description = "Moves the mouse cursor smoothly to (x, y) coordinates or sweeps across the screen ('sweep', 'circle', 'random') with MEERA's Violet+Rose HUD.";
 
-  async run(args: { x: number; y: number }) {
+  async run(args: { x?: number; y?: number; pattern?: "point" | "sweep" | "circle" | "random"; moves?: number }) {
+    const pattern = args?.pattern && args.pattern !== "point" ? args.pattern : null;
+    if (pattern) {
+      const res = await this.input.sweepCursor(pattern, args?.moves || 6);
+      return { result: res.result, aborted: res.aborted, moves_completed: res.moves_completed };
+    }
+    if (typeof args?.x !== "number" || typeof args?.y !== "number") {
+      const res = await this.input.sweepCursor("sweep", args?.moves || 6);
+      return { result: res.result, aborted: res.aborted, moves_completed: res.moves_completed };
+    }
     const res = await this.input.moveMouse(args.x, args.y, {
       label: `Move to (${Math.round(args.x)}, ${Math.round(args.y)})`,
       state: "moving"

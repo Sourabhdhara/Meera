@@ -2596,7 +2596,8 @@ async function startServer() {
         "- Use 'manage_voice_id' to check status, enable/disable, list, or forget enrolled voices.\n\n" +
         "LOCAL TIMEZONE, SCREENSHOT & DIRECT ACTION RULES:\n" +
         "- Local timezone is India Standard Time (IST / Asia/Kolkata, UTC+05:30). NEVER guess or read UTC timestamps as local time! Whenever asked what time/date it is, ALWAYS call 'get_current_time()'.\n" +
-        "- For direct cursor moves/clicks ('move_mouse', 'click_screen_element', 'click_by_vision', 'scroll_page') or checking active screen/songs ('take_screenshot', 'list_open_windows'), execute directly — do NOT delegate quick cursor/desktop commands to Ben ('run_slot3_engineer').";
+        "- STRICT ANTI-HALLUCINATION SCREEN RULE: NEVER say a song, video, tab, button, or file is currently open or playing on screen based on old chat history, episodic summaries, or '[ACTIVITY]' logs. Report ONLY what appears in the CURRENT turn's 'take_screenshot.screen_summary', 'take_screenshot.open_windows', 'list_open_windows', or 'get_screen_elements'. If Chrome/YouTube is minimized (e.g., screen_summary shows Desktop), check 'open_windows' for its exact window title or say it is minimized — NEVER invent titles from past turns!\n" +
+        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps ('move_mouse' with pattern='sweep'|'circle'|'random'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks ('take_screenshot', 'list_open_windows'), execute directly — NEVER delegate mouse movement or quick desktop actions to Ben ('run_slot3_engineer').";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -3662,7 +3663,8 @@ async function startServer() {
         "take_screenshot",
         "search_web_headless",
         "play_youtube_video",
-        "list_open_windows"
+        "list_open_windows",
+        "move_mouse"
       ]);
       const buildLiveToolSets = () => {
         const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
@@ -5715,29 +5717,62 @@ async function startServer() {
                           }
                           let finalToolOutput: any = output;
                           if (fc.name === "take_screenshot" && (output as any)?.path) {
+                            let openWindowsCompact: Array<{ title: string; process?: string }> = [];
+                            try {
+                              const winRes = await executeDesktopTool("list_open_windows", {});
+                              const winPayload: any = winRes?.result;
+                              const rawWins = Array.isArray(winPayload?.result)
+                                ? winPayload.result
+                                : (Array.isArray(winPayload) ? winPayload : []);
+                              openWindowsCompact = rawWins.slice(0, 15).map((w: any) => ({
+                                title: String(w?.title || ""),
+                                process: String(w?.process || "")
+                              })).filter((w: any) => w.title);
+                            } catch { }
+
                             try {
                               const uiaEng = new UIAutomationEngine();
                               if (await uiaEng.hasVisiblePasswordField()) {
                                 finalToolOutput = {
                                   ...(typeof output === "object" && output !== null ? output : {}),
-                                  screen_summary: "Blocked cloud visual analysis: a password field is visible on screen."
+                                  open_windows: openWindowsCompact,
+                                  screen_summary: "Blocked cloud visual analysis: a password field is visible on screen.",
+                                  grounding_note: "Report ONLY open_windows above; do NOT guess titles from memory."
                                 };
                               } else {
-                                const imgBytes = await fs.promises.readFile((output as any).path);
+                                // Use compact JPEG (~135 KB vs ~3.7 MB PNG) so Gemini Vision responds in ~1s without timeout.
+                                let imgBytes: Buffer;
+                                let imgMime = "image/jpeg";
+                                try {
+                                  // eslint-disable-next-line @typescript-eslint/no-var-requires
+                                  const screenshotDesktop = require("screenshot-desktop");
+                                  imgBytes = await screenshotDesktop({ format: "jpg" });
+                                } catch {
+                                  imgBytes = await fs.promises.readFile((output as any).path);
+                                  imgMime = "image/png";
+                                }
                                 const summary = await runGeminiVisionPrompt(
-                                  "Describe ONLY what is visibly open on screen right now in 3 short factual lines: (1) active foreground app/window, (2) exact YouTube video/song title playing or active tab/document title if visible, (3) other visible main windows or UI items. Never guess.",
+                                  "State ONLY what is strictly visible on screen right now in 3 crisp factual lines: (1) visible foreground window or Desktop wallpaper if apps are minimized, (2) exact visible YouTube/Chrome video title or URL if shown on screen (say 'None visible - Chrome minimized/not shown' if not visible), (3) other visible main windows/items. NEVER guess or invent anything not visible.",
                                   imgBytes,
-                                  "image/png",
+                                  imgMime,
                                   apiKey,
-                                  7500
+                                  9000
                                 );
                                 finalToolOutput = {
                                   ...(typeof output === "object" && output !== null ? output : {}),
-                                  screen_summary: summary
+                                  open_windows: openWindowsCompact,
+                                  screen_summary: summary,
+                                  grounding_note: "Report ONLY what is in screen_summary and open_windows above. If Chrome is minimized, check open_windows for its tab title or tell the user Chrome is minimized — NEVER recall old song names from chat history."
                                 };
                               }
                             } catch (e: any) {
                               console.warn("[Vision] Failed summarizing screenshot:", e?.message);
+                              finalToolOutput = {
+                                ...(typeof output === "object" && output !== null ? output : {}),
+                                open_windows: openWindowsCompact,
+                                vision_error: e?.message || String(e),
+                                grounding_note: "Visual summary failed; rely strictly on open_windows above and tell the user honestly if visual details aren't visible — NEVER guess old video names."
+                              };
                             }
                           }
                           sendSafeToolResponse(session, fc.name, fc.id, finalToolOutput);
