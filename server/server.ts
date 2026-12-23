@@ -3594,13 +3594,21 @@ async function startServer() {
         "inspect_runtime_logs", "execute_command", "execute_powershell_script",
         "save_automation_script"
       ]);
+      const TRULY_SLOW_DESKTOP_TOOLS = new Set([
+        "execute_command",
+        "execute_powershell_script",
+        "execute_powershell_script_visible",
+        "save_automation_script",
+        "run_automation_script"
+      ]);
       const buildLiveToolSets = () => {
         const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
         const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => {
           const hint = SLOT3_PREFERRED_TOOLS.has(tool.name) ? "[Multi-step/code/debug: prefer run_slot3_engineer] " : "";
+          const isSlow = TRULY_SLOW_DESKTOP_TOOLS.has(tool.name);
           return {
             ...tool,
-            ...nbFlag,
+            ...(isSlow ? nbFlag : {}),
             description: truncateSchemaText(`${hint}${tool.description || ""}`, 150),
             parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
           };
@@ -3609,7 +3617,6 @@ async function startServer() {
         const extendedRawMcpTools = dynamicMcpTools.filter((t: any) => !isCoreLiveMcpTool(t));
         const baseGeminiMcpTools = coreRawMcpTools.map((tool: any) => ({
           name: tool.name,
-          ...nbFlag,
           description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 160),
           parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 80)
         }));
@@ -3782,12 +3789,11 @@ async function startServer() {
           }
           try {
             const functionResponse: any = { name, response: { output }, id };
-            if (useNonBlockingToolBehavior) {
-              // Default to WHEN_IDLE so slow tools never freeze or cut off Meera's voice mid-sentence;
-              // callers like stay_silent explicitly pass FunctionResponseScheduling.SILENT.
-              functionResponse.scheduling =
-                options?.scheduling !== undefined ? options.scheduling : FunctionResponseScheduling.WHEN_IDLE;
-              if (options?.willContinue !== undefined) functionResponse.willContinue = options.willContinue;
+            if (useNonBlockingToolBehavior && options?.scheduling !== undefined) {
+              functionResponse.scheduling = options.scheduling;
+            }
+            if (useNonBlockingToolBehavior && options?.willContinue !== undefined) {
+              functionResponse.willContinue = options.willContinue;
             }
             targetSession.sendToolResponse({
               functionResponses: [functionResponse]
@@ -3893,7 +3899,6 @@ async function startServer() {
                   },
                   {
                     name: "saveCustomMemory",
-                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Allows Meera to save or update a piece of critical user information to her persistent memory core. Automatically merges and updates existing records on the same subject to prevent duplicates.",
                     parameters: {
                       type: Type.OBJECT,
@@ -3913,7 +3918,6 @@ async function startServer() {
                   },
                   {
                     name: "recallMemory",
-                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Searches Meera's persistent vector memories, past session summaries, AND exact verbatim conversation transcripts. ALWAYS call this whenever the user references earlier conversations, drafted messages, or asks what you talked about last time.",
                     parameters: {
                       type: Type.OBJECT,
