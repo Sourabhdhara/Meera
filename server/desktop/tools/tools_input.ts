@@ -160,7 +160,7 @@ export class ClickScreenElementTool extends BaseTool {
     }
 
     if (targetCx === undefined || targetCy === undefined) {
-      this.fail(`Target element '${target || ordinal || "item"}' not found on screen. Checked ${uiaCount} UI Automation controls in foreground window and ${ocrCount} Native OCR elements across the screen.`);
+      this.fail(`Target element '${target || ordinal || "item"}' not found on screen. Checked ${uiaCount} UI Automation controls in foreground window and ${ocrCount} Native OCR elements across the screen. [NEXT: If this is a YouTube/Chrome video or unlabeled icon (or Hindi text whose screen title is Roman English), call 'click_by_vision' immediately.]`);
     }
 
     const cx = targetCx;

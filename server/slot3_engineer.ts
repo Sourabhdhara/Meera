@@ -2013,11 +2013,12 @@ export async function approveAndApplyMeeraProposal(
 
   const checked = validateStagedEdits(edits, appRoot);
   if (!checked.ok) {
+    const errMsg = (checked as { ok: false; error: string }).error;
     proposal.status = "failed";
-    proposal.error = checked.error;
+    proposal.error = errMsg;
     proposal.updated_at = new Date().toISOString();
     await dbUpsertAgentProposal(proposal);
-    return { ok: false, error: checked.error };
+    return { ok: false, error: errMsg };
   }
 
   const backupDir = path.join(DATA_DIR, "agent_backups", proposal.id);
@@ -2440,7 +2441,7 @@ async function discardParentChain(startJob: Slot3JobRecord) {
 
 export async function cancelOrDiscardSlot3Job(
   targetJobId?: string
-): Promise<{ ok: boolean; action_taken?: string; job?: Slot3JobRecord; message: string }> {
+): Promise<{ ok: boolean; action_taken?: string; closed_browsers?: number; stopped_processes?: number; job?: Slot3JobRecord; message: string }> {
   const cleanId = String(targetJobId || "").trim();
   let target: Slot3JobRecord | undefined;
 
@@ -2597,7 +2598,7 @@ export function enqueueSlot3EngineerJob(params: {
   slot3Queue = slot3Queue
     .then(() => runSlot3JobInternal(job, params, priorJob))
     .catch(async (err: any) => {
-      if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
         job.status = "cancelled";
         job.finishedAt = job.finishedAt || new Date().toISOString();
         await persistSlot3Job(job);
@@ -2655,7 +2656,7 @@ async function runSlot3JobInternal(
   const continuousLoop = Boolean(params.continuousLoop || job.continuousLoop || priorJob?.continuousLoop);
   job.autoApplyAfterVerify = autoApplyPermission;
   job.continuousLoop = continuousLoop;
-  if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+  if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
     job.status = "cancelled";
     job.finishedAt = job.finishedAt || new Date().toISOString();
     job.summary = "Cancelled before execution started.";
@@ -2817,7 +2818,7 @@ async function runSlot3JobInternal(
           parsedEdits = typeof tArgs.edits_json === "string" ? JSON.parse(tArgs.edits_json) : tArgs.edits_json;
           const validation = validateStagedEdits(parsedEdits, params.appRoot);
           if (!validation.ok) {
-            output = { ok: false, error: validation.error };
+            output = { ok: false, error: (validation as { ok: false; error: string }).error };
           } else {
             const now = new Date().toISOString();
             const propId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -3014,7 +3015,7 @@ async function runSlot3JobInternal(
   let prematurePlanNudges = 0;
   try {
   for (let round = 0; round < MAX_ROUNDS; round++) {
-    if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+    if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
       await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
@@ -3042,10 +3043,10 @@ async function runSlot3JobInternal(
     // Gentle 800ms inter-round pacing avoids firing 25+ back-to-back calls inside 1 minute.
     if (round > 0) {
       for (let p = 0; p < 4; p++) {
-        if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") break;
+        if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") break;
         await new Promise((r) => setTimeout(r, 200));
       }
-      if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+      if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
         await cleanupActiveBenResources();
         job.status = "cancelled";
         job.finishedAt = job.finishedAt || new Date().toISOString();
@@ -3059,7 +3060,7 @@ async function runSlot3JobInternal(
 
     const requestContents = compactBenContents(contents, 3);
     const { res, modelUsed } = await generateSlot3StepWithFallback(failoverCtx, models, requestContents, systemInstruction, tools);
-    if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+    if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
       await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
@@ -3192,7 +3193,7 @@ async function runSlot3JobInternal(
     }
   }
 
-  if (cancelledJobIds.has(job.jobId) || job.status === "cancelled") {
+  if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
     job.status = "cancelled";
     await cleanupActiveBenResources();
     if (!finalReply) finalReply = "Task was cancelled by user/Meera.";

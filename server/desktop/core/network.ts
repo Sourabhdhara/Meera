@@ -1,4 +1,5 @@
 import * as os from "os";
+import { spawn } from "child_process";
 import { openExternalUrl } from "../../url_opener";
 
 // ---------------------------------------------------------------------------

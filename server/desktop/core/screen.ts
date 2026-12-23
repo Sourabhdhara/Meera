@@ -40,7 +40,7 @@ export interface TargetResolution {
 export function normalizeText(s?: string): string {
   return (s || "")
     .toLowerCase()
-    .replace(/[^\w\s]/g, " ")
+    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -475,8 +475,9 @@ export class ScreenEngine {
       .trim();
     const normTgt = normalizeText(matchTgt || rawTgt);
     const phonTgt = phoneticKey(matchTgt || rawTgt);
+    if (!normTgt) return { found: false };
     const tgtTokens = normTgt.split(" ").filter(w => w.length > 1);
-    const phonTokens = tgtTokens.map(phoneticKey);
+    const phonTokens = tgtTokens.map(phoneticKey).filter(Boolean);
 
     // Strategy A: Exact or phonetic word match (highest precision - clicks exact word center)
     for (const el of elements) {
@@ -484,7 +485,8 @@ export class ScreenEngine {
         for (const w of el.words) {
           const wNorm = normalizeText(w.text);
           const wPhon = phoneticKey(w.text);
-          if (wNorm === normTgt || wPhon === phonTgt) {
+          if (!wNorm) continue;
+          if (wNorm === normTgt || (phonTgt && wPhon === phonTgt)) {
             return { found: true, element: el, cx: w.cx, cy: w.cy, strategy: "exact_word", word: w.text };
           }
         }
@@ -495,15 +497,17 @@ export class ScreenEngine {
     for (const el of elements) {
       const elNorm = normalizeText(el.name);
       const elPhon = phoneticKey(el.name);
-      if (elNorm === normTgt || elPhon === phonTgt) {
+      if (!elNorm) continue;
+      if (elNorm === normTgt || (phonTgt && elPhon === phonTgt)) {
         return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "exact_line" };
       }
     }
 
     // Strategy C: Multi-token match (if target has multiple words like "Saurabh Dhara", find line containing all words)
-    if (tgtTokens.length > 1) {
+    if (phonTokens.length > 1) {
       for (const el of elements) {
         const elPhon = phoneticKey(el.name);
+        if (!elPhon) continue;
         if (phonTokens.every(pw => elPhon.includes(pw))) {
           if (el.words && el.words.length > 0) {
             const firstWord = el.words.find(w => phonTokens.some(pw => phoneticKey(w.text).includes(pw)));
@@ -520,7 +524,8 @@ export class ScreenEngine {
     for (const el of elements) {
       const elNorm = normalizeText(el.name);
       const elPhon = phoneticKey(el.name);
-      if (elNorm.includes(normTgt) || elPhon.includes(phonTgt)) {
+      if (!elNorm) continue;
+      if (elNorm.includes(normTgt) || (phonTgt && elPhon.includes(phonTgt))) {
         if (rawTgt.includes("bullet") || rawTgt.includes("check") || rawTgt.includes("point") || rawTgt.includes("tick") || rawTgt.includes("radio")) {
           const rowItems = elements.filter(e => e.row === el.row);
           const leftmost = rowItems.find(e => e.is_bullet_target);
@@ -530,7 +535,8 @@ export class ScreenEngine {
           const matchedW = el.words.find(w => {
             const wN = normalizeText(w.text);
             const wP = phoneticKey(w.text);
-            return normTgt.includes(wN) || phonTgt.includes(wP) || wN.includes(normTgt) || wP.includes(phonTgt);
+            if (!wN) return false;
+            return normTgt.includes(wN) || (phonTgt && phonTgt.includes(wP)) || wN.includes(normTgt) || (phonTgt && wP.includes(phonTgt));
           });
           if (matchedW) {
             return { found: true, element: el, cx: matchedW.cx, cy: matchedW.cy, strategy: "sub_word_center", word: matchedW.text };

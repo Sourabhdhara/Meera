@@ -5313,29 +5313,43 @@ async function startServer() {
                           const sh = dims.height || 1080;
 
                           const visionPool = resolveBenKeyPool().apiKeys;
-                          const vKey = visionPool[0] || apiKey;
-                          if (!vKey) {
+                          const candidateKeys = Array.from(new Set([...visionPool, apiKey].filter(Boolean))).slice(0, 3);
+                          if (candidateKeys.length === 0) {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No Gemini API key available for vision click." });
                             return;
                           }
-                          const vAi = createGeminiClient(vKey);
-                          const resp = await vAi.models.generateContent({
-                            model: "gemini-2.5-flash",
-                            contents: [
-                              {
-                                role: "user",
-                                parts: [
-                                  {
-                                    text:
-                                      `Find the exact UI element matching: "${desc}". ` +
-                                      `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
-                                      `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`
-                                  },
-                                  { inlineData: { mimeType: "image/jpeg", data: imgBuf.toString("base64") } }
-                                ]
+                          const visionModels = ["gemini-2.5-flash", "gemini-2.0-flash"];
+                          let resp: any = null;
+                          let lastVisionErr: any = null;
+                          outer: for (const vKey of candidateKeys) {
+                            const vAi = createGeminiClient(vKey);
+                            for (const vModel of visionModels) {
+                              try {
+                                resp = await vAi.models.generateContent({
+                                  model: vModel,
+                                  contents: [
+                                    {
+                                      role: "user",
+                                      parts: [
+                                        {
+                                          text:
+                                            `Find the exact UI element matching: "${desc}". ` +
+                                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai'). ` +
+                                            `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
+                                            `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`
+                                        },
+                                        { inlineData: { mimeType: "image/jpeg", data: imgBuf.toString("base64") } }
+                                      ]
+                                    }
+                                  ]
+                                });
+                                if (resp) break outer;
+                              } catch (vErr: any) {
+                                lastVisionErr = vErr;
                               }
-                            ]
-                          });
+                            }
+                          }
+                          if (!resp) throw lastVisionErr || new Error("Vision click request failed across all models/keys.");
                           const rawTxt = String((resp as any)?.text || "").trim();
                           const jsonMatch = rawTxt.match(/\{[\s\S]*\}/);
                           const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { found: false };

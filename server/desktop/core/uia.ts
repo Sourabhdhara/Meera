@@ -436,9 +436,10 @@ export class UIAutomationEngine {
     }
 
     // Strategy 4: Multi-Token Match (all words in target exist in element name)
-    if (tgtTokens.length > 0) {
+    if (phonTokens.length > 0) {
       for (const el of elements) {
         const elPhon = phoneticKey(el.name);
+        if (!elPhon) continue;
         const allPresent = phonTokens.every(pt => pt.length > 2 && elPhon.includes(pt));
         if (allPresent) {
           return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_multi_token" };

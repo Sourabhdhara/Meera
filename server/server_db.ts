@@ -1087,6 +1087,21 @@ export async function dbSearchAgentLearnings(
   return scored.slice(0, limit).map((x) => stripLearningEmbedding(x.item));
 }
 
+export interface AgentProposalRecord {
+  id: string;
+  job_id: string;
+  title: string;
+  why: string;
+  plan: string;
+  edits_json: string;
+  status: string;
+  verify_summary?: string;
+  commit_hash?: string;
+  error?: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export async function dbUpsertAgentProposal(record: AgentProposalRecord): Promise<void> {
   const db = await getDb();
   const stmt = db.prepare(`
