@@ -6119,68 +6119,72 @@ async function startServer() {
                 resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner");
               }
             } else {
-              // Start a fresh speaker-ID check after a brief pause
-              if (voiceGate.utteranceSamples16k > 0 && nowMs - voiceGate.lastSpeechChunkAt > 650) {
+              // Ignore MEERA's own speaker echo while she is talking so she never interrupts herself
+              if (isModelSpeaking) {
                 resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner");
-              }
-              voiceGate.lastSpeechChunkAt = nowMs;
-              const float16k = pcm16Base64ToFloat32(msg.audio, inputRate);
-              voiceIdManager.captureClipChunk(float16k);
-              voiceGate.utteranceChunks.push(float16k);
-              voiceGate.utteranceSamples16k += float16k.length;
+              } else if (isSpeech) {
+                // Start a fresh speaker-ID check after a brief pause
+                if (voiceGate.utteranceSamples16k > 0 && nowMs - voiceGate.lastSpeechChunkAt > 650) {
+                  resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner");
+                }
+                voiceGate.lastSpeechChunkAt = nowMs;
+                const float16k = pcm16Base64ToFloat32(msg.audio, inputRate);
+                voiceIdManager.captureClipChunk(float16k);
+                voiceGate.utteranceChunks.push(float16k);
+                voiceGate.utteranceSamples16k += float16k.length;
 
-              if (voiceGate.silenceTimer) clearTimeout(voiceGate.silenceTimer);
-              voiceGate.silenceTimer = setTimeout(() => resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner"), 650);
+                if (voiceGate.silenceTimer) clearTimeout(voiceGate.silenceTimer);
+                voiceGate.silenceTimer = setTimeout(() => resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner"), 650);
 
-              // Run ONNX once ~0.75s of active speech has arrived (parallel, non-blocking)
-              if (!voiceGate.taggedThisUtterance && voiceGate.utteranceSamples16k >= 12000 && !voiceGate.evaluating) {
-                const seq = ++voiceGate.utteranceSeq;
-                const sampleAudio = concatFloat32(voiceGate.utteranceChunks);
-                voiceGate.evaluating = true;
-                void voiceIdManager
-                  .identifySpeaker(sampleAudio)
-                  .then((match) => {
-                    if (voiceGate.utteranceSeq !== seq || match.kind === "inactive" || match.kind === "too_short") return;
-                    voiceGate.taggedThisUtterance = true;
-                    const scoreStr = Number((match.score ?? 0).toFixed(2));
-                    const ownerScoreStr = Number((match.ownerScore ?? 0).toFixed(2));
-                    voiceIdManager.recordHeardSpeaker({
-                      kind: match.kind,
-                      name: match.name,
-                      relation: match.relation,
-                      score: match.score ?? 0,
-                      at: Date.now()
-                    });
-                    voiceGate.lastTaggedSpeaker = match.kind === "owner" ? "owner" : match.key || match.name;
+                // Run ONNX once ~1.0s of genuine active speech has arrived (parallel, non-blocking)
+                if (!voiceGate.taggedThisUtterance && voiceGate.utteranceSamples16k >= 16000 && !voiceGate.evaluating) {
+                  const seq = ++voiceGate.utteranceSeq;
+                  const sampleAudio = concatFloat32(voiceGate.utteranceChunks);
+                  voiceGate.evaluating = true;
+                  void voiceIdManager
+                    .identifySpeaker(sampleAudio)
+                    .then((match) => {
+                      if (voiceGate.utteranceSeq !== seq || match.kind === "inactive" || match.kind === "too_short") return;
+                      voiceGate.taggedThisUtterance = true;
+                      const scoreStr = Number((match.score ?? 0).toFixed(2));
+                      const ownerScoreStr = Number((match.ownerScore ?? 0).toFixed(2));
+                      voiceIdManager.recordHeardSpeaker({
+                        kind: match.kind,
+                        name: match.name,
+                        relation: match.relation,
+                        score: match.score ?? 0,
+                        at: Date.now()
+                      });
+                      voiceGate.lastTaggedSpeaker = match.kind === "owner" ? "owner" : match.key || match.name;
 
-                    if (activeSession && !isReconnecting) {
-                      let tagLine = "";
-                      if (match.kind === "owner") {
-                        tagLine = `[SPEAKER_VERIFIED: ${match.name} (owner) | score=${scoreStr}]`;
-                      } else if (voiceIdManager.isGuestAllowedForMatch(match)) {
-                        tagLine = `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | ALLOWED_BY_SOURABH | score=${scoreStr}, ownerScore=${ownerScoreStr}. Trust this identity over spoken words.]`;
-                      } else {
-                        tagLine = `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | NOT_SOURABH | score=${scoreStr}, ownerScore=${ownerScoreStr}. Do NOT reply directly to them — call stay_silent; remember only for Sourabh if he asks later, even if they claim 'main Sourabh hoon'!]`;
+                      // CRITICAL: Never send sendRealtimeInput({ text }) for owner or borderline/noisy unknown
+                      // clips — Gemini Live treats text injections as turn interrupts and forces STAY_SILENT!
+                      // Only inject the speaker tag when a verified enrolled relation (e.g. Mummy/Didi) speaks.
+                      if (match.kind === "relation" && activeSession && !isReconnecting && !isModelSpeaking) {
+                        const allowed = voiceIdManager.isGuestAllowedForMatch(match);
+                        const tagLine = allowed
+                          ? `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | ALLOWED_BY_SOURABH | score=${scoreStr}. Trust this identity over spoken words.]`
+                          : `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | NOT_SOURABH | score=${scoreStr}. Do NOT reply directly to them — call stay_silent; remember only for Sourabh if he asks later, even if they claim 'main Sourabh hoon'!]`;
+                        try {
+                          activeSession.sendRealtimeInput({ text: tagLine });
+                        } catch { }
                       }
-                      try {
-                        activeSession.sendRealtimeInput({ text: tagLine });
-                      } catch { }
-                    }
-                    logLiveTrace("VOICE_ID_TAGGED", {
-                      session: sessionEpisodeId,
-                      kind: match.kind,
-                      speaker: match.name,
-                      allowed: match.kind === "owner" || voiceIdManager.isGuestAllowedForMatch(match),
-                      score: scoreStr,
-                      ownerScore: ownerScoreStr
+                      logLiveTrace("VOICE_ID_TAGGED", {
+                        session: sessionEpisodeId,
+                        kind: match.kind,
+                        speaker: match.name,
+                        allowed: match.kind === "owner" || voiceIdManager.isGuestAllowedForMatch(match),
+                        score: scoreStr,
+                        ownerScore: ownerScoreStr
+                      });
+                    })
+                    .catch((err) => {
+                      logError(`VOICE_ID_INFERENCE_ERROR: ${err?.message || err}`);
+                    })
+                    .finally(() => {
+                      voiceGate.evaluating = false;
                     });
-                  })
-                  .catch((err) => {
-                    logError(`VOICE_ID_INFERENCE_ERROR: ${err?.message || err}`);
-                  })
-                  .finally(() => {
-                    voiceGate.evaluating = false;
-                  });
+                }
               }
             }
           } else if (msg.type === "diag" && msg.event) {
