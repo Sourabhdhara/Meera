@@ -127,15 +127,15 @@ function startBackend() {
 
 async function replaceExistingBackend() {
   try {
-    const response = await fetch(`${SERVER_ORIGIN}/api/agent-health`, { signal: AbortSignal.timeout(1200) });
+    const response = await fetch(`${SERVER_ORIGIN}/api/agent-health`, { signal: AbortSignal.timeout(450) });
     const health = await response.json();
     if (health.pid && Number(health.pid) !== process.pid) {
       await new Promise((resolve) => {
         const killer = spawn('taskkill', ['/pid', String(health.pid), '/T', '/F'], { windowsHide: true });
         killer.once('close', resolve);
-        setTimeout(resolve, 5000);
+        setTimeout(resolve, 2500);
       });
-      await new Promise((resolve) => setTimeout(resolve, 800));
+      await new Promise((resolve) => setTimeout(resolve, 220));
     }
   } catch (_) {
     // Port is unused; startBackend will create the backend below.

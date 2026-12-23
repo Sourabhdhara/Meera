@@ -2506,6 +2506,58 @@ async function startServer() {
       const createGeminiClient = (key: string) => new GoogleGenAI({
         apiKey: key
       });
+      /** Shared Gemini Vision helper for click_by_vision and take_screenshot with key pool fallback and timeout guard. */
+      const runGeminiVisionPrompt = async (
+        promptText: string,
+        imgBuf: Buffer,
+        mimeType: string,
+        fallbackKey: string,
+        timeoutMs: number = 8500
+      ): Promise<string> => {
+        const visionPool = resolveBenKeyPool().apiKeys;
+        const candidateKeys = Array.from(new Set([...visionPool, fallbackKey].filter(Boolean))).slice(0, 4);
+        if (candidateKeys.length === 0) {
+          throw new Error("No Gemini API key available for vision request.");
+        }
+        const visionModels = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
+        let lastErr: any = null;
+        for (const vModel of visionModels) {
+          const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, "meera:vision", true);
+          for (const vKey of (rankedKeys.length ? rankedKeys : candidateKeys)) {
+            const vAi = createGeminiClient(vKey);
+            let timer: NodeJS.Timeout | undefined;
+            try {
+              const resp: any = await Promise.race([
+                vAi.models.generateContent({
+                  model: vModel,
+                  contents: [
+                    {
+                      role: "user",
+                      parts: [
+                        { text: promptText },
+                        { inlineData: { mimeType, data: imgBuf.toString("base64") } }
+                      ]
+                    }
+                  ]
+                }),
+                new Promise((_, reject) => {
+                  timer = setTimeout(() => reject(new Error(`Vision timeout after ${timeoutMs}ms`)), timeoutMs);
+                })
+              ]);
+              if (timer) clearTimeout(timer);
+              if (resp) {
+                keyMultiplexer.reportSuccess(vKey);
+                return String(resp?.text || "").trim();
+              }
+            } catch (vErr: any) {
+              if (timer) clearTimeout(timer);
+              keyMultiplexer.reportError(vKey, vModel, vErr);
+              lastErr = vErr;
+            }
+          }
+        }
+        throw lastErr || new Error("Vision request failed across all models/keys.");
+      };
       let ai = createGeminiClient(apiKey);
       let workerAi: GoogleGenAI | null = !workerApiKey
         ? null
@@ -2541,7 +2593,10 @@ async function startServer() {
         "- When Sourabh says 'meri awaaz yaad kar lo' / 'save my voice', call 'enroll_voice_speaker(role=\"owner\", name=\"Sourabh\")'.\n" +
         "- When Sourabh introduces someone ('ye meri mummy hai', 'ye meri didi hai', 'inki awaaz yaad kar lo'), call 'enroll_voice_speaker(role=\"relation\", name=<Label>, relation=<relation>, source=\"previous_speaker\")'.\n" +
         "- ONLY when Sourabh explicitly says 'Mummy se baat karo' / 'isse baat karo' / 'inko jawab do', call 'set_voice_guest_access(allowed=true, speaker=<name or \"anyone\">)'. When he says 'ab sirf mujhse baat karo', call 'set_voice_guest_access(allowed=false)'.\n" +
-        "- Use 'manage_voice_id' to check status, enable/disable, list, or forget enrolled voices.";
+        "- Use 'manage_voice_id' to check status, enable/disable, list, or forget enrolled voices.\n\n" +
+        "LOCAL TIMEZONE, SCREENSHOT & DIRECT ACTION RULES:\n" +
+        "- Local timezone is India Standard Time (IST / Asia/Kolkata, UTC+05:30). NEVER guess or read UTC timestamps as local time! Whenever asked what time/date it is, ALWAYS call 'get_current_time()'.\n" +
+        "- For direct cursor moves/clicks ('move_mouse', 'click_screen_element', 'click_by_vision', 'scroll_page') or checking active screen/songs ('take_screenshot', 'list_open_windows'), execute directly — do NOT delegate quick cursor/desktop commands to Ben ('run_slot3_engineer').";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -3599,7 +3654,15 @@ async function startServer() {
         "execute_powershell_script",
         "execute_powershell_script_visible",
         "save_automation_script",
-        "run_automation_script"
+        "run_automation_script",
+        "get_screen_elements",
+        "click_screen_element",
+        "get_ui_elements",
+        "click_by_vision",
+        "take_screenshot",
+        "search_web_headless",
+        "play_youtube_video",
+        "list_open_windows"
       ]);
       const buildLiveToolSets = () => {
         const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
@@ -3851,11 +3914,11 @@ async function startServer() {
           let maxChunkGapMs = 0;
           const liveConfig: any = {
             responseModalities: [Modality.AUDIO],
-            ...(useLiveThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } } : {}),
+            ...(useLiveThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {}),
             realtimeInputConfig: {
               automaticActivityDetection: {
                 prefixPaddingMs: 180,
-                silenceDurationMs: 450
+                silenceDurationMs: 280
               }
             },
             speechConfig: useSpeechLanguageCode
@@ -5314,50 +5377,16 @@ async function startServer() {
                           const sw = dims.width || 1920;
                           const sh = dims.height || 1080;
 
-                          const visionPool = resolveBenKeyPool().apiKeys;
-                          const candidateKeys = Array.from(new Set([...visionPool, apiKey].filter(Boolean))).slice(0, 4);
-                          if (candidateKeys.length === 0) {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No Gemini API key available for vision click." });
-                            return;
-                          }
-                          const visionModels = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
-                          let resp: any = null;
-                          let lastVisionErr: any = null;
-                          outer: for (const vModel of visionModels) {
-                            const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, "meera:vision", true);
-                            for (const vKey of (rankedKeys.length ? rankedKeys : candidateKeys)) {
-                              const vAi = createGeminiClient(vKey);
-                              try {
-                                resp = await vAi.models.generateContent({
-                                  model: vModel,
-                                  contents: [
-                                    {
-                                      role: "user",
-                                      parts: [
-                                        {
-                                          text:
-                                            `Find the exact UI element matching: "${desc}". ` +
-                                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish'). ` +
-                                            `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
-                                            `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`
-                                        },
-                                        { inlineData: { mimeType: "image/jpeg", data: imgBuf.toString("base64") } }
-                                      ]
-                                    }
-                                  ]
-                                });
-                                if (resp) {
-                                  keyMultiplexer.reportSuccess(vKey);
-                                  break outer;
-                                }
-                              } catch (vErr: any) {
-                                keyMultiplexer.reportError(vKey, vModel, vErr);
-                                lastVisionErr = vErr;
-                              }
-                            }
-                          }
-                          if (!resp) throw lastVisionErr || new Error("Vision click request failed across all models/keys.");
-                          const rawTxt = String((resp as any)?.text || "").trim();
+                          const rawTxt = await runGeminiVisionPrompt(
+                            `Find the exact UI element matching: "${desc}". ` +
+                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish'). ` +
+                            `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
+                            `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`,
+                            imgBuf,
+                            "image/jpeg",
+                            apiKey,
+                            8500
+                          );
                           const jsonMatch = rawTxt.match(/\{[\s\S]*\}/);
                           const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { found: false };
                           if (!parsed?.found || typeof parsed.x_norm !== "number" || typeof parsed.y_norm !== "number") {
@@ -5684,20 +5713,34 @@ async function startServer() {
                               duration: (fc.args as any)?.duration || 6
                             }));
                           }
+                          let finalToolOutput: any = output;
                           if (fc.name === "take_screenshot" && (output as any)?.path) {
                             try {
-                              const imgBytes = await fs.promises.readFile((output as any).path);
-                              if (!isSessionClosed && !isClientClosed) {
-                                session.sendRealtimeInput({
-                                  video: { data: imgBytes.toString("base64"), mimeType: "image/png" }
-                                });
-                                console.log("[Vision] Forwarded screenshot directly into Gemini Live vision stream.");
+                              const uiaEng = new UIAutomationEngine();
+                              if (await uiaEng.hasVisiblePasswordField()) {
+                                finalToolOutput = {
+                                  ...(typeof output === "object" && output !== null ? output : {}),
+                                  screen_summary: "Blocked cloud visual analysis: a password field is visible on screen."
+                                };
+                              } else {
+                                const imgBytes = await fs.promises.readFile((output as any).path);
+                                const summary = await runGeminiVisionPrompt(
+                                  "Describe ONLY what is visibly open on screen right now in 3 short factual lines: (1) active foreground app/window, (2) exact YouTube video/song title playing or active tab/document title if visible, (3) other visible main windows or UI items. Never guess.",
+                                  imgBytes,
+                                  "image/png",
+                                  apiKey,
+                                  7500
+                                );
+                                finalToolOutput = {
+                                  ...(typeof output === "object" && output !== null ? output : {}),
+                                  screen_summary: summary
+                                };
                               }
                             } catch (e: any) {
-                              console.warn("[Vision] Failed forwarding screenshot:", e?.message);
+                              console.warn("[Vision] Failed summarizing screenshot:", e?.message);
                             }
                           }
-                          sendSafeToolResponse(session, fc.name, fc.id, output);
+                          sendSafeToolResponse(session, fc.name, fc.id, finalToolOutput);
                         } else {
                           const errMsg = agentResult.error || "Desktop engine error.";
                           console.error(`[Desktop Agent Native] Error for ${fc.name}:`, errMsg);
@@ -6002,6 +6045,8 @@ async function startServer() {
                 !isReconnecting &&
                 clientWs.readyState === WebSocket.OPEN &&
                 !isModelSpeaking &&
+                !lastUserSpeechAt &&
+                pendingAudioQueue.length === 0 &&
                 !dialogueHistory.some((d) => d.role === "user")
               ) {
                 try {

@@ -14,8 +14,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
     this.flushing = false;
     this.underrunCount = 0;
     this.turnHadUnderrun = false;
-    this.prebufferSec = 1.35; // ~1.35s cushion absorbs 700-1350ms Gemini stream gaps; short turns flush immediately on turnComplete
-    this.resumePrebufferSec = 1.35; // Adaptively widens mid-turn after an underrun so playback doesn't stutter repeatedly
+    this.prebufferSec = 0.28; // Low-latency ~280ms cushion keeps responses snappy; short turns flush immediately on turnComplete
+    this.resumePrebufferSec = 0.35; // Mild mid-turn cushion after an underrun without adding multi-second lag
     this.fadeInLeft = 0;
 
     this.port.onmessage = (event) => {
@@ -23,10 +23,10 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
       if (!msg || !msg.type) return;
 
       if (msg.type === 'config') {
-        if (typeof msg.prebufferSec === 'number' && msg.prebufferSec >= 1.15 && msg.prebufferSec <= 2.80) {
+        if (typeof msg.prebufferSec === 'number' && msg.prebufferSec >= 0.20 && msg.prebufferSec <= 0.75) {
           this.prebufferSec = msg.prebufferSec;
         }
-        if (typeof msg.resumePrebufferSec === 'number' && msg.resumePrebufferSec >= 1.15 && msg.resumePrebufferSec <= 2.40) {
+        if (typeof msg.resumePrebufferSec === 'number' && msg.resumePrebufferSec >= 0.22 && msg.resumePrebufferSec <= 0.85) {
           this.resumePrebufferSec = msg.resumePrebufferSec;
         }
       } else if (msg.type === 'push' && msg.samples) {
@@ -63,8 +63,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           }
         } else {
           if (!this.turnHadUnderrun) {
-            if (this.prebufferSec > 1.15) this.prebufferSec = Math.max(1.15, this.prebufferSec - 0.05);
-            if (this.resumePrebufferSec > 1.15) this.resumePrebufferSec = Math.max(1.15, this.resumePrebufferSec - 0.05);
+            if (this.prebufferSec > 0.22) this.prebufferSec = Math.max(0.22, this.prebufferSec - 0.04);
+            if (this.resumePrebufferSec > 0.24) this.resumePrebufferSec = Math.max(0.24, this.resumePrebufferSec - 0.04);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({
@@ -108,8 +108,8 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
           this.started = false;
           this.flushing = false;
           if (!this.turnHadUnderrun) {
-            if (this.prebufferSec > 1.15) this.prebufferSec = Math.max(1.15, this.prebufferSec - 0.05);
-            if (this.resumePrebufferSec > 1.15) this.resumePrebufferSec = Math.max(1.15, this.resumePrebufferSec - 0.05);
+            if (this.prebufferSec > 0.22) this.prebufferSec = Math.max(0.22, this.prebufferSec - 0.04);
+            if (this.resumePrebufferSec > 0.24) this.resumePrebufferSec = Math.max(0.24, this.resumePrebufferSec - 0.04);
           }
           this.turnHadUnderrun = false;
           this.port.postMessage({
@@ -118,15 +118,14 @@ class MeeraPcmPlayerProcessor extends AudioWorkletProcessor {
             resumePrebufferSec: Number(this.resumePrebufferSec.toFixed(2))
           });
         } else {
-          // Real mid-turn network gap underrun: widen BOTH next-turn prebuffer and
-          // this turn's resume cushion so a jittery sentence doesn't drop 3+ times in a row.
+          // Real mid-turn network gap underrun: widen slightly without ballooning past 0.75s.
           this.buffered = 0;
           this.readPos = 0;
           this.writePos = 0;
           this.started = false;
           this.turnHadUnderrun = true;
-          this.prebufferSec = Math.min(2.80, this.prebufferSec + 0.40);
-          this.resumePrebufferSec = Math.min(2.40, Math.max(this.resumePrebufferSec + 0.40, this.prebufferSec));
+          this.prebufferSec = Math.min(0.75, this.prebufferSec + 0.10);
+          this.resumePrebufferSec = Math.min(0.85, Math.max(this.resumePrebufferSec + 0.10, this.prebufferSec));
           this.underrunCount++;
           this.port.postMessage({
             type: 'underrun',

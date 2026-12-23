@@ -638,7 +638,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     }
   };
   if (name === "whatsapp_send_message") {
-    await sendWithLidFallback(args.chat_id, args.message, undefined, 6000, "whatsapp_send_message");
+    await sendWithLidFallback(args.chat_id, args.message, undefined, 15000, "whatsapp_send_message");
     return text("Message sent.");
   }
   if (name === "whatsapp_transcribe_voice") {

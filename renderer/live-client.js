@@ -65,15 +65,17 @@ class MeeraLiveClient {
     this._isOutputDucked = false;
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
-    this._noiseFloorRms = 0.006;
-    this._preSpeechFrame = null;
-    this._learnedPrebufferSec = 1.35;
-    this._learnedResumePrebufferSec = 1.35;
+    this._noiseFloorRms = 0.005;
+    this._preSpeechFrames = [];
+    this._preConnectAudioQueue = [];
+    this._offlineRetryTimer = null;
+    this._learnedPrebufferSec = 0.28;
+    this._learnedResumePrebufferSec = 0.35;
     try {
-      const savedPre = Number(localStorage.getItem('meera.prebufferSec'));
-      const savedRes = Number(localStorage.getItem('meera.resumePrebufferSec'));
-      if (Number.isFinite(savedPre) && savedPre >= 1.15 && savedPre <= 2.80) this._learnedPrebufferSec = savedPre;
-      if (Number.isFinite(savedRes) && savedRes >= 1.15 && savedRes <= 2.40) this._learnedResumePrebufferSec = savedRes;
+      const savedPre = Number(localStorage.getItem('meera.prebufferSec.v2'));
+      const savedRes = Number(localStorage.getItem('meera.resumePrebufferSec.v2'));
+      if (Number.isFinite(savedPre) && savedPre >= 0.20 && savedPre <= 0.75) this._learnedPrebufferSec = savedPre;
+      if (Number.isFinite(savedRes) && savedRes >= 0.22 && savedRes <= 0.85) this._learnedResumePrebufferSec = savedRes;
     } catch {}
     this.currentState = 'disconnected'; // 'disconnected' | 'connecting' | 'listening' | 'speaking'
     this.isActivated = false;
@@ -153,11 +155,11 @@ class MeeraLiveClient {
                     if (!d) return;
                     if (typeof d.prebufferSec === 'number') {
                       this._learnedPrebufferSec = d.prebufferSec;
-                      try { localStorage.setItem('meera.prebufferSec', String(d.prebufferSec)); } catch {}
+                      try { localStorage.setItem('meera.prebufferSec.v2', String(d.prebufferSec)); } catch {}
                     }
                     if (typeof d.resumePrebufferSec === 'number') {
                       this._learnedResumePrebufferSec = d.resumePrebufferSec;
-                      try { localStorage.setItem('meera.resumePrebufferSec', String(d.resumePrebufferSec)); } catch {}
+                      try { localStorage.setItem('meera.resumePrebufferSec.v2', String(d.resumePrebufferSec)); } catch {}
                     }
                     if (d.type === 'underrun') {
                       this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
@@ -240,7 +242,7 @@ class MeeraLiveClient {
             const outBuffer = e.outputBuffer.getChannelData(0);
             outBuffer.fill(0);
 
-            if (this.currentState === 'disconnected' || this.currentState === 'connecting') return;
+            if (this.currentState === 'disconnected') return;
 
             const inputData = e.inputBuffer.getChannelData(0);
 
@@ -250,6 +252,20 @@ class MeeraLiveClient {
               sumSquares += inputData[i] * inputData[i];
             }
             const rms = Math.sqrt(sumSquares / inputData.length);
+
+            // Buffer startup speech captured while Gemini Live is still connecting so first words are never lost.
+            if (this.currentState === 'connecting') {
+              const connectThresh = Math.max(0.009, Math.min(0.020, this._noiseFloorRms * 2.0));
+              if (rms >= connectThresh || this._speechHoldFrames > 0) {
+                if (rms >= connectThresh) this._speechHoldFrames = 3;
+                else this._speechHoldFrames--;
+                this._preConnectAudioQueue.push({ samples: new Float32Array(inputData), isSpeech: true });
+                if (this._preConnectAudioQueue.length > 36) this._preConnectAudioQueue.shift();
+              } else if (rms > 0.0005 && rms < 0.012) {
+                this._noiseFloorRms = Math.max(0.003, Math.min(0.010, this._noiseFloorRms * 0.94 + rms * 0.06));
+              }
+              return;
+            }
 
             // Real-Time Interruption (Barge-In) & Echo-Tail Guard:
             // Protect only while audio is actually playing/streaming (or within brief decay grace)
@@ -308,48 +324,51 @@ class MeeraLiveClient {
               if (this._isOutputDucked) this.setOutputDucking(false);
             }
 
-            // While listening, gate out ambient room noise, fan hum, and single-frame/distant mumbles
-            // using an adaptive noise floor + 3-frame weak onset (1-frame pre-buffer so leading syllables
-            // aren't clipped, and instant 1-frame open for clear close-mic speech >= 0.031).
+            // While listening, use a gentle adaptive gate (0.009..0.022 RMS) with 2-frame pre-buffer (128ms)
+            // so soft Hindi/English syllables are preserved intact (preventing ASR hallucinations) and
+            // speech-end releases quickly (2 frames = 128ms) for snappy Gemini VAD turnaround.
             let frameToSend = inputData;
-            let preBufferToSend = null;
+            let preFramesToSend = [];
             if (!isEchoProtected) {
-              const speechThreshold = Math.max(0.024, Math.min(0.036, this._noiseFloorRms * 2.5));
-              const strongOnsetThreshold = Math.max(0.038, speechThreshold * 1.5);
+              const speechThreshold = Math.max(0.009, Math.min(0.022, this._noiseFloorRms * 2.1));
+              const strongOnsetThreshold = Math.max(0.015, speechThreshold * 1.4);
               if (rms >= strongOnsetThreshold) {
-                this._speechAttackStreak = Math.min(3, this._speechAttackStreak + 2);
-                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
-                  if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
-                    preBufferToSend = this._preSpeechFrame;
+                this._speechAttackStreak = Math.min(2, this._speechAttackStreak + 2);
+                if (this._speechAttackStreak >= 2 || this._speechHoldFrames > 0) {
+                  if (this._speechHoldFrames === 0 && this._preSpeechFrames.length > 0) {
+                    preFramesToSend = this._preSpeechFrames;
                   }
-                  this._preSpeechFrame = null;
-                  this._speechHoldFrames = 6;
+                  this._preSpeechFrames = [];
+                  this._speechHoldFrames = 2;
                 } else {
-                  this._preSpeechFrame = new Float32Array(inputData);
+                  this._preSpeechFrames.push(new Float32Array(inputData));
+                  if (this._preSpeechFrames.length > 2) this._preSpeechFrames.shift();
                   frameToSend = new Float32Array(inputData.length);
                 }
               } else if (rms >= speechThreshold) {
                 this._speechAttackStreak++;
-                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
-                  if (this._speechHoldFrames === 0 && this._preSpeechFrame) {
-                    preBufferToSend = this._preSpeechFrame;
+                if (this._speechAttackStreak >= 2 || this._speechHoldFrames > 0) {
+                  if (this._speechHoldFrames === 0 && this._preSpeechFrames.length > 0) {
+                    preFramesToSend = this._preSpeechFrames;
                   }
-                  this._preSpeechFrame = null;
-                  this._speechHoldFrames = 6;
+                  this._preSpeechFrames = [];
+                  this._speechHoldFrames = 2;
                 } else {
-                  this._preSpeechFrame = new Float32Array(inputData);
+                  this._preSpeechFrames.push(new Float32Array(inputData));
+                  if (this._preSpeechFrames.length > 2) this._preSpeechFrames.shift();
                   frameToSend = new Float32Array(inputData.length);
                 }
               } else {
                 this._speechAttackStreak = 0;
-                this._preSpeechFrame = null;
+                this._preSpeechFrames.push(new Float32Array(inputData));
+                if (this._preSpeechFrames.length > 2) this._preSpeechFrames.shift();
                 if (this._speechHoldFrames > 0) {
                   this._speechHoldFrames--;
                 } else {
-                  if (rms > 0.0005 && rms < 0.020) {
+                  if (rms > 0.0005 && rms < 0.012) {
                     this._noiseFloorRms = Math.max(
-                      0.004,
-                      Math.min(0.014, this._noiseFloorRms * 0.94 + rms * 0.06)
+                      0.003,
+                      Math.min(0.010, this._noiseFloorRms * 0.94 + rms * 0.06)
                     );
                   }
                   frameToSend = new Float32Array(inputData.length);
@@ -357,7 +376,7 @@ class MeeraLiveClient {
               }
             } else {
               this._speechAttackStreak = 0;
-              this._preSpeechFrame = null;
+              this._preSpeechFrames = [];
             }
 
             const isActiveSpeechFrame = isEchoProtected || frameToSend === inputData;
@@ -366,8 +385,10 @@ class MeeraLiveClient {
                 this.sendPcmFrame(preFrame, true);
               }
             }
-            if (preBufferToSend) {
-              this.sendPcmFrame(preBufferToSend, true);
+            if (preFramesToSend.length > 0) {
+              for (const preFrame of preFramesToSend) {
+                this.sendPcmFrame(preFrame, true);
+              }
             }
             this.sendPcmFrame(frameToSend, isActiveSpeechFrame);
           };
@@ -397,6 +418,16 @@ class MeeraLiveClient {
               this.serverTurnActive = false;
               this._lastAudioChunkAt = 0;
               this.echoGraceUntil = 0;
+              if (this._offlineRetryTimer) {
+                clearTimeout(this._offlineRetryTimer);
+                this._offlineRetryTimer = null;
+              }
+              if (this._preConnectAudioQueue.length > 0) {
+                const buffered = this._preConnectAudioQueue.splice(0);
+                for (const item of buffered) {
+                  this.sendPcmFrame(item.samples, item.isSpeech);
+                }
+              }
               this.setState('listening');
             } else if (msg.status === 'reconnecting') {
               this.serverTurnActive = false;
@@ -406,6 +437,15 @@ class MeeraLiveClient {
               this.serverTurnActive = false;
               this._lastAudioChunkAt = 0;
               this.setState('offline');
+              if (this.isActivated && !this._offlineRetryTimer) {
+                this._offlineRetryTimer = setTimeout(() => {
+                  this._offlineRetryTimer = null;
+                  if (this.isActivated && this.currentState === 'offline') {
+                    this.disconnect();
+                    this.connect();
+                  }
+                }, 10000);
+              }
             } else if (msg.status === 'session_closed') {
               this.serverTurnActive = false;
               this._lastAudioChunkAt = 0;
@@ -481,7 +521,7 @@ class MeeraLiveClient {
         this.ws = null;
         if (this.isActivated) {
           this.reconnectAttempts++;
-          const delay = Math.min(6000, 1500 * Math.pow(1.5, this.reconnectAttempts - 1));
+          const delay = Math.min(5000, 450 * Math.pow(1.5, this.reconnectAttempts - 1));
           console.log(`[Meera Live] Reconnecting in ${(delay / 1000).toFixed(1)}s (attempt ${this.reconnectAttempts})...`);
           if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
           this.reconnectTimer = setTimeout(() => {
@@ -578,7 +618,7 @@ class MeeraLiveClient {
     this._bargeInPreFrames = [];
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
-    this._preSpeechFrame = null;
+    this._preSpeechFrames = [];
     this.setState('listening');
   }
 
@@ -654,6 +694,11 @@ class MeeraLiveClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this._offlineRetryTimer) {
+      clearTimeout(this._offlineRetryTimer);
+      this._offlineRetryTimer = null;
+    }
+    this._preConnectAudioQueue = [];
     this.setState('disconnected');
 
     if (this.ws) {
@@ -713,8 +758,8 @@ class MeeraLiveClient {
     this._isOutputDucked = false;
     this._speechHoldFrames = 0;
     this._speechAttackStreak = 0;
-    this._noiseFloorRms = 0.006;
-    this._preSpeechFrame = null;
+    this._noiseFloorRms = 0.005;
+    this._preSpeechFrames = [];
   }
 
   toggleAwaken() {
