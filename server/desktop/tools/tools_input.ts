@@ -59,22 +59,12 @@ export class PasteTextTool extends BaseTool {
 
 export class MoveMouseTool extends BaseTool {
   name = "move_mouse";
-  description = "Moves the mouse cursor smoothly to (x, y) coordinates, to MEERA's own avatar (pattern='avatar'), sweeps across the screen ('sweep', 'circle', 'random', optionally with continuous=true until stopped), or stops continuous movement (pattern='stop') with MEERA's Violet+Rose HUD.";
+  description = "Moves the mouse cursor smoothly to (x, y) coordinates, sweeps across the screen ('sweep', 'circle', 'random', optionally with continuous=true until stopped), or stops continuous movement (pattern='stop') with MEERA's Violet+Rose HUD.";
 
-  async run(args: { x?: number; y?: number; pattern?: "point" | "avatar" | "sweep" | "circle" | "random" | "stop"; moves?: number; continuous?: boolean }) {
+  async run(args: { x?: number; y?: number; pattern?: "point" | "sweep" | "circle" | "random" | "stop"; moves?: number; continuous?: boolean }) {
     if (args?.pattern === "stop") {
       const res = await this.input.sweepCursor("stop");
       return { result: res.result, stopped: true };
-    }
-    if (args?.pattern === "avatar") {
-      const av = this.input.getMeeraAvatarTarget();
-      const res = await this.input.moveMouse(av.cx, av.cy, {
-        label: "MEERA Avatar [Self]",
-        bounds: av.bounds,
-        state: "moving",
-        lingerMs: 2200
-      });
-      return { result: res.result, aborted: res.aborted, x: res.x, y: res.y, bounds: av.bounds };
     }
     const pattern = args?.pattern && args.pattern !== "point" ? args.pattern : null;
     if (pattern || args?.continuous) {
@@ -135,47 +125,6 @@ export class ClickScreenElementTool extends BaseTool {
     const target = args?.target || "";
     const action = args?.action || "click";
     const ordinal = args?.ordinal;
-
-    // Built-in self-avatar lookup so hovering/clicking/double-clicking MEERA's avatar always hits dead center
-    // and frames the entire avatar with Violet+Rose HUD brackets (never guessing coords like 100,100).
-    const isSelfAvatarTarget =
-      /^(?:meera|my|own|self)?[\s_-]*(?:avatar|character|gif|companion)$/i.test(target.trim()) ||
-      /(?:meera|khud|apn[ea]|tumhar[ea]|तुम्हारे|अपने|खुद).*(?:अवतार|avatar|ऊपर|upar)|(?:अवतार|avatar).*(?:ऊपर|upar|center|सेंटर)/i.test(target);
-    if (isSelfAvatarTarget) {
-      const av = this.input.getMeeraAvatarTarget();
-      if (action === "hover") {
-        const hoverRes = await this.input.smoothMoveMouse(av.cx, av.cy, 12, {
-          label: "MEERA Avatar [Self]",
-          bounds: av.bounds,
-          state: "moving",
-          lingerMs: 2200
-        });
-        return {
-          result: hoverRes.aborted ? hoverRes.result : `Glided cursor cleanly onto MEERA avatar center (${av.cx}, ${av.cy}).`,
-          aborted: hoverRes.aborted,
-          x: av.cx,
-          y: av.cy,
-          element: "MEERA Avatar",
-          method: "Companion Bounds"
-        };
-      }
-      const button = action === "right_click" ? "right" : "left";
-      const clicks = action === "double_click" ? 2 : 1;
-      const res = await this.input.click(av.cx, av.cy, button, clicks, true, {
-        label: `MEERA Avatar [Self]`,
-        bounds: av.bounds,
-        lingerMs: 2200
-      });
-      return {
-        result: res.aborted ? res.result : `Executed ${action.replace("_", " ")} on MEERA avatar center (${av.cx}, ${av.cy}).`,
-        aborted: res.aborted,
-        x: av.cx,
-        y: av.cy,
-        element: "MEERA Avatar",
-        method: "Companion Bounds",
-        click_result: res.result
-      };
-    }
 
     let targetCx: number | undefined;
     let targetCy: number | undefined;
