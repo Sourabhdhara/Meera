@@ -10,6 +10,7 @@ export interface ClickVisualMeta {
   state?: string;
   durationLabel?: string;
   lingerMs?: number;
+  _fromSweep?: boolean;
 }
 
 // Shared persistent HUD overlay daemon so every click renders in <5ms with 50 FPS dart tracking
@@ -19,6 +20,7 @@ let sharedHudReady = false;
 let sharedHudStartPromise: Promise<boolean> | null = null;
 let sharedHudActionSeq = 0;
 let sharedHudReqSeq = 0;
+let activeSweepToken = 0;
 const pendingHudClicks = new Map<string, (status: string) => void>();
 
 function flushPendingHudClicks(status: string) {
@@ -361,7 +363,14 @@ export class InputEngine {
     return { ok: true, result: `Typed ${text.length} characters.` };
   }
 
+  public stopCursorSweep(): void {
+    activeSweepToken++;
+  }
+
   public async moveMouse(x: number, y: number, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; x: number; y: number; result: string }> {
+    if (!visualMeta?._fromSweep) {
+      activeSweepToken++;
+    }
     return this.smoothMoveMouse(x, y, 12, {
       label: visualMeta?.label || `Move to (${Math.round(x)}, ${Math.round(y)})`,
       state: visualMeta?.state || "moving",
@@ -370,9 +379,16 @@ export class InputEngine {
   }
 
   public async sweepCursor(
-    pattern: "sweep" | "circle" | "random" = "sweep",
-    moves: number = 6
-  ): Promise<{ ok: boolean; aborted?: boolean; moves_completed: number; result: string }> {
+    pattern: "sweep" | "circle" | "random" | "stop" = "sweep",
+    moves: number = 6,
+    continuous: boolean = false
+  ): Promise<{ ok: boolean; aborted?: boolean; started?: boolean; moves_completed: number; result: string }> {
+    if (pattern === "stop") {
+      this.stopCursorSweep();
+      return { ok: true, moves_completed: 0, result: "Stopped continuous cursor movement." };
+    }
+
+    const myToken = ++activeSweepToken;
     let w = 1440;
     let h = 900;
     try {
@@ -381,7 +397,6 @@ export class InputEngine {
       if (info.screen_height > 200) h = info.screen_height;
     } catch { }
 
-    const count = Math.max(3, Math.min(10, Math.round(moves)));
     const padX = Math.max(80, Math.round(w * 0.08));
     const padY = Math.max(80, Math.round(h * 0.10));
     const minX = padX, maxX = Math.max(padX + 100, w - padX);
@@ -389,45 +404,83 @@ export class InputEngine {
     const cx = Math.round(w / 2);
     const cy = Math.round(h / 2);
 
-    const points: Array<{ x: number; y: number }> = [];
-    if (pattern === "circle") {
-      const rx = Math.round((maxX - minX) * 0.36);
-      const ry = Math.round((maxY - minY) * 0.36);
-      for (let i = 0; i < count; i++) {
-        const angle = (2 * Math.PI * i) / count;
-        points.push({ x: Math.round(cx + rx * Math.cos(angle)), y: Math.round(cy + ry * Math.sin(angle)) });
+    const buildPoints = (count: number) => {
+      const pts: Array<{ x: number; y: number }> = [];
+      if (pattern === "circle") {
+        const rx = Math.round((maxX - minX) * 0.36);
+        const ry = Math.round((maxY - minY) * 0.36);
+        for (let i = 0; i < count; i++) {
+          const angle = (2 * Math.PI * i) / count;
+          pts.push({ x: Math.round(cx + rx * Math.cos(angle)), y: Math.round(cy + ry * Math.sin(angle)) });
+        }
+        if (!continuous) pts.push({ x: cx, y: cy });
+      } else if (pattern === "random") {
+        for (let i = 0; i < count; i++) {
+          pts.push({
+            x: Math.round(minX + Math.random() * (maxX - minX)),
+            y: Math.round(minY + Math.random() * (maxY - minY))
+          });
+        }
+      } else {
+        const sweepTemplate = [
+          { x: minX, y: minY },
+          { x: maxX, y: minY },
+          { x: minX, y: maxY },
+          { x: maxX, y: maxY },
+          { x: cx, y: minY },
+          { x: cx, y: maxY },
+          { x: cx, y: cy }
+        ];
+        for (let i = 0; i < count; i++) {
+          pts.push(sweepTemplate[i % sweepTemplate.length]);
+        }
       }
-      points.push({ x: cx, y: cy });
-    } else if (pattern === "random") {
-      for (let i = 0; i < count; i++) {
-        points.push({
-          x: Math.round(minX + Math.random() * (maxX - minX)),
-          y: Math.round(minY + Math.random() * (maxY - minY))
-        });
-      }
-    } else {
-      const sweepTemplate = [
-        { x: minX, y: minY },
-        { x: maxX, y: minY },
-        { x: minX, y: maxY },
-        { x: maxX, y: maxY },
-        { x: cx, y: minY },
-        { x: cx, y: maxY },
-        { x: cx, y: cy }
-      ];
-      for (let i = 0; i < count; i++) {
-        points.push(sweepTemplate[i % sweepTemplate.length]);
-      }
+      return pts;
+    };
+
+    if (continuous) {
+      const startedAt = Date.now();
+      void (async () => {
+        let stepNum = 0;
+        while (myToken === activeSweepToken && Date.now() - startedAt < 45_000) {
+          const pts = buildPoints(6);
+          for (const pt of pts) {
+            if (myToken !== activeSweepToken || Date.now() - startedAt >= 45_000) break;
+            stepNum++;
+            const res = await this.moveMouse(pt.x, pt.y, {
+              label: `Continuous (${pattern}) — say 'bas karo' or Esc×2`,
+              step: String((stepNum % 99) + 1).padStart(2, "0"),
+              state: "moving",
+              lingerMs: 900,
+              _fromSweep: true
+            });
+            if (!res.ok && res.aborted) {
+              if (myToken === activeSweepToken) activeSweepToken++;
+              break;
+            }
+          }
+        }
+      })();
+      return {
+        ok: true,
+        started: true,
+        moves_completed: 0,
+        result: `Started continuous ${pattern} cursor movement across screen with Violet+Rose HUD. Say 'bas karo' (move_mouse pattern='stop') or press Esc twice to stop.`
+      };
     }
 
+    const count = Math.max(3, Math.min(10, Math.round(moves)));
+    const points = buildPoints(count);
     let completed = 0;
     for (let i = 0; i < points.length; i++) {
+      if (myToken !== activeSweepToken) break;
       const pt = points[i];
       const res = await this.moveMouse(pt.x, pt.y, {
         label: `Sweep (${pattern}) ${i + 1}/${points.length}`,
         step: String((i % 99) + 1).padStart(2, "0"),
         state: "moving",
-        lingerMs: 1100
+        lingerMs: 1100,
+        _fromSweep: true
       });
       if (!res.ok && res.aborted) {
         return {
@@ -626,6 +679,7 @@ export class InputEngine {
   }
 
   public async click(x?: number, y?: number, button: string = "left", clicks: number = 1, smooth: boolean = true, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; result: string; x?: number; y?: number }> {
+    activeSweepToken++;
     const t0 = Date.now();
     let activeStep: string | undefined = visualMeta?.step;
     if (x !== undefined && y !== undefined) {

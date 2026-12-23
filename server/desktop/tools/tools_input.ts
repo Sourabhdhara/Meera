@@ -59,16 +59,20 @@ export class PasteTextTool extends BaseTool {
 
 export class MoveMouseTool extends BaseTool {
   name = "move_mouse";
-  description = "Moves the mouse cursor smoothly to (x, y) coordinates or sweeps across the screen ('sweep', 'circle', 'random') with MEERA's Violet+Rose HUD.";
+  description = "Moves the mouse cursor smoothly to (x, y) coordinates, sweeps across the screen ('sweep', 'circle', 'random', optionally with continuous=true until stopped), or stops continuous movement (pattern='stop') with MEERA's Violet+Rose HUD.";
 
-  async run(args: { x?: number; y?: number; pattern?: "point" | "sweep" | "circle" | "random"; moves?: number }) {
+  async run(args: { x?: number; y?: number; pattern?: "point" | "sweep" | "circle" | "random" | "stop"; moves?: number; continuous?: boolean }) {
+    if (args?.pattern === "stop") {
+      const res = await this.input.sweepCursor("stop");
+      return { result: res.result, stopped: true };
+    }
     const pattern = args?.pattern && args.pattern !== "point" ? args.pattern : null;
-    if (pattern) {
-      const res = await this.input.sweepCursor(pattern, args?.moves || 6);
-      return { result: res.result, aborted: res.aborted, moves_completed: res.moves_completed };
+    if (pattern || args?.continuous) {
+      const res = await this.input.sweepCursor(pattern || "sweep", args?.moves || 6, Boolean(args?.continuous));
+      return { result: res.result, aborted: res.aborted, started: res.started, moves_completed: res.moves_completed };
     }
     if (typeof args?.x !== "number" || typeof args?.y !== "number") {
-      const res = await this.input.sweepCursor("sweep", args?.moves || 6);
+      const res = await this.input.sweepCursor("sweep", args?.moves || 6, false);
       return { result: res.result, aborted: res.aborted, moves_completed: res.moves_completed };
     }
     const res = await this.input.moveMouse(args.x, args.y, {

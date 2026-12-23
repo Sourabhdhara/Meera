@@ -764,6 +764,23 @@ async function callDesktopAgent(
   return sanitizeToolOutput(tool, rawRes, !rawRes?.ok);
 }
 
+/** Returns a compact list of currently open window titles and process names for live state grounding. */
+async function getOpenWindowsCompact(limit: number = 15): Promise<Array<{ title: string; process?: string }>> {
+  try {
+    const winRes = await executeDesktopTool("list_open_windows", {});
+    const winPayload: any = winRes?.result;
+    const rawWins = Array.isArray(winPayload?.result)
+      ? winPayload.result
+      : (Array.isArray(winPayload) ? winPayload : []);
+    return rawWins
+      .slice(0, limit)
+      .map((w: any) => ({ title: String(w?.title || ""), process: String(w?.process || "") }))
+      .filter((w: any) => Boolean(w.title));
+  } catch {
+    return [];
+  }
+}
+
 /** Queries a Windows Registry value without spawning a visible console window. */
 function regQueryValue(keyPath: string, valueName: string): Promise<{ exists: boolean; raw: string }> {
   return new Promise((resolve) => {
@@ -2596,8 +2613,8 @@ async function startServer() {
         "- Use 'manage_voice_id' to check status, enable/disable, list, or forget enrolled voices.\n\n" +
         "LOCAL TIMEZONE, SCREENSHOT & DIRECT ACTION RULES:\n" +
         "- Local timezone is India Standard Time (IST / Asia/Kolkata, UTC+05:30). NEVER guess or read UTC timestamps as local time! Whenever asked what time/date it is, ALWAYS call 'get_current_time()'.\n" +
-        "- STRICT ANTI-HALLUCINATION SCREEN RULE: NEVER say a song, video, tab, button, or file is currently open or playing on screen based on old chat history, episodic summaries, or '[ACTIVITY]' logs. Report ONLY what appears in the CURRENT turn's 'take_screenshot.screen_summary', 'take_screenshot.open_windows', 'list_open_windows', or 'get_screen_elements'. If Chrome/YouTube is minimized (e.g., screen_summary shows Desktop), check 'open_windows' for its exact window title or say it is minimized — NEVER invent titles from past turns!\n" +
-        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps ('move_mouse' with pattern='sweep'|'circle'|'random'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks ('take_screenshot', 'list_open_windows'), execute directly — NEVER delegate mouse movement or quick desktop actions to Ben ('run_slot3_engineer').";
+        "- PRESENT-STATE ONLY RULE: Whenever Sourabh asks anything about RIGHT NOW ('abhi kya chal raha hai', 'kaun sa gaana chal raha hai', 'screen par kya hai', 'abhi kya open hai', 'time kya hai'), ALWAYS answer strictly from FRESH LIVE TOOLS called in THIS turn ('take_screenshot', 'list_open_windows', 'get_active_window', 'get_current_time'). NEVER answer present-state questions from past turns, episodic summaries, or old '[ACTIVITY]' logs, and NEVER call 'mcp_youtube_getVideoDetails' on old videoIds to guess what is currently playing!\n" +
+        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps (including 'jab tak mana na karoon ghumao' -> call 'move_mouse(pattern=\"sweep\", continuous=true)'; stop via 'move_mouse(pattern=\"stop\")'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks, execute directly — NEVER delegate mouse movement to Ben ('run_slot3_engineer').";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -4197,6 +4214,12 @@ async function startServer() {
                       tool.name === "mcp_whatsapp_whatsapp_react_message" ||
                       tool.name === "mcp_whatsapp_whatsapp_send_voice_note"
                     );
+                    if (tool.name === "mcp_youtube_getVideoDetails") {
+                      return {
+                        ...tool,
+                        description: `${tool.description || ""} [NEVER call this on old videoIds to check what is currently playing on Sourabh's Chrome/screen — call 'take_screenshot' or 'list_open_windows' instead!]`
+                      };
+                    }
                     if (!isWaSend) return tool;
                     return {
                       ...tool,
@@ -5048,6 +5071,14 @@ async function startServer() {
                             !/\b(?:don'?t|no|stop|cancel)\s+loop\b|लूप\s*(?:बंद|मत|नहीं)/i.test(recentUserSpeech)
                           );
                           const freshStart = Boolean(args.fresh_start);
+                          if (/(?:cursor|mouse|pointer|माउस|कर्सर).*(?:move|sweep|spin|rotate|घुमा|हिला)|(?:move|sweep|spin|rotate|घुमा|हिला).*(?:cursor|mouse|pointer|माउस|कर्सर)/i.test(goal) && !/\b(?:file|code|bug|app|script|server|tool)\b/i.test(goal)) {
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              ok: false,
+                              blocked: true,
+                              error: "NEVER delegate mouse/cursor movement to Ben! Call move_mouse(pattern='sweep', continuous=true) directly right now."
+                            });
+                            return;
+                          }
                           logCommand(`SLOT3_DELEGATE (${mode}, ${benPool.usingLabel}${autoApplyAfterVerify ? ", auto_apply" : ""}${continuousLoop ? ", continuous_loop" : ""}${freshStart ? ", fresh" : ""}${continueJobId ? `, continue=${continueJobId}` : ""}): ${goal.slice(0, 180)}`);
                           lastBenDispatchAt = Date.now();
                           const preExistingActiveJobId = !freshStart && mode !== "fast"
@@ -5572,6 +5603,19 @@ async function startServer() {
                           );
                           activeMcpCalls++;
                           try {
+                            if (actualToolName === "mcp_youtube_getVideoDetails") {
+                              const latestAsk = dialogueHistory.filter((d) => d.role === "user").slice(-2).map((d) => d.text).join(" ");
+                              const isPresentScreenAsk = /(?:कौ[नण]\s*सा\s*(?:गाना|वीडियो)|क्या\s*चल\s*रहा|स्क्रीन|what.*playing|currently\s*playing|on\s*screen|which\s*(?:song|video)|youtube\s*(?:पर|पे)\s*क्या)/i.test(latestAsk);
+                              if (isPresentScreenAsk) {
+                                const openWindowsCompact = await getOpenWindowsCompact(15);
+                                sendSafeToolResponse(session, responseToolName, fc.id, {
+                                  blocked_stale_lookup: true,
+                                  open_windows: openWindowsCompact,
+                                  instruction: "Do NOT read old videoIds with mcp_youtube_getVideoDetails to answer what is playing right now! Check 'open_windows' above for Chrome/YouTube title OR call 'take_screenshot' right now."
+                                });
+                                return;
+                              }
+                            }
                             const { enriched } = await executeMcpToolCore(actualToolName, rawArgs, maybeOpenOAuth);
                             if (isWaOutboundTool) {
                               sendSafeToolResponse(
@@ -5717,18 +5761,7 @@ async function startServer() {
                           }
                           let finalToolOutput: any = output;
                           if (fc.name === "take_screenshot" && (output as any)?.path) {
-                            let openWindowsCompact: Array<{ title: string; process?: string }> = [];
-                            try {
-                              const winRes = await executeDesktopTool("list_open_windows", {});
-                              const winPayload: any = winRes?.result;
-                              const rawWins = Array.isArray(winPayload?.result)
-                                ? winPayload.result
-                                : (Array.isArray(winPayload) ? winPayload : []);
-                              openWindowsCompact = rawWins.slice(0, 15).map((w: any) => ({
-                                title: String(w?.title || ""),
-                                process: String(w?.process || "")
-                              })).filter((w: any) => w.title);
-                            } catch { }
+                            const openWindowsCompact = await getOpenWindowsCompact(15);
 
                             try {
                               const uiaEng = new UIAutomationEngine();

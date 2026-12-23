@@ -766,8 +766,10 @@ export function formatSystemInstructionsWithMemories(
   }
 
   const isToolLogTurn = (text: string) => /^\[(WHATSAPP|MCP)\b/i.test(String(text || "").trim());
+  const isStaleYoutubeSearchLog = (text: string) => /^\[MCP\s+youtube\s*\|\s*mcp_youtube_(?:searchVideos|getVideoDetails)\b/i.test(String(text || "").trim());
   const spokenRecapTurns = (recentDialogueTurns || []).filter((t) => !isToolLogTurn(t.text));
-  const bgToolTurns = (recentDialogueTurns || []).filter((t) => isToolLogTurn(t.text));
+  // Omit historical YouTube search/videoId dumps so fresh sessions never recall stale videoIds as "currently playing".
+  const bgToolTurns = (recentDialogueTurns || []).filter((t) => isToolLogTurn(t.text) && !isStaleYoutubeSearchLog(t.text));
   const anchorTurn = spokenRecapTurns[spokenRecapTurns.length - 1] || (recentDialogueTurns || [])[(recentDialogueTurns || []).length - 1];
 
   if (anchorTurn) {

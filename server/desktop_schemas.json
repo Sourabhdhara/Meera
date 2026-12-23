@@ -390,7 +390,7 @@
   },
   {
     "name": "move_mouse",
-    "description": "Moves the cursor to (x, y) OR sweeps across the whole screen (pattern='sweep'|'circle'|'random'). Always use this directly for cursor moves/sweeps — never delegate cursor movement to Ben.",
+    "description": "Moves the cursor to (x, y), sweeps across the whole screen (pattern='sweep'|'circle'|'random', set continuous=true to loop until stopped), or stops sweeping (pattern='stop'). ALWAYS use this directly — NEVER delegate cursor movement to Ben.",
     "parameters": {
       "type": "OBJECT",
       "properties": {
@@ -405,11 +405,15 @@
         },
         "pattern": {
           "type": "STRING",
-          "description": "Optional: 'point' (default), 'sweep', 'circle', or 'random' to move cursor across the screen."
+          "description": "'point' (default), 'sweep', 'circle', 'random', or 'stop' (halts continuous sweep)."
         },
         "moves": {
           "type": "INTEGER",
           "description": "Optional number of sweep points (3-10, default 6)."
+        },
+        "continuous": {
+          "type": "BOOLEAN",
+          "description": "Set true when user asks to keep moving continuously until told to stop; call pattern='stop' to halt."
         }
       },
       "required": []
