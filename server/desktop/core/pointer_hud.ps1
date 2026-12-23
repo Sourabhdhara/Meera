@@ -391,8 +391,9 @@ function Invoke-HudCommand([string]$jsonLine) {
                 $doSmooth = if ($null -ne $c.smooth -and -not $c.smooth) { 0 } else { 1 }
                 $btn = if ($c.button) { [string]$c.button } else { "left" }
                 $clk = if ($null -ne $c.clicks) { [int]$c.clicks } else { 1 }
-                # Run glide + click inside a native C# background thread (zero PS5.1 Runspace issues, 50 FPS UI timer keeps tracking!)
-                [MeeraHudWin32]::StartGlideClick($reqId, $cx, $cy, $doSmooth, $btn, $clk, $bx, $by, $bw, $bh, $lblStr, $stepStr, 1600)
+                $endLinger = if ($clk -eq 0) { 1200 } else { 1600 }
+                # Run glide + click inside a native C# background thread (zero PS5.1 Runspace issues, ~70 FPS UI timer keeps tracking!)
+                [MeeraHudWin32]::StartGlideClick($reqId, $cx, $cy, $doSmooth, $btn, $clk, $bx, $by, $bw, $bh, $lblStr, $stepStr, $endLinger)
             }
         }
     } catch {}
@@ -401,7 +402,7 @@ function Invoke-HudCommand([string]$jsonLine) {
 [MeeraHudWin32]::StartStdinReader()
 
 $timer = New-Object System.Windows.Threading.DispatcherTimer
-$timer.Interval = [TimeSpan]::FromMilliseconds(20)
+$timer.Interval = [TimeSpan]::FromMilliseconds(14)
 $timer.Add_Tick({
     $item = $null
     while ([MeeraHudWin32]::LineQueue.TryDequeue([ref]$item)) {

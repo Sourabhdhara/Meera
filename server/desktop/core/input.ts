@@ -361,13 +361,33 @@ export class InputEngine {
     return { ok: true, result: `Typed ${text.length} characters.` };
   }
 
-  public async moveMouse(x: number, y: number): Promise<{ ok: boolean; x: number; y: number; result: string }> {
-    return this.smoothMoveMouse(x, y, 8);
+  public async moveMouse(x: number, y: number, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; x: number; y: number; result: string }> {
+    return this.smoothMoveMouse(x, y, 12, {
+      label: visualMeta?.label || `Move to (${Math.round(x)}, ${Math.round(y)})`,
+      state: visualMeta?.state || "moving",
+      ...visualMeta
+    });
   }
 
-  public async smoothMoveMouse(x: number, y: number, steps: number = 18): Promise<{ ok: boolean; aborted?: boolean; abortReason?: string; x: number; y: number; result: string }> {
+  public async smoothMoveMouse(x: number, y: number, steps: number = 18, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; abortReason?: string; x: number; y: number; result: string }> {
     const rx = Math.round(x);
     const ry = Math.round(y);
+    const fastRes = await this.glideClickFast(rx, ry, "left", 0, true, {
+      label: visualMeta?.label || `Move to (${rx}, ${ry})`,
+      state: visualMeta?.state || "moving",
+      ...visualMeta
+    });
+    if (fastRes) {
+      return {
+        ok: fastRes.ok,
+        aborted: fastRes.aborted,
+        abortReason: fastRes.aborted ? (fastRes.result.includes("Esc") ? "esc_twice" : "mouse_moved") : undefined,
+        x: rx,
+        y: ry,
+        result: fastRes.result
+      };
+    }
+
     const safeSteps = Math.max(12, Math.min(28, steps));
     const ps = `
       Add-Type @"
@@ -482,11 +502,11 @@ export class InputEngine {
       by: Math.round(visualMeta?.bounds?.y || 0),
       bw: Math.round(visualMeta?.bounds?.width || 0),
       bh: Math.round(visualMeta?.bounds?.height || 0),
-      label: (visualMeta?.label || `Click (${rx}, ${ry})`).slice(0, 56),
+      label: (visualMeta?.label || (clicks === 0 ? `Move to (${rx}, ${ry})` : `Click (${rx}, ${ry})`)).slice(0, 56),
       step,
-      state: "gliding",
+      state: visualMeta?.state || (clicks === 0 ? "moving" : "gliding"),
       dur: "...",
-      linger: 3500,
+      linger: visualMeta?.lingerMs || 3500,
       smooth,
       button,
       clicks
@@ -510,13 +530,17 @@ export class InputEngine {
       }
     });
 
+    const verb = clicks === 0 ? "moving" : "clicking";
     if (status === "ABORT:ESC") {
-      return { ok: false, aborted: true, result: "Stopped: you pressed Esc twice before clicking.", x, y };
+      return { ok: false, aborted: true, result: `Stopped: you pressed Esc twice before ${verb}.`, x, y };
     }
     if (status === "ABORT:MOUSE") {
-      return { ok: false, aborted: true, result: "Stopped: you moved the mouse before clicking.", x, y };
+      return { ok: false, aborted: true, result: `Stopped: you moved the mouse before ${verb}.`, x, y };
     }
     if (status === "OK") {
+      if (clicks === 0) {
+        return { ok: true, result: `Cursor smoothly glided in an arc to (${rx}, ${ry}).`, x, y };
+      }
       const actDesc = clicks === 2 ? "Double-clicked" : "Clicked";
       const btnDesc = button === "right" ? "right" : (button === "middle" ? "middle" : "left");
       return { ok: true, result: `${actDesc} with ${btnDesc} mouse button at (${rx}, ${ry}).`, x, y };

@@ -62,8 +62,11 @@ export class MoveMouseTool extends BaseTool {
   description = "Moves the mouse cursor to specific (x, y) coordinates on the screen with smooth gliding motion.";
 
   async run(args: { x: number; y: number }) {
-    const res = await this.input.moveMouse(args.x, args.y);
-    return { result: res.result, x: res.x, y: res.y };
+    const res = await this.input.moveMouse(args.x, args.y, {
+      label: `Move to (${Math.round(args.x)}, ${Math.round(args.y)})`,
+      state: "moving"
+    });
+    return { result: res.result, aborted: res.aborted, x: res.x, y: res.y };
   }
 }
 
@@ -172,7 +175,21 @@ export class ClickScreenElementTool extends BaseTool {
     const cy = targetCy;
 
     if (action === "hover") {
-      await this.input.smoothMoveMouse(cx, cy, 10);
+      const hoverRes = await this.input.smoothMoveMouse(cx, cy, 12, {
+        label: `Hover ${targetLabel}`,
+        bounds: targetBounds,
+        state: "moving"
+      });
+      if (!hoverRes.ok && hoverRes.aborted) {
+        return {
+          result: hoverRes.result,
+          aborted: true,
+          x: cx,
+          y: cy,
+          element: targetLabel,
+          method: perceptionMethod
+        };
+      }
       return {
         result: `Smoothly glided cursor to '${targetLabel}' at (${cx}, ${cy}) via ${perceptionMethod}.`,
         x: cx,
