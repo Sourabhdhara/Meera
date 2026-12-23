@@ -2675,8 +2675,6 @@ async function startServer() {
       let lastSourabhRelayToQwenAt = 0;
       let lastBenBluffNudgeAt = 0;
       let lastBenStatusBluffNudgeAt = 0;
-      let lastMouseActionAt = 0;
-      let lastMouseBluffNudgeAt = 0;
       let lastQwenBluffNudgeAt = 0;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
@@ -3674,16 +3672,7 @@ async function startServer() {
         "execute_powershell_script",
         "execute_powershell_script_visible",
         "save_automation_script",
-        "run_automation_script",
-        "get_screen_elements",
-        "click_screen_element",
-        "get_ui_elements",
-        "click_by_vision",
-        "take_screenshot",
-        "search_web_headless",
-        "play_youtube_video",
-        "list_open_windows",
-        "move_mouse"
+        "run_automation_script"
       ]);
       const buildLiveToolSets = () => {
         const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
@@ -4396,17 +4385,8 @@ async function startServer() {
                       (/(?:बेन|\bben\b)/i.test(meeraSpeech) &&
                         /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
                         !/(?:चेक\s*कर(?:के|ती)\s*(?:बताती|रही)|let\s+me\s+check)/i.test(meeraSpeech));
-                    const claimedMouseAction =
-                      (/(?:कर्सर|माउस|cursor|mouse).*(?:ऊपर\s*(?:ही\s*)?(?:आ\s*गया|है)|ले\s*(?:आई|गई)|घुमा\s*रही|सेंटर\s*में\s*(?:आ\s*गया|ले\s*(?:आई|गई)|की\s*है))|(?:डबल\s*(?:लेफ्ट\s*)?क्लिक|double\s*click).*(?:कर\s*दिया|की\s*है)/i.test(meeraSpeech) &&
-                        !/(?:नहीं\s*(?:किया|गया)|didn't|कोशिश\s*कर\s*रही\s*हूँ\s*कि\s*कैसे)/i.test(meeraSpeech));
 
-                    if (claimedMouseAction && bluffNow - lastMouseActionAt > 12_000 && bluffNow - lastMouseBluffNudgeAt > 15_000) {
-                      lastMouseBluffNudgeAt = bluffNow;
-                      logLiveTrace("HONESTY_GUARD_MOUSE_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
-                      const guardText = "[SYSTEM HONESTY GUARD]: You just claimed you moved/clicked/double-clicked the cursor WITHOUT calling 'move_mouse', 'click_screen_element', or 'click_by_vision'! NEVER bluff. Immediately execute the real tool now (for your own avatar, call move_mouse(pattern='avatar') or click_screen_element(target='meera_avatar', action='double_click'|'click'|'hover')).";
-                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_mouse_guard", text: guardText, isWaEscalation: false });
-                      else deliverToVoiceWhenIdle("honesty_mouse_guard", guardText, false);
-                    } else if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
+                    if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
                       lastBenBluffNudgeAt = bluffNow;
                       logLiveTrace("HONESTY_GUARD_BEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
                       const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you told/assigned Ben WITHOUT calling 'run_slot3_engineer' or 'message_team_agent'! Do NOT bluff. Immediately call run_slot3_engineer(goal=..., auto_apply_after_verify=...) RIGHT NOW with Sourabh's exact request (or message_team_agent(target=\"ben\", ...) if Ben is running) and confirm only after calling it.";
@@ -5452,7 +5432,6 @@ async function startServer() {
                             bounds,
                             durationLabel: durStr
                           });
-                          lastMouseActionAt = Date.now();
                           logLiveTrace("CLICK_BY_VISION", { session: sessionEpisodeId, desc: desc.slice(0, 80), cx, cy, ok: clickRes.ok, aborted: Boolean(clickRes.aborted) });
                           sendSafeToolResponse(session, fc.name, fc.id, { ...clickRes, label, method: "Gemini Vision" });
                         } catch (err: any) {
@@ -5748,9 +5727,6 @@ async function startServer() {
                         }
 
                         console.log(`[Desktop Agent Native] Executing ${fc.name} via Node.js Direct Soul Engine...`);
-                        if (fc.name === "move_mouse" || fc.name === "click_mouse" || fc.name === "click_screen_element") {
-                          lastMouseActionAt = Date.now();
-                        }
                         const agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
 
                         if (agentResult.ok) {
@@ -5799,13 +5775,21 @@ async function startServer() {
                                   imgBytes = await fs.promises.readFile((output as any).path);
                                   imgMime = "image/png";
                                 }
-                                const summary = await runGeminiVisionPrompt(
-                                  "State ONLY what is strictly visible on screen right now in 3 crisp factual lines: (1) visible foreground window or Desktop wallpaper if apps are minimized, (2) exact visible YouTube/Chrome video title or URL if shown on screen (say 'None visible - Chrome minimized/not shown' if not visible), (3) other visible main windows/items. NEVER guess or invent anything not visible.",
-                                  imgBytes,
-                                  imgMime,
-                                  apiKey,
-                                  9000
-                                );
+                                  // Forward compact JPEG (~135 KB) directly into Gemini Live visual stream (so Gemini sees full screen/avatar/UI)
+                                  // AND return screen_summary + open_windows in tool response for grounded accuracy.
+                                  if (!isSessionClosed && !isClientClosed) {
+                                    session.sendRealtimeInput({
+                                      video: { data: imgBytes.toString("base64"), mimeType: imgMime }
+                                    });
+                                    console.log("[Vision] Forwarded JPEG screenshot directly into Gemini Live vision stream.");
+                                  }
+                                  const summary = await runGeminiVisionPrompt(
+                                    "State ONLY what is strictly visible on screen right now in 3 crisp factual lines: (1) visible foreground window or Desktop wallpaper if apps are minimized, (2) exact visible YouTube/Chrome video title or URL if shown on screen (say 'None visible - Chrome minimized/not shown' if not visible), (3) other visible main windows/items. NEVER guess or invent anything not visible.",
+                                    imgBytes,
+                                    imgMime,
+                                    apiKey,
+                                    9000
+                                  );
                                 finalToolOutput = {
                                   ...(typeof output === "object" && output !== null ? output : {}),
                                   open_windows: openWindowsCompact,
