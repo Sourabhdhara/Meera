@@ -15,7 +15,7 @@ export interface WhatsAppWorkerDeps {
   logError: (msg: string) => void;
 }
 
-const MAX_TURN_WAIT_MS = 22000;
+const MAX_TURN_WAIT_MS = 35000;
 const POST_ACTION_GRACE_MS = 4000;
 
 /**

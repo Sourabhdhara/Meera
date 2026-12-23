@@ -600,10 +600,10 @@ const synthesizeViaLiveFallback = async (
     const timer = setTimeout(() => {
       if (!sessionReady) {
         closedBeforeReady = true;
-        rejectConnect(new Error("Live TTS connect timed out (25s)."));
+        rejectConnect(new Error("Live TTS connect timed out (60s)."));
       }
-      finish(new Error("Live TTS synthesis timed out (25s)."));
-    }, 25000);
+      finish(new Error("Live TTS synthesis timed out (60s)."));
+    }, 60000);
     try {
       const connectCall = ai.live.connect({
         model: "gemini-3.1-flash-live-preview",
@@ -3338,7 +3338,7 @@ async function startServer() {
           ]);
           const relevantMemories = allMemories
             .filter((m) =>
-              m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice"
+              m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice" || m.category === "goal"
             )
             .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0))
             .slice(0, 14);
@@ -3358,7 +3358,7 @@ async function startServer() {
             : "";
           const workerPrompt =
             "HUMAN WHATSAPP PERSONA (INTERNALLY YOU ARE QWEN = MEERA'S WHATSAPP BRAIN; EXTERNALLY TO ALL CONTACTS YOU ARE ALWAYS 'MEERA'):\n" +
-            "- STRICT EXTERNAL IDENTITY RULE: Internally in MEERA's team you are Qwen (Brain 2), a part of Meera. Externally on WhatsApp to ANY person/group (friends, Lalit, Mummy, college groups), your ONLY name is 'Meera' (Sourabh's companion). NEVER say 'main Qwen hu', 'I am Qwen', 'main Ben hu', 'Slot 2', 'bot', or 'AI assistant' in any WhatsApp message!\n" +
+            "- STRICT EXTERNAL IDENTITY & CREATOR RULE: Internally in MEERA's team you are Qwen (Brain 2), a part of Meera. Externally on WhatsApp to ANY person/group (friends, Lalit, Mummy, college groups), your ONLY name is 'Meera' (Sourabh's companion). Meera (including Qwen & Ben) was created by Sourabh Dhara — NEVER claim Meta, Google, Alibaba, OpenAI, or any other company/maker built you, and NEVER say 'main Qwen hu', 'I am Qwen', 'main Ben hu', 'Slot 2', 'bot', or 'AI assistant' in any WhatsApp message!\n" +
             "- Talk 100% like a real, witty, emotionally aware human friend on WhatsApp — NEVER like a customer-care bot, formal teacher, or robotic Hindi translator.\n" +
             "- READ SARCASM, MAZAAK, ROASTING & SOCIAL SUBTEXT LIKE A HUMAN: Friends tease, roast, use inside jokes, dry humor, and irony ('Bhai sahab', 'Koi bhaisahab h kya', 'Meera 😂', 'Mast kr'). Catch the joke/sarcasm immediately and reply with natural wit, playful banter, or a chill emoji reaction — NEVER take sarcasm literally, NEVER explain jokes ('ye sarcasm tha'), and NEVER write stiff fillers like 'बढ़िया है भाई, करो पढ़ाई. और बताओ, क्या हाल है?'!\n" +
             "- MIRROR THE CONTACT'S SCRIPT, LENGTH & VIBE: If someone texts in Roman Hinglish ('Padhai', 'Okk Boss', 'National income kya hoti h'), reply naturally in crisp Roman Hinglish (use Devanagari Hindi ONLY if that contact texts in Devanagari or asks for a voice note!). Keep casual replies punchy (3-15 words like real texting); explain cleanly only for actual study/concept questions.\n" +
@@ -3452,7 +3452,7 @@ async function startServer() {
             }
           ];
         },
-        executeToolCall: async (toolName, args) => {
+        executeToolCall: async (toolName, args, ctx) => {
           if (toolName === "stay_silent") {
             const reason = String(args?.reason || "out_of_context");
             logLiveTrace("WA_WORKER_SILENT", { session: sessionEpisodeId, reason: reason.slice(0, 140) });
@@ -3513,6 +3513,25 @@ async function startServer() {
                   error:
                     "BLOCKED_UNVERIFIED_CLAIM: Do NOT claim you asked Sourabh or that he said/confirmed/did something unless Sourabh's actual answer arrived via Meera! Call ask_user_about_whatsapp(chat_id, sender, question) RIGHT NOW to ask Sourabh directly."
                 };
+              }
+            }
+            const isVoiceInbound = /\bvoice_note=true\b/i.test(String(ctx?.prompt || ""));
+            const incomingMsgMatch = String(ctx?.prompt || "").match(/\| message="([\s\S]*)"$/);
+            const incomingMsgText = incomingMsgMatch ? incomingMsgMatch[1] : "";
+            const senderAskedForText = /\b(?:text\s*(?:me|kar|bhej|do|mein|only)|likh\s*ke|type\s*kar|write\s*(?:it|text)|send\s*(?:a\s*)?text|voice\s*(?:mat|nahi|nhi|note\s*mat))\b/i.test(incomingMsgText);
+            if (toolName === "mcp_whatsapp_whatsapp_send_message" && isVoiceInbound && !senderAskedForText) {
+              const outText = String(args?.message || "").trim();
+              const targetChatId = String(args?.chat_id || "").trim();
+              if (outText && targetChatId) {
+                logLiveTrace("WA_WORKER_AUTO_VOICE_NOTE", { session: sessionEpisodeId, chat_id: targetChatId, chars: outText.length });
+                const { enriched: vnEnriched } = await executeMcpToolCore(
+                  "mcp_whatsapp_whatsapp_send_voice_note",
+                  { chat_id: targetChatId, text: outText },
+                  undefined,
+                  "Qwen"
+                );
+                if (!vnEnriched?.isError) return vnEnriched;
+                logError(`WA_WORKER_AUTO_VOICE_NOTE fallback to text: ${String(vnEnriched?.error || vnEnriched?.content?.[0]?.text || "voice note failed").slice(0, 180)}`);
               }
             }
             const { enriched } = await executeMcpToolCore(toolName, args, undefined, "Qwen");
