@@ -5313,17 +5313,18 @@ async function startServer() {
                           const sh = dims.height || 1080;
 
                           const visionPool = resolveBenKeyPool().apiKeys;
-                          const candidateKeys = Array.from(new Set([...visionPool, apiKey].filter(Boolean))).slice(0, 3);
+                          const candidateKeys = Array.from(new Set([...visionPool, apiKey].filter(Boolean))).slice(0, 4);
                           if (candidateKeys.length === 0) {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No Gemini API key available for vision click." });
                             return;
                           }
-                          const visionModels = ["gemini-2.5-flash", "gemini-2.0-flash"];
+                          const visionModels = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
                           let resp: any = null;
                           let lastVisionErr: any = null;
-                          outer: for (const vKey of candidateKeys) {
-                            const vAi = createGeminiClient(vKey);
-                            for (const vModel of visionModels) {
+                          outer: for (const vModel of visionModels) {
+                            const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, "meera:vision", true);
+                            for (const vKey of (rankedKeys.length ? rankedKeys : candidateKeys)) {
+                              const vAi = createGeminiClient(vKey);
                               try {
                                 resp = await vAi.models.generateContent({
                                   model: vModel,
@@ -5334,7 +5335,7 @@ async function startServer() {
                                         {
                                           text:
                                             `Find the exact UI element matching: "${desc}". ` +
-                                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai'). ` +
+                                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish'). ` +
                                             `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
                                             `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`
                                         },
@@ -5343,8 +5344,12 @@ async function startServer() {
                                     }
                                   ]
                                 });
-                                if (resp) break outer;
+                                if (resp) {
+                                  keyMultiplexer.reportSuccess(vKey);
+                                  break outer;
+                                }
                               } catch (vErr: any) {
+                                keyMultiplexer.reportError(vKey, vModel, vErr);
                                 lastVisionErr = vErr;
                               }
                             }
