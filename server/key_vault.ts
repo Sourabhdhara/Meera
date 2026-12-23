@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import zlib from "node:zlib";
+import { registerSensitiveValues } from "./safety";
 
 export const BUNDLE_PREFIX_PORTABLE = "MEERA_KEYS_V1:";
 export const BUNDLE_PREFIX_LOCKED = "MEERA_KEYS_P1:";
@@ -170,6 +171,7 @@ export function resolveGeminiKeyPool(rawStoredOrInput: string | undefined | null
     keys = parseRawApiKeyList(clean);
     isBundle = keys.length > 1;
   }
+  if (keys.length > 0) registerSensitiveValues(keys);
 
   const voiceKey = keys[0];
   const workerKey = keys.length >= 2 ? keys[1] : keys[0];

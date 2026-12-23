@@ -4,6 +4,7 @@
  * Session Diary, Study Board AI Planner) so Gemini keys stay dedicated to Live Voice, Qwen & Ben.
  * Strictly opt-in: returns null whenever disabled or unconfigured.
  */
+import { registerSensitiveValues } from "./safety";
 
 export type ExtLlmProvider = "none" | "groq";
 
@@ -37,6 +38,7 @@ export function setCachedExtLlmConfig(cfg: Partial<ExtLlmConfig>): void {
   }
   const apiKey = String(cfg.apiKey || "").trim();
   const model = String(cfg.model || "").trim() || getExtLlmDefaultModel(provider);
+  if (apiKey) registerSensitiveValues([apiKey]);
   cachedExtLlmConfig = { provider, apiKey, model };
 }
 
