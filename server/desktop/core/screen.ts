@@ -2,6 +2,8 @@ import * as path from "path";
 import * as os from "os";
 import * as fs from "fs";
 import { spawn } from "child_process";
+import { normalizeText, phoneticKey, bilingualSimilarityScore } from "./text_match";
+export { normalizeText, phoneticKey } from "./text_match";
 
 // ---------------------------------------------------------------------------
 // ScreenEngine (Tier 4 Screen Capture & Windows.Media.Ocr Perception Core)
@@ -35,22 +37,7 @@ export interface TargetResolution {
   cy?: number;
   strategy?: string;
   word?: string;
-}
-
-export function normalizeText(s?: string): string {
-  return (s || "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-export function phoneticKey(s?: string): string {
-  return normalizeText(s)
-    .replace(/ou/g, "au")
-    .replace(/bh/g, "v")
-    .replace(/ee/g, "i")
-    .replace(/ph/g, "f");
+  score?: number;
 }
 
 const WIN_STATION_CAPTURE_CS = `
@@ -487,7 +474,7 @@ export class ScreenEngine {
           const wPhon = phoneticKey(w.text);
           if (!wNorm) continue;
           if (wNorm === normTgt || (phonTgt && wPhon === phonTgt)) {
-            return { found: true, element: el, cx: w.cx, cy: w.cy, strategy: "exact_word", word: w.text };
+            return { found: true, element: el, cx: w.cx, cy: w.cy, strategy: "exact_word", word: w.text, score: 1.0 };
           }
         }
       }
@@ -499,7 +486,7 @@ export class ScreenEngine {
       const elPhon = phoneticKey(el.name);
       if (!elNorm) continue;
       if (elNorm === normTgt || (phonTgt && elPhon === phonTgt)) {
-        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "exact_line" };
+        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "exact_line", score: 0.98 };
       }
     }
 
@@ -512,10 +499,10 @@ export class ScreenEngine {
           if (el.words && el.words.length > 0) {
             const firstWord = el.words.find(w => phonTokens.some(pw => phoneticKey(w.text).includes(pw)));
             if (firstWord) {
-              return { found: true, element: el, cx: firstWord.cx, cy: firstWord.cy, strategy: "multi_token_word", word: firstWord.text };
+              return { found: true, element: el, cx: firstWord.cx, cy: firstWord.cy, strategy: "multi_token_word", word: firstWord.text, score: 0.94 };
             }
           }
-          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "multi_token_line" };
+          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "multi_token_line", score: 0.92 };
         }
       }
     }
@@ -529,7 +516,7 @@ export class ScreenEngine {
         if (rawTgt.includes("bullet") || rawTgt.includes("check") || rawTgt.includes("point") || rawTgt.includes("tick") || rawTgt.includes("radio")) {
           const rowItems = elements.filter(e => e.row === el.row);
           const leftmost = rowItems.find(e => e.is_bullet_target);
-          if (leftmost) return { found: true, element: leftmost, cx: leftmost.cx, cy: leftmost.cy, strategy: "bullet_target" };
+          if (leftmost) return { found: true, element: leftmost, cx: leftmost.cx, cy: leftmost.cy, strategy: "bullet_target", score: 0.90 };
         }
         if (el.words && el.words.length > 0) {
           const matchedW = el.words.find(w => {
@@ -539,11 +526,26 @@ export class ScreenEngine {
             return normTgt.includes(wN) || (phonTgt && phonTgt.includes(wP)) || wN.includes(normTgt) || (phonTgt && wP.includes(phonTgt));
           });
           if (matchedW) {
-            return { found: true, element: el, cx: matchedW.cx, cy: matchedW.cy, strategy: "sub_word_center", word: matchedW.text };
+            return { found: true, element: el, cx: matchedW.cx, cy: matchedW.cy, strategy: "sub_word_center", word: matchedW.text, score: 0.89 };
           }
         }
-        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "sub_line" };
+        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "sub_line", score: 0.88 };
       }
+    }
+
+    // Strategy D.5: Bilingual (Devanagari <-> Roman) Fuzzy Similarity Match
+    let bestSimEl: DetectedScreenElement | undefined;
+    let bestSimScore = 0;
+    for (const el of elements) {
+      if (!el.name) continue;
+      const sc = bilingualSimilarityScore(matchTgt || rawTgt, el.name);
+      if (sc > bestSimScore) {
+        bestSimScore = sc;
+        bestSimEl = el;
+      }
+    }
+    if (bestSimEl && bestSimScore >= 0.72) {
+      return { found: true, element: bestSimEl, cx: bestSimEl.cx, cy: bestSimEl.cy, strategy: "ocr_bilingual_similarity", score: bestSimScore };
     }
 
     // Strategy E: Any significant token match (length >= 4)
@@ -556,10 +558,10 @@ export class ScreenEngine {
               if (el.words && el.words.length > 0) {
                 const matchedW = el.words.find(w => phoneticKey(w.text).includes(pw));
                 if (matchedW) {
-                  return { found: true, element: el, cx: matchedW.cx, cy: matchedW.cy, strategy: "token_word_center", word: matchedW.text };
+                  return { found: true, element: el, cx: matchedW.cx, cy: matchedW.cy, strategy: "token_word_center", word: matchedW.text, score: 0.65 };
                 }
               }
-              return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "token_line" };
+              return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "token_line", score: 0.62 };
             }
           }
         }

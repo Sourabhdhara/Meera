@@ -115,6 +115,7 @@ export class ClickScreenElementTool extends BaseTool {
     let targetBounds: { x: number; y: number; width: number; height: number } | undefined;
     let targetLabel: string = target || ordinal || "item";
     let perceptionMethod = "none";
+    let bestScore = -1;
     let uiaCount = 0;
     let ocrCount = 0;
 
@@ -132,19 +133,22 @@ export class ClickScreenElementTool extends BaseTool {
           targetBounds = uiaMatch.element?.bounds;
           targetLabel = `${uiaMatch.element?.name || target} [${uiaMatch.element?.type || "Control"}]`;
           perceptionMethod = `Windows UI Automation (${uiaMatch.strategy || "direct"})`;
+          bestScore = uiaMatch.score ?? 0.9;
         }
       }
     } catch {}
 
     // -------------------------------------------------------------
-    // Tier 2: Fallback to Windows Native OCR (Windows.Media.Ocr)
+    // Tier 2: Check Windows Native OCR too (unless UIA already found a near-exact match)
+    // and pick whichever has higher bilingual/phonetic similarity!
     // -------------------------------------------------------------
-    if (targetCx === undefined || targetCy === undefined) {
+    if (bestScore < 0.92) {
       const ocrScan = await this.screen.getScreenElements();
       if (ocrScan.ok && ocrScan.elements.length > 0) {
         ocrCount = ocrScan.elements.length;
         const ocrMatch = this.screen.resolveTarget(ocrScan.elements, target, ordinal);
-        if (ocrMatch.found && ocrMatch.cx !== undefined && ocrMatch.cy !== undefined) {
+        const ocrScore = ocrMatch.score ?? 0.85;
+        if (ocrMatch.found && ocrMatch.cx !== undefined && ocrMatch.cy !== undefined && ocrScore > bestScore) {
           targetCx = ocrMatch.cx;
           targetCy = ocrMatch.cy;
           if (ocrMatch.element) {
@@ -155,6 +159,7 @@ export class ClickScreenElementTool extends BaseTool {
           }
           targetLabel = `${ocrMatch.element?.name || target} [OCR]`;
           perceptionMethod = `Windows Native OCR (${ocrMatch.strategy || "direct"})`;
+          bestScore = ocrScore;
         }
       }
     }

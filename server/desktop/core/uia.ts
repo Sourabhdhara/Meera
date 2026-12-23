@@ -1,4 +1,5 @@
 import { spawn } from "child_process";
+import { normalizeText as normalize, phoneticKey, bilingualSimilarityScore } from "./text_match";
 
 // ---------------------------------------------------------------------------
 // UIAutomationEngine (Tier 4 Windows UI Automation Perception Core)
@@ -41,22 +42,7 @@ export interface UIAMatchResult {
   cx?: number;
   cy?: number;
   strategy?: string;
-}
-
-function normalize(s?: string): string {
-  return (s || "")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{M}\p{N}\s]/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function phoneticKey(s?: string): string {
-  return normalize(s)
-    .replace(/ou/g, "au")
-    .replace(/bh/g, "v")
-    .replace(/ee/g, "i")
-    .replace(/ph/g, "f");
+  score?: number;
 }
 
 const UIA_FOREGROUND_PS = `
@@ -411,17 +397,17 @@ export class UIAutomationEngine {
       if (!elNorm) continue;
       if (elNorm === normTgt || (cleanTgt && elNorm === cleanTgt)) {
         if (!typeHint || el.type === typeHint || (typeHint === "Edit" && (el.type === "Edit" || el.type === "ComboBox" || el.type === "Document"))) {
-          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_exact_name" };
+          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_exact_name", score: 1.0 };
         }
       }
     }
 
-    // Strategy 2: Phonetic Name Match
+    // Strategy 2: Phonetic / Transliterated Name Match
     for (const el of elements) {
       const elPhon = phoneticKey(el.name);
       if (!elPhon) continue;
       if ((phonTgt && elPhon === phonTgt) || (cleanPhon && elPhon === cleanPhon)) {
-        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_phonetic_name" };
+        return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_phonetic_name", score: 0.96 };
       }
     }
 
@@ -430,7 +416,7 @@ export class UIAutomationEngine {
       if (el.auto_id) {
         const idNorm = normalize(el.auto_id);
         if (idNorm === normTgt || (cleanTgt && idNorm === cleanTgt) || idNorm.includes(cleanTgt || normTgt)) {
-          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_automation_id" };
+          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_automation_id", score: 0.95 };
         }
       }
     }
@@ -442,7 +428,7 @@ export class UIAutomationEngine {
         if (!elPhon) continue;
         const allPresent = phonTokens.every(pt => pt.length > 2 && elPhon.includes(pt));
         if (allPresent) {
-          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_multi_token" };
+          return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_multi_token", score: 0.92 };
         }
       }
     }
@@ -458,10 +444,28 @@ export class UIAutomationEngine {
         if (!elNorm) continue;
         if (elNorm.includes(effectiveTarget) || (effectivePhon && elPhon.includes(effectivePhon))) {
           if (!typeHint || el.type === typeHint || (typeHint === "Edit" && (el.type === "Edit" || el.type === "ComboBox" || el.type === "Document"))) {
-            return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_substring" };
+            return { found: true, element: el, cx: el.cx, cy: el.cy, strategy: "uia_substring", score: 0.88 };
           }
         }
       }
+    }
+
+    // Strategy 5.5: Bilingual (Hindi <-> Roman) Fuzzy Similarity Match
+    let bestSimEl: UIElement | undefined;
+    let bestSimScore = 0;
+    for (const el of elements) {
+      if (!el.name) continue;
+      if (typeHint && !(el.type === typeHint || (typeHint === "Edit" && (el.type === "Edit" || el.type === "ComboBox" || el.type === "Document")))) {
+        continue;
+      }
+      const sc = bilingualSimilarityScore(effectiveTarget, el.name);
+      if (sc > bestSimScore) {
+        bestSimScore = sc;
+        bestSimEl = el;
+      }
+    }
+    if (bestSimEl && bestSimScore >= 0.72) {
+      return { found: true, element: bestSimEl, cx: bestSimEl.cx, cy: bestSimEl.cy, strategy: "uia_bilingual_similarity", score: bestSimScore };
     }
 
     // Strategy 6: ControlType alone (e.g. "click input box", "click message input", "click button")
@@ -471,16 +475,16 @@ export class UIAutomationEngine {
         return el.type === typeHint;
       });
       if (matchingTypes.length === 1) {
-        return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_sole_control_type" };
+        return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_sole_control_type", score: 0.65 };
       }
       if (matchingTypes.length > 1) {
         if (cleanTgt) {
           const matched = matchingTypes.find(el => normalize(el.name).includes(cleanTgt));
           if (matched) {
-            return { found: true, element: matched, cx: matched.cx, cy: matched.cy, strategy: "uia_type_and_substring" };
+            return { found: true, element: matched, cx: matched.cx, cy: matched.cy, strategy: "uia_type_and_substring", score: 0.80 };
           }
         }
-        return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_primary_control_type" };
+        return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_primary_control_type", score: 0.60 };
       }
     }
 
