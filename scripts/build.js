@@ -34,12 +34,14 @@ if (fs.existsSync(directivesSrc)) {
   console.log("[Build] Copied default_directives.json to dist/data/default_directives.json.");
 }
 
-// Copy native helper scripts (popup.ps1) to dist
-const popupSrc = path.resolve("server/desktop/core/popup.ps1");
-const popupDest = path.join(distDir, "popup.ps1");
-if (fs.existsSync(popupSrc)) {
-  fs.copyFileSync(popupSrc, popupDest);
-  console.log("[Build] Copied popup.ps1 to dist/popup.ps1.");
+// Copy native helper scripts (popup.ps1, pointer_hud.ps1) to dist
+for (const scriptName of ["popup.ps1", "pointer_hud.ps1"]) {
+  const src = path.resolve("server/desktop/core", scriptName);
+  const dest = path.join(distDir, scriptName);
+  if (fs.existsSync(src)) {
+    fs.copyFileSync(src, dest);
+    console.log(`[Build] Copied ${scriptName} to dist/${scriptName}.`);
+  }
 }
 
 console.log("[Build] Frontend assets are ready in dist/assets.");

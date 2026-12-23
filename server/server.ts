@@ -10,6 +10,7 @@ import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
 import { redactSecrets, sanitizeToolOutput } from "./safety";
 import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
+import { InputEngine, UIAutomationEngine, ScreenEngine } from "./desktop/index";
 import {
   setCachedExtLlmConfig,
   getCachedExtLlmConfig,
@@ -3964,6 +3965,19 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "click_by_vision",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "OpenUltron-style unnamed-icon vision click fallback. Captures one screenshot (refuses automatically if a password field is visible), locates an icon, thumbnail, or unlabeled button visually via Gemini Flash, glides MEERA's violet-rose cursor smoothly in an arc (press Esc twice or move mouse to abort), and clicks it. Use when 'click_screen_element' (UIA + OCR) cannot find an unlabeled icon or YouTube thumbnail.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        description: { type: Type.STRING, description: "Clear visual description of what to click, e.g. 'red play button on the video', 'second video thumbnail on the right', 'three-dots menu icon'." },
+                        action: { type: Type.STRING, enum: ["click", "double_click", "right_click"], description: "Default 'click'." }
+                      },
+                      required: ["description"]
+                    }
+                  },
+                  {
                     name: "reauthorize_google_workspace",
                     description: "Archives expired/old Google Workspace (Gmail, Drive, Docs, Sheets) OAuth tokens and restarts the google-docs MCP server so Chrome opens a fresh Google OAuth sign-in tab. Use whenever Sourabh explicitly says 'Google re-authorize karo', 'Gmail login dubara kholo', or 'account switch karo'.",
                     parameters: {
@@ -5267,6 +5281,85 @@ async function startServer() {
                       else if (action === "forget_owner") voiceIdManager.forgetOwner();
                       else if (action === "forget_speaker") voiceIdManager.forgetRelation(String(fc.args?.name || ""));
                       sendSafeToolResponse(session, fc.name, fc.id, { ok: true, action, status: voiceIdManager.getStatus() });
+                    } else if (fc.name === "click_by_vision") {
+                      (async () => {
+                        const tStart = Date.now();
+                        try {
+                          const desc = String(fc.args?.description || "").trim();
+                          const action = String(fc.args?.action || "click").toLowerCase();
+                          if (!desc) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "description is required." });
+                            return;
+                          }
+                          const uiaEng = new UIAutomationEngine();
+                          if (await uiaEng.hasVisiblePasswordField()) {
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              ok: false,
+                              blocked: true,
+                              error: "Blocked for safety: a password field is visible on screen, so no screenshot was sent to the cloud."
+                            });
+                            return;
+                          }
+                          // eslint-disable-next-line @typescript-eslint/no-var-requires
+                          const screenshotDesktop = require("screenshot-desktop");
+                          const imgBuf: Buffer = await screenshotDesktop({ format: "jpg" });
+                          const screenEng = new ScreenEngine();
+                          const dims = await screenEng.getDimensions();
+                          const sw = dims.width || 1920;
+                          const sh = dims.height || 1080;
+
+                          const visionPool = resolveBenKeyPool().apiKeys;
+                          const vKey = visionPool[0] || apiKey;
+                          if (!vKey) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No Gemini API key available for vision click." });
+                            return;
+                          }
+                          const vAi = createGeminiClient(vKey);
+                          const resp = await vAi.models.generateContent({
+                            model: "gemini-2.5-flash",
+                            contents: [
+                              {
+                                role: "user",
+                                parts: [
+                                  {
+                                    text:
+                                      `Find the exact UI element matching: "${desc}". ` +
+                                      `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
+                                      `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`
+                                  },
+                                  { inlineData: { mimeType: "image/jpeg", data: imgBuf.toString("base64") } }
+                                ]
+                              }
+                            ]
+                          });
+                          const rawTxt = String((resp as any)?.text || "").trim();
+                          const jsonMatch = rawTxt.match(/\{[\s\S]*\}/);
+                          const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { found: false };
+                          if (!parsed?.found || typeof parsed.x_norm !== "number" || typeof parsed.y_norm !== "number") {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, found: false, error: `Could not visually locate '${desc}' on screen.` });
+                            return;
+                          }
+                          const cx = Math.max(4, Math.min(sw - 4, Math.round((parsed.x_norm / 1000) * sw)));
+                          const cy = Math.max(4, Math.min(sh - 4, Math.round((parsed.y_norm / 1000) * sh)));
+                          const bw = Math.round(((Number(parsed.w_norm) || 56) / 1000) * sw);
+                          const bh = Math.round(((Number(parsed.h_norm) || 36) / 1000) * sh);
+                          const bounds = { x: Math.max(0, cx - Math.round(bw / 2)), y: Math.max(0, cy - Math.round(bh / 2)), width: bw, height: bh };
+                          const label = String(parsed.label || desc).slice(0, 48);
+                          const durStr = `${((Date.now() - tStart) / 1000).toFixed(1)}s`;
+                          const button = action === "right_click" ? "right" : "left";
+                          const clicks = action === "double_click" ? 2 : 1;
+
+                          const clickRes = await new InputEngine().click(cx, cy, button, clicks, true, {
+                            label: `${label} [Vision]`,
+                            bounds,
+                            durationLabel: durStr
+                          });
+                          logLiveTrace("CLICK_BY_VISION", { session: sessionEpisodeId, desc: desc.slice(0, 80), cx, cy, ok: clickRes.ok, aborted: Boolean(clickRes.aborted) });
+                          sendSafeToolResponse(session, fc.name, fc.id, { ...clickRes, label, method: "Gemini Vision" });
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
                     } else if (fc.name === "reauthorize_google_workspace") {
                       (async () => {
                         try {

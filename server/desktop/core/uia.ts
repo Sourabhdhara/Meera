@@ -14,6 +14,7 @@ export interface UIElement {
   auto_id?: string;
   class_name?: string;
   is_enabled: boolean;
+  is_password?: boolean;
   bounds: {
     x: number;
     y: number;
@@ -222,6 +223,7 @@ foreach ($el in $rawElements) {
                 auto_id = $autoId
                 class_name = $clsName
                 is_enabled = [bool]$c.IsEnabled
+                is_password = [bool]$c.IsPassword
                 x = $x
                 y = $y
                 w = $w
@@ -281,6 +283,7 @@ export class UIAutomationEngine {
             auto_id: el.auto_id ? String(el.auto_id) : undefined,
             class_name: el.class_name ? String(el.class_name) : undefined,
             is_enabled: el.is_enabled !== false,
+            is_password: Boolean(el.is_password),
             bounds: {
               x: Math.round(Number(el.x || 0)),
               y: Math.round(Number(el.y || 0)),
@@ -316,6 +319,38 @@ export class UIAutomationEngine {
         resolve({ ok: false, hwnd: 0, title: "", class_name: "", elements: [], error: err.message });
       });
     });
+  }
+
+  public async isFocusedElementPassword(): Promise<boolean> {
+    const ps = `
+      $ProgressPreference = 'SilentlyContinue';
+      Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction SilentlyContinue
+      try {
+        $f = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($f -and $f.Current.IsPassword) { Write-Output "TRUE" } else { Write-Output "FALSE" }
+      } catch { Write-Output "FALSE" }
+    `;
+    return new Promise((resolve) => {
+      const encoded = Buffer.from(ps, "utf16le").toString("base64");
+      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let out = "";
+      const t = setTimeout(() => { try { child.kill(); } catch {} resolve(false); }, 2000);
+      child.stdout.on("data", (d) => { out += d.toString(); });
+      child.on("close", () => { clearTimeout(t); resolve(out.trim().toUpperCase() === "TRUE"); });
+      child.on("error", () => { clearTimeout(t); resolve(false); });
+    });
+  }
+
+  public async hasVisiblePasswordField(): Promise<boolean> {
+    try {
+      const scan = await this.getForegroundElements();
+      return Boolean(scan.ok && scan.elements.some((e) => e.is_password));
+    } catch {
+      return false;
+    }
   }
 
   public resolveTarget(

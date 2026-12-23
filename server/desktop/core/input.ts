@@ -1,13 +1,69 @@
 import { spawn } from "child_process";
+import fs from "fs";
+import path from "path";
+import { UIAutomationEngine } from "./uia";
+
+export interface ClickVisualMeta {
+  label?: string;
+  bounds?: { x: number; y: number; width: number; height: number };
+  step?: string;
+  durationLabel?: string;
+}
 
 // ---------------------------------------------------------------------------
 // InputEngine (Tier 4 Input & Keyboard / Mouse Perception Core)
-// Simulates keystrokes, shortcuts, mouse cursor motion, clicks, and clipboard.
+// Simulates keystrokes, shortcuts, curved arc cursor motion, physical abort
+// switches (Esc x2 or user mouse move >40px), password-field protection, and
+// MEERA's Electric Violet + Rose click overlay HUD.
 // ---------------------------------------------------------------------------
 
 export class InputEngine {
   private currentScrollDirection: "down" | "up" = "down";
   private currentScrollSpeedPercent: number = 100; // baseline 100%
+  private uiaGuard = new UIAutomationEngine();
+  private actionSeq = 0;
+
+  private resolvePointerHudPath(): string | null {
+    const candidates = [
+      path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "pointer_hud.ps1"),
+      path.join(__dirname, "pointer_hud.ps1"),
+      path.join(process.cwd(), "dist", "pointer_hud.ps1"),
+      path.join(process.cwd(), "server", "desktop", "core", "pointer_hud.ps1")
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || null;
+  }
+
+  public showPointerHud(x: number, y: number, meta?: ClickVisualMeta): void {
+    try {
+      const hudScript = this.resolvePointerHudPath();
+      if (!hudScript) return;
+      this.actionSeq = (this.actionSeq % 99) + 1;
+      const step = meta?.step || String(this.actionSeq).padStart(2, "0");
+      const label = (meta?.label || `Click (${Math.round(x)}, ${Math.round(y)})`).slice(0, 60);
+      const b = meta?.bounds;
+      const args = [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", hudScript,
+        "-Cx", String(Math.round(x)),
+        "-Cy", String(Math.round(y)),
+        "-Bx", String(Math.round(b?.x || 0)),
+        "-By", String(Math.round(b?.y || 0)),
+        "-Bw", String(Math.round(b?.width || 0)),
+        "-Bh", String(Math.round(b?.height || 0)),
+        "-Label", label,
+        "-Step", step,
+        "-Duration", meta?.durationLabel || "0.4s",
+        "-LingerMs", "1700"
+      ];
+      const child = spawn("powershell.exe", args, {
+        windowsHide: true,
+        detached: true,
+        stdio: "ignore"
+      });
+      child.on("error", () => { });
+      child.unref();
+    } catch { }
+  }
 
   private runPowerShell(script: string, timeoutMs: number = 4000): Promise<{ ok: boolean; stdout: string }> {
     return new Promise((resolve) => {
@@ -170,12 +226,18 @@ export class InputEngine {
   }
 
   public async pasteText(text: string): Promise<{ ok: boolean; result: string }> {
+    if (await this.uiaGuard.isFocusedElementPassword()) {
+      return { ok: false, result: "Blocked for safety: refusing to paste into a Windows password field." };
+    }
     await this.clipboardSet(text);
     await this.pressHotkey("ctrl+v");
     return { ok: true, result: `Pasted ${text.length} characters via clipboard.` };
   }
 
   public async typeText(text: string): Promise<{ ok: boolean; result: string }> {
+    if (await this.uiaGuard.isFocusedElementPassword()) {
+      return { ok: false, result: "Blocked for safety: refusing to type into a Windows password field." };
+    }
     // If text looks like a path, URL, command, or contains special/unicode characters, use clean clipboard paste
     if (
       text.includes("\\") || text.includes("/") || text.includes(":") ||
@@ -195,9 +257,10 @@ export class InputEngine {
     return this.smoothMoveMouse(x, y, 8);
   }
 
-  public async smoothMoveMouse(x: number, y: number, steps: number = 10): Promise<{ ok: boolean; x: number; y: number; result: string }> {
+  public async smoothMoveMouse(x: number, y: number, steps: number = 18): Promise<{ ok: boolean; aborted?: boolean; abortReason?: string; x: number; y: number; result: string }> {
     const rx = Math.round(x);
     const ry = Math.round(y);
+    const safeSteps = Math.max(12, Math.min(28, steps));
     const ps = `
       Add-Type @"
       using System;
@@ -206,37 +269,94 @@ export class InputEngine {
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
         [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
         [StructLayout(LayoutKind.Sequential)]
         public struct POINT { public int X; public int Y; }
       }
 "@ -ErrorAction SilentlyContinue
 
-      [WinDpiMouse]::SetProcessDPIAware()
+      [WinDpiMouse]::SetProcessDPIAware() | Out-Null
+      # Clear any stale Esc key state before starting the glide
+      [WinDpiMouse]::GetAsyncKeyState(0x1B) | Out-Null
+
       $pt = New-Object WinDpiMouse+POINT
-      [WinDpiMouse]::GetCursorPos([ref]$pt)
-      $startX = $pt.X
-      $startY = $pt.Y
-      $targetX = ${rx}
-      $targetY = ${ry}
-      $steps = ${Math.max(4, Math.min(25, steps))}
+      [WinDpiMouse]::GetCursorPos([ref]$pt) | Out-Null
+      $startX = [double]$pt.X
+      $startY = [double]$pt.Y
+      $targetX = [double]${rx}
+      $targetY = [double]${ry}
+      $dx = $targetX - $startX
+      $dy = $targetY - $startY
+      $dist = [Math]::Sqrt($dx * $dx + $dy * $dy)
+
+      # Gentle perpendicular quadratic Bezier arc (OpenUltron-style visual flight)
+      $arcAmp = [Math]::Min(65.0, [Math]::Max(12.0, $dist * 0.14))
+      $nx = if ($dist -gt 1) { -$dy / $dist } else { 0.0 }
+      $ny = if ($dist -gt 1) { $dx / $dist } else { 0.0 }
+      $ctrlX = ($startX + $targetX) / 2.0 + ($nx * $arcAmp)
+      $ctrlY = ($startY + $targetY) / 2.0 + ($ny * $arcAmp)
+
+      $steps = ${safeSteps}
+      $sleepMs = [int][Math]::Max(12, [Math]::Min(24, (260.0 + [Math]::Min(160.0, $dist * 0.12)) / $steps))
+      $escTimes = New-Object System.Collections.Generic.List[double]
+      $wasEsc = $false
+      $lastX = [int]$startX
+      $lastY = [int]$startY
+
       for ($i = 1; $i -le $steps; $i++) {
-        $t = $i / $steps
+        # Physical abort check 1: Esc pressed twice within 1.0s
+        $escNow = (([WinDpiMouse]::GetAsyncKeyState(0x1B) -band 0x8001) -ne 0)
+        if ($escNow -and -not $wasEsc) {
+          $now = [Environment]::TickCount / 1000.0
+          $escTimes.Add($now)
+          $escTimes = [System.Collections.Generic.List[double]]($escTimes | Where-Object { ($now - $_) -lt 1.0 })
+          if ($escTimes.Count -ge 2) {
+            Write-Output "ABORT:ESC"
+            exit 0
+          }
+        }
+        $wasEsc = $escNow
+
+        # Physical abort check 2: user physically moved the mouse >40px
+        $cur = New-Object WinDpiMouse+POINT
+        [WinDpiMouse]::GetCursorPos([ref]$cur) | Out-Null
+        if (([Math]::Abs($cur.X - $lastX) + [Math]::Abs($cur.Y - $lastY)) -gt 40 -and $i -gt 1) {
+          Write-Output "ABORT:MOUSE"
+          exit 0
+        }
+
+        $t = [double]$i / [double]$steps
         $ease = $t * $t * (3.0 - (2.0 * $t))
-        $cx = [int]($startX + (($targetX - $startX) * $ease))
-        $cy = [int]($startY + (($targetY - $startY) * $ease))
-        [WinDpiMouse]::SetCursorPos($cx, $cy)
-        Start-Sleep -Milliseconds 8
+        $inv = 1.0 - $ease
+        $cx = [int](($inv * $inv * $startX) + (2.0 * $inv * $ease * $ctrlX) + ($ease * $ease * $targetX))
+        $cy = [int](($inv * $inv * $startY) + (2.0 * $inv * $ease * $ctrlY) + ($ease * $ease * $targetY))
+        [WinDpiMouse]::SetCursorPos($cx, $cy) | Out-Null
+        $lastX = $cx
+        $lastY = $cy
+        Start-Sleep -Milliseconds $sleepMs
       }
-      [WinDpiMouse]::SetCursorPos(${rx}, ${ry})
+      [WinDpiMouse]::SetCursorPos(${rx}, ${ry}) | Out-Null
+      Write-Output "OK"
     `;
-    await this.runPowerShell(ps);
-    return { ok: true, x: rx, y: ry, result: `Cursor smoothly glided to (${rx}, ${ry}).` };
+    const res = await this.runPowerShell(ps, 5000);
+    if (res.stdout.includes("ABORT:ESC")) {
+      return { ok: false, aborted: true, abortReason: "esc_twice", x: rx, y: ry, result: "Stopped: you pressed Esc twice before clicking." };
+    }
+    if (res.stdout.includes("ABORT:MOUSE")) {
+      return { ok: false, aborted: true, abortReason: "mouse_moved", x: rx, y: ry, result: "Stopped: you moved the mouse before clicking." };
+    }
+    return { ok: true, x: rx, y: ry, result: `Cursor smoothly glided in an arc to (${rx}, ${ry}).` };
   }
 
-  public async click(x?: number, y?: number, button: string = "left", clicks: number = 1, smooth: boolean = true): Promise<{ ok: boolean; result: string; x?: number; y?: number }> {
+  public async click(x?: number, y?: number, button: string = "left", clicks: number = 1, smooth: boolean = true, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; result: string; x?: number; y?: number }> {
+    const t0 = Date.now();
     if (x !== undefined && y !== undefined) {
+      this.showPointerHud(x, y, visualMeta);
       if (smooth) {
-        await this.smoothMoveMouse(x, y, 10);
+        const glideRes = await this.smoothMoveMouse(x, y, 18);
+        if (!glideRes.ok && glideRes.aborted) {
+          return { ok: false, aborted: true, result: glideRes.result, x, y };
+        }
       } else {
         const rx = Math.round(x);
         const ry = Math.round(y);

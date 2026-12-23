@@ -112,6 +112,7 @@ export class ClickScreenElementTool extends BaseTool {
 
     let targetCx: number | undefined;
     let targetCy: number | undefined;
+    let targetBounds: { x: number; y: number; width: number; height: number } | undefined;
     let targetLabel: string = target || ordinal || "item";
     let perceptionMethod = "none";
     let uiaCount = 0;
@@ -128,6 +129,7 @@ export class ClickScreenElementTool extends BaseTool {
         if (uiaMatch.found && uiaMatch.cx !== undefined && uiaMatch.cy !== undefined) {
           targetCx = uiaMatch.cx;
           targetCy = uiaMatch.cy;
+          targetBounds = uiaMatch.element?.bounds;
           targetLabel = `${uiaMatch.element?.name || target} [${uiaMatch.element?.type || "Control"}]`;
           perceptionMethod = `Windows UI Automation (${uiaMatch.strategy || "direct"})`;
         }
@@ -145,6 +147,12 @@ export class ClickScreenElementTool extends BaseTool {
         if (ocrMatch.found && ocrMatch.cx !== undefined && ocrMatch.cy !== undefined) {
           targetCx = ocrMatch.cx;
           targetCy = ocrMatch.cy;
+          if (ocrMatch.element) {
+            const b: any = ocrMatch.element.bounds || ocrMatch.element;
+            if (b && b.width && b.height) {
+              targetBounds = { x: Number(b.x || 0), y: Number(b.y || 0), width: Number(b.width || 0), height: Number(b.height || 0) };
+            }
+          }
           targetLabel = `${ocrMatch.element?.name || target} [OCR]`;
           perceptionMethod = `Windows Native OCR (${ocrMatch.strategy || "direct"})`;
         }
@@ -171,7 +179,20 @@ export class ClickScreenElementTool extends BaseTool {
 
     const button = action === "right_click" ? "right" : "left";
     const clicks = action === "double_click" ? 2 : 1;
-    const res = await this.input.click(cx, cy, button, clicks, true);
+    const res = await this.input.click(cx, cy, button, clicks, true, {
+      label: targetLabel,
+      bounds: targetBounds
+    });
+    if (!res.ok && res.aborted) {
+      return {
+        result: res.result,
+        aborted: true,
+        x: cx,
+        y: cy,
+        element: targetLabel,
+        method: perceptionMethod
+      };
+    }
 
     return {
       result: `Located '${targetLabel}' at (${cx}, ${cy}) via ${perceptionMethod}, glided cursor smoothly, and executed ${action.replace("_", " ")}.`,
