@@ -9,6 +9,7 @@ import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
 import { redactSecrets, sanitizeToolOutput } from "./safety";
+import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
 import {
   setCachedExtLlmConfig,
   getCachedExtLlmConfig,
@@ -1713,6 +1714,36 @@ async function startServer() {
   });
 
   // ---------------------------------------------------------------------------
+  // Voice ID (OpenUltron-style local WeSpeaker ResNet34 multi-speaker lock)
+  // ---------------------------------------------------------------------------
+  app.get("/api/voice-id/status", (_req, res) => {
+    res.json(voiceIdManager.getStatus());
+  });
+
+  app.post("/api/voice-id/download-model", async (_req, res) => {
+    const out = await voiceIdManager.ensureModelDownloaded();
+    if (!out.ok) return res.status(500).json(out);
+    res.json({ ...out, status: voiceIdManager.getStatus() });
+  });
+
+  app.post("/api/voice-id/toggle", (req, res) => {
+    const enabled = Boolean(req.body?.enabled);
+    voiceIdManager.setEnabled(enabled);
+    logCommand(`VOICE_ID_TOGGLE enabled=${enabled}`);
+    res.json(voiceIdManager.getStatus());
+  });
+
+  app.post("/api/voice-id/forget", (req, res) => {
+    const role = String(req.body?.role || "owner").toLowerCase();
+    const name = String(req.body?.name || "").trim();
+    const ok = role === "relation" && name
+      ? voiceIdManager.forgetRelation(name)
+      : voiceIdManager.forgetOwner();
+    logCommand(`VOICE_ID_FORGET role=${role} name=${name || "-"} ok=${ok}`);
+    res.json({ ok, status: voiceIdManager.getStatus() });
+  });
+
+  // ---------------------------------------------------------------------------
   // Config / API-key onboarding.
   // The Gemini key is never shipped; each user supplies their own on first run.
   // GET reports only whether a key exists — the key itself is never returned.
@@ -2497,9 +2528,17 @@ async function startServer() {
 
       // Dynamic Core Directives loaded directly from SQLite (hydrated from default_directives.json)
       const coreDirectivesList = await dbGetCoreDirectives(2);
-      const finalSystemInstructions = coreDirectivesList.length > 0
+      const baseSystemInstructions = coreDirectivesList.length > 0
         ? coreDirectivesList.map((d, i) => `${i + 1}. ${d}`).join("\n\n")
         : "You are Meera, a warm, soft-spoken, incredibly cute high-pitched anime-heroine companion (50% shy, 30% caring, 20% playful; +20% to +35% higher pitch; 0.9x to 0.95x gentle pace). Speak respectfully with 'tum'/'aap', articulate Hindi using crisp native Devanagari phonetics ('बिल्कुल' = bilkul, never balkul), never leak system/computer jargon, and mirror user language smoothly.";
+      const finalSystemInstructions =
+        `${baseSystemInstructions}\n\n` +
+        "VOICE ID & SPEAKER ACCESS RULES (LOCAL OFFLINE SPEAKER LOCK):\n" +
+        "- When Sourabh says 'meri awaaz yaad kar lo' / 'save my voice', call 'enroll_voice_speaker(role=\"owner\", name=\"Sourabh\")'.\n" +
+        "- When Sourabh introduces someone ('ye meri mummy hai', 'ye meri didi hai', 'inki awaaz yaad kar lo'), call 'enroll_voice_speaker(role=\"relation\", name=<Label>, relation=<relation>, source=\"previous_speaker\")'.\n" +
+        "- Known relations (Mummy, Didi, etc.) and unknown voices are blocked by default so you talk ONLY to Sourabh. If asked who spoke recently, check 'manage_voice_id(action=\"status\")' and tell Sourabh ONLY.\n" +
+        "- ONLY when Sourabh explicitly says 'Mummy se baat karo' / 'isse baat karo' / 'inko jawab do', call 'set_voice_guest_access(allowed=true, speaker=<name or \"anyone\">)'. When he says 'ab sirf mujhse baat karo', call 'set_voice_guest_access(allowed=false)'.\n" +
+        "- Use 'manage_voice_id' to check status, enable/disable, list, or forget enrolled voices.";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -3922,6 +3961,45 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "enroll_voice_speaker",
+                    description: "Learns a person's voiceprint locally (offline WeSpeaker ONNX) so MEERA recognizes who is speaking. Use role='owner' when Sourabh says 'meri awaaz yaad kar lo', and role='relation' (e.g. name='Mummy', relation='mother', source='previous_speaker') when Sourabh introduces a family member or friend.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        role: { type: Type.STRING, enum: ["owner", "relation"], description: "'owner' for Sourabh, 'relation' for family/friends." },
+                        name: { type: Type.STRING, description: "Display label e.g. 'Sourabh', 'Mummy', 'Didi', 'Papa'." },
+                        relation: { type: Type.STRING, description: "Relation label e.g. 'owner', 'mother', 'sister', 'friend'." },
+                        source: { type: Type.STRING, enum: ["current_utterance", "previous_speaker"], description: "Use 'previous_speaker' when enrolling someone who just finished talking right before Sourabh introduced them." }
+                      },
+                      required: ["role", "name"]
+                    }
+                  },
+                  {
+                    name: "set_voice_guest_access",
+                    description: "Temporarily allows or revokes another person speaking directly to MEERA under Voice ID lock. Call allowed=true ONLY when Sourabh explicitly says e.g. 'Mummy se baat karo' / 'inko jawab do'; call allowed=false when he says 'ab sirf mujhse baat karo'.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        allowed: { type: Type.BOOLEAN, description: "true to allow guest/relation temporarily, false to lock back to owner only." },
+                        speaker: { type: Type.STRING, description: "Optional enrolled speaker name (e.g. 'Mummy') or 'anyone' when no name is specified." },
+                        duration_seconds: { type: Type.INTEGER, description: "Optional auto-expiry seconds (default 120)." }
+                      },
+                      required: ["allowed"]
+                    }
+                  },
+                  {
+                    name: "manage_voice_id",
+                    description: "Inspect status, list enrolled speakers, check who spoke last, enable/disable Voice ID, or forget an enrolled voice.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        action: { type: Type.STRING, enum: ["status", "list", "enable", "disable", "forget_owner", "forget_speaker"], description: "Management action." },
+                        name: { type: Type.STRING, description: "Speaker name when action='forget_speaker'." }
+                      },
+                      required: ["action"]
+                    }
+                  },
+                  {
                     name: "review_meera_update",
                     description: "Approves (applies + builds + git commits with rollback snapshot), rejects, OR rolls back an applied MEERA update proposal when Sourabh confirms or reports an issue.",
                     parameters: {
@@ -5101,6 +5179,45 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
                         }
                       })();
+                    } else if (fc.name === "enroll_voice_speaker") {
+                      (async () => {
+                        try {
+                          const role = String(fc.args?.role || "owner").toLowerCase();
+                          const name = String(fc.args?.name || (role === "owner" ? "Sourabh" : "")).trim();
+                          const relation = String(fc.args?.relation || (role === "owner" ? "owner" : "family")).trim();
+                          const source = String(fc.args?.source || (role === "relation" ? "previous_speaker" : "current_utterance")) as "current_utterance" | "previous_speaker";
+                          if (!voiceIdManager.isModelDownloaded()) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "Voice ID model is not downloaded yet. Wait a moment or trigger download in Settings." });
+                            return;
+                          }
+                          const clip = voiceIdManager.getRecentClipForEnrollment(source);
+                          if (!clip) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No recent clear voice clip (need >=1s speech). Ask the person to speak a short sentence first." });
+                            return;
+                          }
+                          const res = role === "relation"
+                            ? await voiceIdManager.enrollRelation(clip, name, relation)
+                            : await voiceIdManager.enrollOwner(clip, name || "Sourabh");
+                          logLiveTrace("VOICE_ID_ENROLL", { session: sessionEpisodeId, role, name, relation, source, ok: res.ok });
+                          sendSafeToolResponse(session, fc.name, fc.id, { ...res, status: voiceIdManager.getStatus() });
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "set_voice_guest_access") {
+                      const allowed = Boolean(fc.args?.allowed);
+                      const speaker = typeof fc.args?.speaker === "string" ? fc.args.speaker : undefined;
+                      const dur = fc.args?.duration_seconds !== undefined ? Number(fc.args.duration_seconds) : 120;
+                      const state = voiceIdManager.setGuestAccess(allowed, speaker, dur);
+                      logLiveTrace("VOICE_ID_GUEST_ACCESS", { session: sessionEpisodeId, ...state });
+                      sendSafeToolResponse(session, fc.name, fc.id, { ok: true, guestAccess: state });
+                    } else if (fc.name === "manage_voice_id") {
+                      const action = String(fc.args?.action || "status").toLowerCase();
+                      if (action === "enable") voiceIdManager.setEnabled(true);
+                      else if (action === "disable") voiceIdManager.setEnabled(false);
+                      else if (action === "forget_owner") voiceIdManager.forgetOwner();
+                      else if (action === "forget_speaker") voiceIdManager.forgetRelation(String(fc.args?.name || ""));
+                      sendSafeToolResponse(session, fc.name, fc.id, { ok: true, action, status: voiceIdManager.getStatus() });
                     } else if (fc.name === "reauthorize_google_workspace") {
                       (async () => {
                         try {
@@ -5894,27 +6011,172 @@ async function startServer() {
         }
       }, 30000);
 
+      // Local offline Voice ID gate state (per client connection)
+      const voiceGate = {
+        mode: "idle" as "idle" | "buffering" | "allow" | "drop",
+        bufferedChunks: [] as Array<{ data: string; rate: number; float16k: Float32Array }>,
+        bufferedSamples16k: 0,
+        lastSpeechChunkAt: 0,
+        evaluating: false,
+        utteranceSeq: 0,
+        lastReportedBlockedAt: 0,
+        silenceTimer: null as NodeJS.Timeout | null
+      };
+      const forwardMicChunk = (audioB64: string, inputRate: number) => {
+        if (isReconnecting || !activeSession) {
+          if (pendingAudioQueue.length < 50) {
+            pendingAudioQueue.push({ data: audioB64, rate: inputRate });
+          }
+        } else {
+          try {
+            activeSession.sendRealtimeInput({
+              audio: { data: audioB64, mimeType: `audio/pcm;rate=${inputRate}` }
+            });
+          } catch { }
+        }
+      };
+      const flushVoiceGateBuffer = () => {
+        const items = voiceGate.bufferedChunks.splice(0);
+        voiceGate.bufferedSamples16k = 0;
+        for (const item of items) forwardMicChunk(item.data, item.rate);
+      };
+      const resetVoiceGate = (wasOwner: boolean) => {
+        if (voiceGate.silenceTimer) {
+          clearTimeout(voiceGate.silenceTimer);
+          voiceGate.silenceTimer = null;
+        }
+        if (voiceGate.mode === "buffering" && voiceGate.bufferedChunks.length > 0) {
+          // Short utterance (<0.9s, e.g. "ruko", "stop", "haan") passes through immediately!
+          flushVoiceGateBuffer();
+          voiceIdManager.finalizeUtteranceClip(true);
+        } else if (voiceGate.mode !== "idle") {
+          voiceIdManager.finalizeUtteranceClip(wasOwner);
+        }
+        voiceGate.bufferedChunks = [];
+        voiceGate.bufferedSamples16k = 0;
+        voiceGate.mode = "idle";
+      };
+
       clientWs.on("message", (rawMsg) => {
         try {
           const msg = JSON.parse(rawMsg.toString());
           if (msg.audio) {
-            if (msg.speech === true) {
-              lastUserSpeechAt = Date.now();
-              lastUserActivity = lastUserSpeechAt;
-            } else if (msg.speech === undefined) {
-              lastUserActivity = Date.now();
-            }
+            const nowMs = Date.now();
             const inputRate = resolveAudioRate(msg.sampleRate, 16000);
-            if (isReconnecting || !activeSession) {
-              if (pendingAudioQueue.length < 50) {
-                pendingAudioQueue.push({ data: msg.audio, rate: inputRate });
+            const isSpeech = msg.speech === true;
+            const isSilence = msg.speech === false;
+
+            if (!voiceIdManager.isActive()) {
+              if (isSpeech) {
+                lastUserSpeechAt = nowMs;
+                lastUserActivity = nowMs;
+                voiceIdManager.captureClipChunk(pcm16Base64ToFloat32(msg.audio, inputRate));
+                if (voiceGate.silenceTimer) clearTimeout(voiceGate.silenceTimer);
+                voiceGate.silenceTimer = setTimeout(() => voiceIdManager.finalizeUtteranceClip(false), 600);
+              } else if (msg.speech === undefined) {
+                lastUserActivity = nowMs;
               }
+              forwardMicChunk(msg.audio, inputRate);
             } else {
-              try {
-                activeSession.sendRealtimeInput({
-                  audio: { data: msg.audio, mimeType: `audio/pcm;rate=${inputRate}` }
-                });
-              } catch { }
+              // Active Voice ID lock
+              if (isSilence) {
+                if (voiceGate.mode === "allow") {
+                  forwardMicChunk(msg.audio, inputRate);
+                }
+                if (voiceGate.mode !== "idle" && nowMs - voiceGate.lastSpeechChunkAt > 480) {
+                  resetVoiceGate(voiceGate.mode === "allow");
+                }
+              } else {
+                // New utterance after a pause
+                if (voiceGate.mode !== "idle" && nowMs - voiceGate.lastSpeechChunkAt > 650) {
+                  resetVoiceGate(voiceGate.mode === "allow");
+                }
+                voiceGate.lastSpeechChunkAt = nowMs;
+                const float16k = pcm16Base64ToFloat32(msg.audio, inputRate);
+                voiceIdManager.captureClipChunk(float16k);
+
+                if (voiceGate.silenceTimer) clearTimeout(voiceGate.silenceTimer);
+                voiceGate.silenceTimer = setTimeout(() => resetVoiceGate(voiceGate.mode === "allow"), 650);
+
+                if (voiceGate.mode === "idle") {
+                  voiceGate.mode = "buffering";
+                  voiceGate.utteranceSeq++;
+                }
+
+                if (voiceGate.mode === "allow") {
+                  if (isSpeech) lastUserSpeechAt = nowMs;
+                  lastUserActivity = nowMs;
+                  forwardMicChunk(msg.audio, inputRate);
+                } else if (voiceGate.mode === "drop") {
+                  // Blocked non-owner / background voice — never hits Gemini Live!
+                } else {
+                  voiceGate.bufferedChunks.push({ data: msg.audio, rate: inputRate, float16k });
+                  voiceGate.bufferedSamples16k += float16k.length;
+                  if (voiceGate.bufferedSamples16k >= 14400 && !voiceGate.evaluating) {
+                    const seq = voiceGate.utteranceSeq;
+                    const sampleAudio = concatFloat32(voiceGate.bufferedChunks.map((c) => c.float16k));
+                    voiceGate.evaluating = true;
+                    void voiceIdManager
+                      .identifySpeaker(sampleAudio)
+                      .then((match) => {
+                        if (voiceGate.utteranceSeq !== seq || voiceGate.mode !== "buffering") return;
+                        if (match.kind === "owner" || match.kind === "too_short" || match.kind === "inactive") {
+                          voiceGate.mode = "allow";
+                          lastUserSpeechAt = Date.now();
+                          lastUserActivity = lastUserSpeechAt;
+                          if (match.kind === "owner") {
+                            const prevHeard = voiceIdManager.getLastHeardSpeaker(60_000);
+                            voiceIdManager.recordHeardSpeaker({ kind: "owner", name: match.name, relation: "owner", score: match.score ?? 1, at: Date.now() });
+                            if (prevHeard && prevHeard.kind !== "owner" && prevHeard.at > voiceGate.lastReportedBlockedAt - 1000 && activeSession && !isReconnecting) {
+                              voiceGate.lastReportedBlockedAt = Date.now() + 1000;
+                              try {
+                                activeSession.sendRealtimeInput({
+                                  text: `[Voice ID note for Sourabh only]: Just before Sourabh spoke, '${prevHeard.name}' (${prevHeard.relation}) spoke and was ignored by Voice ID lock.`
+                                });
+                              } catch { }
+                            }
+                          }
+                          flushVoiceGateBuffer();
+                        } else if (voiceIdManager.isGuestAllowedForMatch(match)) {
+                          voiceGate.mode = "allow";
+                          lastUserActivity = Date.now();
+                          voiceIdManager.recordHeardSpeaker({ kind: match.kind, name: match.name, relation: match.relation, score: match.score ?? 0, at: Date.now() });
+                          if (activeSession && !isReconnecting) {
+                            try {
+                              activeSession.sendRealtimeInput({
+                                text: `[Voice ID]: Authorized speaker '${match.name}' (${match.relation}) is speaking right now per Sourabh's explicit permission.`
+                              });
+                            } catch { }
+                          }
+                          flushVoiceGateBuffer();
+                        } else {
+                          voiceGate.mode = "drop";
+                          voiceGate.bufferedChunks = [];
+                          voiceGate.bufferedSamples16k = 0;
+                          voiceIdManager.recordHeardSpeaker({ kind: match.kind, name: match.name, relation: match.relation, score: match.score ?? 0, at: Date.now() });
+                          voiceGate.lastReportedBlockedAt = Date.now();
+                          logLiveTrace("VOICE_ID_BLOCKED", {
+                            session: sessionEpisodeId,
+                            kind: match.kind,
+                            speaker: match.name,
+                            score: Number((match.score ?? 0).toFixed(2)),
+                            ownerScore: Number((match.ownerScore ?? 0).toFixed(2))
+                          });
+                        }
+                      })
+                      .catch((err) => {
+                        // Fail open so Voice ID can never make MEERA deaf
+                        if (voiceGate.utteranceSeq !== seq || voiceGate.mode !== "buffering") return;
+                        voiceGate.mode = "allow";
+                        flushVoiceGateBuffer();
+                        logError(`VOICE_ID_INFERENCE_ERROR: ${err?.message || err}`);
+                      })
+                      .finally(() => {
+                        voiceGate.evaluating = false;
+                      });
+                  }
+                }
+              }
             }
           } else if (msg.type === "diag" && msg.event) {
             logLiveTrace(`CLIENT_${String(msg.event).toUpperCase()}`, msg.detail || {});
@@ -5972,6 +6234,10 @@ async function startServer() {
       });
 
       clientWs.on("close", () => {
+        if (voiceGate.silenceTimer) {
+          clearTimeout(voiceGate.silenceTimer);
+          voiceGate.silenceTimer = null;
+        }
         console.log("Client disconnected, closing Gemini session");
         isClientClosed = true;
         activeVoiceDeliverers.delete(registeredVoiceDeliver);
