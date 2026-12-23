@@ -2614,7 +2614,7 @@ async function startServer() {
         "LOCAL TIMEZONE, SCREENSHOT & DIRECT ACTION RULES:\n" +
         "- Local timezone is India Standard Time (IST / Asia/Kolkata, UTC+05:30). NEVER guess or read UTC timestamps as local time! Whenever asked what time/date it is, ALWAYS call 'get_current_time()'.\n" +
         "- PRESENT-STATE ONLY RULE: Whenever Sourabh asks anything about RIGHT NOW ('abhi kya chal raha hai', 'kaun sa gaana chal raha hai', 'screen par kya hai', 'abhi kya open hai', 'time kya hai'), ALWAYS answer strictly from FRESH LIVE TOOLS called in THIS turn ('take_screenshot', 'list_open_windows', 'get_active_window', 'get_current_time'). NEVER answer present-state questions from past turns, episodic summaries, or old '[ACTIVITY]' logs, and NEVER call 'mcp_youtube_getVideoDetails' on old videoIds to guess what is currently playing!\n" +
-        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps (including 'jab tak mana na karoon ghumao' -> call 'move_mouse(pattern=\"sweep\", continuous=true)'; stop via 'move_mouse(pattern=\"stop\")'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks, execute directly — NEVER delegate mouse movement to Ben ('run_slot3_engineer').";
+        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps (including 'jab tak mana na karoon ghumao' -> call 'move_mouse(pattern=\"sweep\", continuous=true)'; stop via 'move_mouse(pattern=\"stop\")'), moving/clicking/double-clicking YOUR OWN AVATAR ('apne avatar ke upar le jao' -> ALWAYS call 'move_mouse(pattern=\"avatar\")' or 'click_screen_element(target=\"meera_avatar\", action=\"hover\"|\"click\"|\"double_click\")' — NEVER guess x/y like 100,100 or 150,150 and NEVER bluff without calling the tool!), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks, execute directly — NEVER delegate mouse movement to Ben ('run_slot3_engineer').";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -2675,6 +2675,8 @@ async function startServer() {
       let lastSourabhRelayToQwenAt = 0;
       let lastBenBluffNudgeAt = 0;
       let lastBenStatusBluffNudgeAt = 0;
+      let lastMouseActionAt = 0;
+      let lastMouseBluffNudgeAt = 0;
       let lastQwenBluffNudgeAt = 0;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
@@ -4394,8 +4396,17 @@ async function startServer() {
                       (/(?:बेन|\bben\b)/i.test(meeraSpeech) &&
                         /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
                         !/(?:चेक\s*कर(?:के|ती)\s*(?:बताती|रही)|let\s+me\s+check)/i.test(meeraSpeech));
+                    const claimedMouseAction =
+                      (/(?:कर्सर|माउस|cursor|mouse).*(?:ऊपर\s*(?:ही\s*)?(?:आ\s*गया|है)|ले\s*(?:आई|गई)|घुमा\s*रही|सेंटर\s*में\s*(?:आ\s*गया|ले\s*(?:आई|गई)|की\s*है))|(?:डबल\s*(?:लेफ्ट\s*)?क्लिक|double\s*click).*(?:कर\s*दिया|की\s*है)/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s*(?:किया|गया)|didn't|कोशिश\s*कर\s*रही\s*हूँ\s*कि\s*कैसे)/i.test(meeraSpeech));
 
-                    if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
+                    if (claimedMouseAction && bluffNow - lastMouseActionAt > 12_000 && bluffNow - lastMouseBluffNudgeAt > 15_000) {
+                      lastMouseBluffNudgeAt = bluffNow;
+                      logLiveTrace("HONESTY_GUARD_MOUSE_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[SYSTEM HONESTY GUARD]: You just claimed you moved/clicked/double-clicked the cursor WITHOUT calling 'move_mouse', 'click_screen_element', or 'click_by_vision'! NEVER bluff. Immediately execute the real tool now (for your own avatar, call move_mouse(pattern='avatar') or click_screen_element(target='meera_avatar', action='double_click'|'click'|'hover')).";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_mouse_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_mouse_guard", guardText, false);
+                    } else if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
                       lastBenBluffNudgeAt = bluffNow;
                       logLiveTrace("HONESTY_GUARD_BEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
                       const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you told/assigned Ben WITHOUT calling 'run_slot3_engineer' or 'message_team_agent'! Do NOT bluff. Immediately call run_slot3_engineer(goal=..., auto_apply_after_verify=...) RIGHT NOW with Sourabh's exact request (or message_team_agent(target=\"ben\", ...) if Ben is running) and confirm only after calling it.";
@@ -5441,6 +5452,7 @@ async function startServer() {
                             bounds,
                             durationLabel: durStr
                           });
+                          lastMouseActionAt = Date.now();
                           logLiveTrace("CLICK_BY_VISION", { session: sessionEpisodeId, desc: desc.slice(0, 80), cx, cy, ok: clickRes.ok, aborted: Boolean(clickRes.aborted) });
                           sendSafeToolResponse(session, fc.name, fc.id, { ...clickRes, label, method: "Gemini Vision" });
                         } catch (err: any) {
@@ -5736,6 +5748,9 @@ async function startServer() {
                         }
 
                         console.log(`[Desktop Agent Native] Executing ${fc.name} via Node.js Direct Soul Engine...`);
+                        if (fc.name === "move_mouse" || fc.name === "click_mouse" || fc.name === "click_screen_element") {
+                          lastMouseActionAt = Date.now();
+                        }
                         const agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
 
                         if (agentResult.ok) {

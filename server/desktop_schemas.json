@@ -390,7 +390,7 @@
   },
   {
     "name": "move_mouse",
-    "description": "Moves the cursor to (x, y), sweeps across the whole screen (pattern='sweep'|'circle'|'random', set continuous=true to loop until stopped), or stops sweeping (pattern='stop'). ALWAYS use this directly — NEVER delegate cursor movement to Ben.",
+    "description": "Moves cursor to (x, y), to MEERA's own avatar center (pattern='avatar'), sweeps across screen (pattern='sweep'|'circle'|'random', continuous=true to loop until stopped), or stops sweeping (pattern='stop'). ALWAYS use this directly — NEVER guess avatar coords or delegate to Ben.",
     "parameters": {
       "type": "OBJECT",
       "properties": {
@@ -405,11 +405,11 @@
         },
         "pattern": {
           "type": "STRING",
-          "description": "'point' (default), 'sweep', 'circle', 'random', or 'stop' (halts continuous sweep)."
+          "description": "'point' (default), 'avatar' (exact MEERA avatar center), 'sweep', 'circle', 'random', or 'stop' (halts continuous sweep)."
         },
         "moves": {
           "type": "INTEGER",
-          "description": "Optional number of sweep points (3-10, default 6)."
+          "description": "Optional number of sweep points (3-24, default 6)."
         },
         "continuous": {
           "type": "BOOLEAN",

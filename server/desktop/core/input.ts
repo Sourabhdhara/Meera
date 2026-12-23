@@ -1,5 +1,6 @@
 import { spawn } from "child_process";
 import fs from "fs";
+import os from "os";
 import path from "path";
 import { UIAutomationEngine } from "./uia";
 
@@ -367,6 +368,32 @@ export class InputEngine {
     activeSweepToken++;
   }
 
+  public getMeeraAvatarTarget(): { cx: number; cy: number; bounds: { x: number; y: number; width: number; height: number } } {
+    const dataDir = process.env.MEERA_DATA_DIR || path.join(os.homedir(), "AppData", "Roaming", "MEERA");
+    const posFile = path.join(dataDir, "meera_position.json");
+    let winX = 1000;
+    let winY = 500;
+    try {
+      if (fs.existsSync(posFile)) {
+        const parsed = JSON.parse(fs.readFileSync(posFile, "utf8"));
+        if (typeof parsed?.x === "number") winX = parsed.x;
+        if (typeof parsed?.y === "number") winY = parsed.y;
+      }
+    } catch { }
+    // Electron companion window is 280x360 with #meera-gif (height 310px) anchored at bottom centered horizontally.
+    const bounds = {
+      x: Math.round(winX + 42),
+      y: Math.round(winY + 54),
+      width: 196,
+      height: 304
+    };
+    return {
+      cx: Math.round(winX + 140),
+      cy: Math.round(winY + 215),
+      bounds
+    };
+  }
+
   public async moveMouse(x: number, y: number, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; x: number; y: number; result: string }> {
     if (!visualMeta?._fromSweep) {
       activeSweepToken++;
@@ -469,7 +496,7 @@ export class InputEngine {
       };
     }
 
-    const count = Math.max(3, Math.min(10, Math.round(moves)));
+    const count = Math.max(3, Math.min(24, Math.round(moves)));
     const points = buildPoints(count);
     let completed = 0;
     for (let i = 0; i < points.length; i++) {
