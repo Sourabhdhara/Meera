@@ -3809,11 +3809,13 @@ async function startServer() {
             clientWs.send(JSON.stringify({ type: "status", status: "connecting_gemini" }));
           }
 
-          const currentMemories = await loadMemories(apiKey);
-          // On reconnection or resumption, do not inject recent turns into system instructions
-          // because the live session either already has session context or we inject it via clientContent.
-          const recentTurns = (isReconnect || resumptionHandle) ? [] : await dbGetRecentDialogueTurns(32);
-          const recentEpisodes = (isReconnect || resumptionHandle) ? [] : await dbGetRecentEpisodes(5);
+          const [currentMemories, recentTurns, recentEpisodes] = await Promise.all([
+            loadMemories(apiKey),
+            // On reconnection or resumption, do not inject recent turns into system instructions
+            // because the live session either already has session context or we inject it via clientContent.
+            (isReconnect || resumptionHandle) ? Promise.resolve([]) : dbGetRecentDialogueTurns(32),
+            (isReconnect || resumptionHandle) ? Promise.resolve([]) : dbGetRecentEpisodes(5)
+          ]);
           const currentInstructions = formatSystemInstructionsWithMemories(
             finalSystemInstructions,
             currentMemories,
@@ -6462,6 +6464,9 @@ async function startServer() {
     logStartup(`MEERA V2 server started on http://127.0.0.1:${PORT}`);
     console.log(`[Server] Running on http://127.0.0.1:${PORT}`);
     console.log(`[Desktop Agent Native] 54 native desktop tools active with 0 ms bridge latency.`);
+    // Pre-warm Voice ID ONNX session & violet-rose click HUD daemon in background on boot.
+    void voiceIdManager.warmup();
+    void new InputEngine().warmupPointerHud();
   });
 
   const cronTicker = setInterval(async () => {

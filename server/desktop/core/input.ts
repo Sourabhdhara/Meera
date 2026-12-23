@@ -7,62 +7,138 @@ export interface ClickVisualMeta {
   label?: string;
   bounds?: { x: number; y: number; width: number; height: number };
   step?: string;
+  state?: string;
   durationLabel?: string;
+  lingerMs?: number;
+}
+
+// Shared persistent HUD overlay daemon so every click renders in <5ms with 50 FPS dart tracking.
+let sharedHudProc: ReturnType<typeof spawn> | null = null;
+let sharedHudReady = false;
+let sharedHudStartPromise: Promise<boolean> | null = null;
+let sharedHudActionSeq = 0;
+
+function resolveSharedPointerHudPath(): string | null {
+  const candidates = [
+    path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "pointer_hud.ps1"),
+    path.join(__dirname, "pointer_hud.ps1"),
+    path.join(process.cwd(), "dist", "pointer_hud.ps1"),
+    path.join(process.cwd(), "server", "desktop", "core", "pointer_hud.ps1")
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || null;
+}
+
+export function ensurePointerHudDaemon(): Promise<boolean> {
+  if (sharedHudProc && !sharedHudProc.killed && sharedHudReady) {
+    return Promise.resolve(true);
+  }
+  if (sharedHudStartPromise) return sharedHudStartPromise;
+
+  const hudScript = resolveSharedPointerHudPath();
+  if (!hudScript) return Promise.resolve(false);
+
+  sharedHudStartPromise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sharedHudStartPromise = null;
+      resolve(ok);
+    };
+    try {
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", hudScript, "-Daemon"],
+        { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] }
+      );
+      sharedHudProc = child;
+      sharedHudReady = false;
+      const timer = setTimeout(() => finish(false), 6000);
+      let stdoutBuf = "";
+      child.stdout?.on("data", (d) => {
+        stdoutBuf += d.toString();
+        if (!sharedHudReady && stdoutBuf.includes("HUD_READY")) {
+          clearTimeout(timer);
+          sharedHudReady = true;
+          finish(true);
+        }
+      });
+      child.on("close", () => {
+        clearTimeout(timer);
+        if (sharedHudProc === child) {
+          sharedHudProc = null;
+          sharedHudReady = false;
+        }
+        finish(false);
+      });
+      child.on("error", () => {
+        clearTimeout(timer);
+        if (sharedHudProc === child) {
+          sharedHudProc = null;
+          sharedHudReady = false;
+        }
+        finish(false);
+      });
+      child.unref();
+    } catch {
+      finish(false);
+    }
+  });
+  return sharedHudStartPromise;
 }
 
 // ---------------------------------------------------------------------------
 // InputEngine (Tier 4 Input & Keyboard / Mouse Perception Core)
 // Simulates keystrokes, shortcuts, curved arc cursor motion, physical abort
 // switches (Esc x2 or user mouse move >40px), password-field protection, and
-// MEERA's Electric Violet + Rose click overlay HUD.
+// MEERA's Electric Violet + Rose 50 FPS click overlay HUD.
 // ---------------------------------------------------------------------------
 
 export class InputEngine {
   private currentScrollDirection: "down" | "up" = "down";
   private currentScrollSpeedPercent: number = 100; // baseline 100%
   private uiaGuard = new UIAutomationEngine();
-  private actionSeq = 0;
 
   private resolvePointerHudPath(): string | null {
-    const candidates = [
-      path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "pointer_hud.ps1"),
-      path.join(__dirname, "pointer_hud.ps1"),
-      path.join(process.cwd(), "dist", "pointer_hud.ps1"),
-      path.join(process.cwd(), "server", "desktop", "core", "pointer_hud.ps1")
-    ];
-    return candidates.find((p) => fs.existsSync(p)) || null;
+    return resolveSharedPointerHudPath();
   }
 
-  public showPointerHud(x: number, y: number, meta?: ClickVisualMeta): void {
-    try {
-      const hudScript = this.resolvePointerHudPath();
-      if (!hudScript) return;
-      this.actionSeq = (this.actionSeq % 99) + 1;
-      const step = meta?.step || String(this.actionSeq).padStart(2, "0");
-      const label = (meta?.label || `Click (${Math.round(x)}, ${Math.round(y)})`).slice(0, 60);
-      const b = meta?.bounds;
-      const args = [
-        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-        "-File", hudScript,
-        "-Cx", String(Math.round(x)),
-        "-Cy", String(Math.round(y)),
-        "-Bx", String(Math.round(b?.x || 0)),
-        "-By", String(Math.round(b?.y || 0)),
-        "-Bw", String(Math.round(b?.width || 0)),
-        "-Bh", String(Math.round(b?.height || 0)),
-        "-Label", label,
-        "-Step", step,
-        "-Duration", meta?.durationLabel || "0.4s",
-        "-LingerMs", "1700"
-      ];
-      const child = spawn("powershell.exe", args, {
-        windowsHide: true,
-        detached: true,
-        stdio: "ignore"
+  public async warmupPointerHud(): Promise<boolean> {
+    return ensurePointerHudDaemon();
+  }
+
+  public showPointerHud(x: number, y: number, meta?: ClickVisualMeta): string {
+    sharedHudActionSeq = (sharedHudActionSeq % 99) + 1;
+    const step = meta?.step || String(sharedHudActionSeq).padStart(2, "0");
+    const payload = JSON.stringify({
+      cmd: "show",
+      cx: Math.round(x),
+      cy: Math.round(y),
+      bx: Math.round(meta?.bounds?.x || 0),
+      by: Math.round(meta?.bounds?.y || 0),
+      bw: Math.round(meta?.bounds?.width || 0),
+      bh: Math.round(meta?.bounds?.height || 0),
+      label: (meta?.label || `Click (${Math.round(x)}, ${Math.round(y)})`).slice(0, 56),
+      step,
+      state: meta?.state || "gliding",
+      dur: meta?.durationLabel || "...",
+      linger: meta?.lingerMs || 2200
+    });
+    const sendNow = () => {
+      try {
+        if (sharedHudProc && !sharedHudProc.killed && sharedHudProc.stdin?.writable) {
+          sharedHudProc.stdin.write(payload + "\n");
+        }
+      } catch { }
+    };
+    if (sharedHudReady && sharedHudProc && !sharedHudProc.killed) {
+      sendNow();
+    } else {
+      void ensurePointerHudDaemon().then((ok) => {
+        if (ok) sendNow();
       });
-      child.on("error", () => { });
-      child.unref();
-    } catch { }
+    }
+    return step;
   }
 
   private runPowerShell(script: string, timeoutMs: number = 4000): Promise<{ ok: boolean; stdout: string }> {
@@ -350,11 +426,20 @@ export class InputEngine {
 
   public async click(x?: number, y?: number, button: string = "left", clicks: number = 1, smooth: boolean = true, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; result: string; x?: number; y?: number }> {
     const t0 = Date.now();
+    let activeStep: string | undefined = visualMeta?.step;
     if (x !== undefined && y !== undefined) {
-      this.showPointerHud(x, y, visualMeta);
+      await ensurePointerHudDaemon();
+      activeStep = this.showPointerHud(x, y, { ...visualMeta, step: activeStep, state: "gliding", lingerMs: 3500 });
       if (smooth) {
         const glideRes = await this.smoothMoveMouse(x, y, 18);
         if (!glideRes.ok && glideRes.aborted) {
+          this.showPointerHud(x, y, {
+            ...visualMeta,
+            step: activeStep,
+            state: "aborted",
+            durationLabel: `${((Date.now() - t0) / 1000).toFixed(1)}s`,
+            lingerMs: 1400
+          });
           return { ok: false, aborted: true, result: glideRes.result, x, y };
         }
       } else {
@@ -392,6 +477,15 @@ export class InputEngine {
       }
     `;
     await this.runPowerShell(ps);
+    if (x !== undefined && y !== undefined) {
+      this.showPointerHud(x, y, {
+        ...visualMeta,
+        step: activeStep,
+        state: "done",
+        durationLabel: visualMeta?.durationLabel || `${((Date.now() - t0) / 1000).toFixed(1)}s`,
+        lingerMs: 1600
+      });
+    }
     const actDesc = clicks === 2 ? `Double-clicked` : `Clicked`;
     const btnDesc = button === "right" ? "right" : (button === "middle" ? "middle" : "left");
     return { ok: true, result: `${actDesc} with ${btnDesc} mouse button${x !== undefined ? ` at (${Math.round(x)}, ${Math.round(y)})` : ""}.`, x, y };

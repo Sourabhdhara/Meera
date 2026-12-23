@@ -742,6 +742,13 @@ class VoiceIdManager {
     return this.sessionLoading;
   }
 
+  async warmup(): Promise<void> {
+    if (!this.isModelDownloaded()) return;
+    try {
+      await this.ensureSession();
+    } catch { }
+  }
+
   async embed(audio16k: Float32Array): Promise<number[]> {
     const sess = await this.ensureSession();
     const { data, frames } = computeKaldiFbank(audio16k);

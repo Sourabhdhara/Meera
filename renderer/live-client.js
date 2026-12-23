@@ -125,84 +125,92 @@ class MeeraLiveClient {
           this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
           this.outputAudioCtx = new AudioContextClass({ latencyHint: 'playback' });
 
-          if (this.inputAudioCtx.state === 'suspended') await this.inputAudioCtx.resume().catch(() => {});
-          if (this.outputAudioCtx.state === 'suspended') await this.outputAudioCtx.resume().catch(() => {});
+          const audioResumes = Promise.all([
+            this.inputAudioCtx.state === 'suspended' ? this.inputAudioCtx.resume().catch(() => {}) : Promise.resolve(),
+            this.outputAudioCtx.state === 'suspended' ? this.outputAudioCtx.resume().catch(() => {}) : Promise.resolve()
+          ]);
 
           this.outputGainNode = this.outputAudioCtx.createGain();
           this.outputGainNode.connect(this.outputAudioCtx.destination);
           this.playerWorkletNode = null;
           this.workletReady = false;
 
-          if (this.outputAudioCtx.audioWorklet) {
-            try {
-              await this.outputAudioCtx.audioWorklet.addModule('./pcm-player-worklet.js');
-              if (!this.isActivated || !this.outputAudioCtx) return;
-              this.playerWorkletNode = new AudioWorkletNode(this.outputAudioCtx, 'meera-pcm-player', {
-                numberOfInputs: 0,
-                numberOfOutputs: 1,
-                outputChannelCount: [1]
-              });
-              this.playerWorkletNode.connect(this.outputGainNode);
-              this.playerWorkletNode.port.onmessage = (ev) => {
-                const d = ev.data;
-                if (!d) return;
-                if (typeof d.prebufferSec === 'number') {
-                  this._learnedPrebufferSec = d.prebufferSec;
-                  try { localStorage.setItem('meera.prebufferSec', String(d.prebufferSec)); } catch {}
+          // Load playback worklet AND acquire user mic stream IN PARALLEL to eliminate 1-2s startup mic delay.
+          const workletTask = this.outputAudioCtx.audioWorklet
+            ? (async () => {
+                try {
+                  await audioResumes;
+                  await this.outputAudioCtx.audioWorklet.addModule('./pcm-player-worklet.js');
+                  if (!this.isActivated || !this.outputAudioCtx) return;
+                  this.playerWorkletNode = new AudioWorkletNode(this.outputAudioCtx, 'meera-pcm-player', {
+                    numberOfInputs: 0,
+                    numberOfOutputs: 1,
+                    outputChannelCount: [1]
+                  });
+                  this.playerWorkletNode.connect(this.outputGainNode);
+                  this.playerWorkletNode.port.onmessage = (ev) => {
+                    const d = ev.data;
+                    if (!d) return;
+                    if (typeof d.prebufferSec === 'number') {
+                      this._learnedPrebufferSec = d.prebufferSec;
+                      try { localStorage.setItem('meera.prebufferSec', String(d.prebufferSec)); } catch {}
+                    }
+                    if (typeof d.resumePrebufferSec === 'number') {
+                      this._learnedResumePrebufferSec = d.resumePrebufferSec;
+                      try { localStorage.setItem('meera.resumePrebufferSec', String(d.resumePrebufferSec)); } catch {}
+                    }
+                    if (d.type === 'underrun') {
+                      this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
+                    } else if (d.type === 'drained') {
+                      if (!this.serverTurnActive && this.currentState === 'speaking') {
+                        this.echoGraceUntil = Date.now() + 420;
+                        this._pendingPcmByte = null;
+                        this.setOutputDucking(false);
+                        this.setState('listening');
+                      }
+                    }
+                  };
+                  try {
+                    this.playerWorkletNode.port.postMessage({
+                      type: 'config',
+                      prebufferSec: this._learnedPrebufferSec,
+                      resumePrebufferSec: this._learnedResumePrebufferSec
+                    });
+                  } catch {}
+                  this.workletReady = true;
+                  this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
+                } catch (wkErr) {
+                  this.workletReady = false;
+                  this.playerWorkletNode = null;
+                  this.sendDiag('audio_player_mode', { mode: 'fallback_buffer_source', err: wkErr?.message || String(wkErr) });
                 }
-                if (typeof d.resumePrebufferSec === 'number') {
-                  this._learnedResumePrebufferSec = d.resumePrebufferSec;
-                  try { localStorage.setItem('meera.resumePrebufferSec', String(d.resumePrebufferSec)); } catch {}
-                }
-                if (d.type === 'underrun') {
-                  this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
-                } else if (d.type === 'drained') {
-                  if (!this.serverTurnActive && this.currentState === 'speaking') {
-                    this.echoGraceUntil = Date.now() + 420;
-                    this._pendingPcmByte = null;
-                    this.setOutputDucking(false);
-                    this.setState('listening');
-                  }
-                }
-              };
-              try {
-                this.playerWorkletNode.port.postMessage({
-                  type: 'config',
-                  prebufferSec: this._learnedPrebufferSec,
-                  resumePrebufferSec: this._learnedResumePrebufferSec
-                });
-              } catch {}
-              this.workletReady = true;
-              this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
-            } catch (wkErr) {
-              this.workletReady = false;
-              this.playerWorkletNode = null;
-              this.sendDiag('audio_player_mode', { mode: 'fallback_buffer_source', err: wkErr?.message || String(wkErr) });
-            }
-          }
+              })()
+            : audioResumes;
 
-          // Get microphone stream (prefer 16kHz mono; fallback to standard audio constraints)
-          let stream;
-          try {
+          const micTask = (async () => {
             try {
-              stream = await navigator.mediaDevices.getUserMedia({
-                audio: {
-                  channelCount: 1,
-                  sampleRate: 16000,
-                  echoCancellation: true,
-                  noiseSuppression: true,
-                  autoGainControl: true
-                }
-              });
-            } catch {
-              stream = await navigator.mediaDevices.getUserMedia({
-                audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
-              });
+              try {
+                return await navigator.mediaDevices.getUserMedia({
+                  audio: {
+                    channelCount: 1,
+                    sampleRate: 16000,
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true
+                  }
+                });
+              } catch {
+                return await navigator.mediaDevices.getUserMedia({
+                  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+                });
+              }
+            } catch (e) {
+              console.warn('[Meera Live] Mic not accessible, using silent link:', e);
+              return this.inputAudioCtx.createMediaStreamDestination().stream;
             }
-          } catch (e) {
-            console.warn('[Meera Live] Mic not accessible, using silent link:', e);
-            stream = this.inputAudioCtx.createMediaStreamDestination().stream;
-          }
+          })();
+
+          const [, stream] = await Promise.all([workletTask, micTask]);
 
           if (!this.isActivated || !this.inputAudioCtx || !this.outputAudioCtx) {
             stream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
