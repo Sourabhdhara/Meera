@@ -44,5 +44,15 @@ for (const scriptName of ["popup.ps1", "pointer_hud.ps1"]) {
   }
 }
 
+// Copy Python offline/RAG workers to dist
+for (const pyName of ["local_rag_worker.py", "offline_audio_worker.py"]) {
+  const src = path.resolve("server", pyName);
+  const dest = path.join(distDir, pyName);
+  if (fs.existsSync(src)) {
+    fs.copyFileSync(src, dest);
+    console.log(`[Build] Copied ${pyName} to dist/${pyName}.`);
+  }
+}
+
 console.log("[Build] Frontend assets are ready in dist/assets.");
 

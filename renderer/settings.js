@@ -578,6 +578,106 @@ document.querySelector('#close').addEventListener('click', () => {
   stopLogAutoRefresh();
   window.close();
 });
+
+async function refreshOfflineAndRagStatus() {
+  const modeEl = document.querySelector('#offline-mode-select');
+  const modelEl = document.querySelector('#offline-ollama-model');
+  const offStatusEl = document.querySelector('#offline-ai-status');
+  const ragStatusEl = document.querySelector('#rag-index-status');
+  try {
+    const off = await request('/api/offline/status');
+    if (modeEl && off.settings?.offlineMode) modeEl.value = off.settings.offlineMode;
+    if (modelEl && !modelEl.value) modelEl.value = off.settings?.ollamaModel || off.ollama?.activeModel || '';
+    if (offStatusEl) {
+      const ollamaTxt = !off.ollama?.installed
+        ? 'Ollama: not installed'
+        : (off.ollama.models?.length
+          ? `Ollama: ready (${off.ollama.models.join(', ')})`
+          : (off.ollama.pullState?.running ? `Ollama pulling ${off.ollama.pullState.model}: ${off.ollama.pullState.status}` : 'Ollama: running (no models pulled yet)'));
+      const sttTxt = off.stt?.whisperBackend !== 'none'
+        ? `STT: ${off.stt.whisperBackend}`
+        : (off.stt?.installState?.running ? `STT: installing faster-whisper...` : 'STT: Windows SAPI (install Whisper optional)');
+      offStatusEl.textContent = `${ollamaTxt} | ${sttTxt} | TTS: Windows Zira 24kHz`;
+    }
+  } catch {
+    if (offStatusEl) offStatusEl.textContent = 'Could not check Offline AI status.';
+  }
+  try {
+    const rag = await request('/api/rag/status');
+    if (ragStatusEl) {
+      ragStatusEl.textContent = rag.ok
+        ? `FTS5 Index: ${rag.docs_count} docs (${rag.chunks_count} chunks) indexed.`
+        : `FTS5 Index error: ${rag.error || 'unavailable'}`;
+    }
+  } catch {
+    if (ragStatusEl) ragStatusEl.textContent = 'Could not check FTS5 index.';
+  }
+}
+
+document.querySelector('#btn-offline-save')?.addEventListener('click', async () => {
+  const modeEl = document.querySelector('#offline-mode-select');
+  const modelEl = document.querySelector('#offline-ollama-model');
+  try {
+    await request('/api/offline/config', post({
+      offlineMode: modeEl?.value || 'auto',
+      ollamaModel: (modelEl?.value || '').trim()
+    }));
+    showFeedback('Offline AI configuration saved.');
+    await refreshOfflineAndRagStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not save offline configuration.', true);
+  }
+});
+
+document.querySelector('#btn-offline-pull')?.addEventListener('click', async () => {
+  const modelEl = document.querySelector('#offline-ollama-model');
+  const model = (modelEl?.value || '').trim() || 'qwen2.5:1.5b';
+  try {
+    const res = await request('/api/offline/pull-ollama', post({ model }));
+    showFeedback(res.message || `Pulling ${model}...`);
+    await refreshOfflineAndRagStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Failed starting Ollama pull.', true);
+  }
+});
+
+document.querySelector('#btn-offline-whisper')?.addEventListener('click', async () => {
+  try {
+    const res = await request('/api/offline/install-whisper', post({}));
+    showFeedback(res.message || 'Installing faster-whisper...');
+    await refreshOfflineAndRagStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Failed installing faster-whisper.', true);
+  }
+});
+
+document.querySelector('#btn-rag-index')?.addEventListener('click', async () => {
+  const btn = document.querySelector('#btn-rag-index');
+  const inp = document.querySelector('#rag-folders-input');
+  const folders = (inp?.value || '').split(',').map((s) => s.trim()).filter(Boolean);
+  if (btn) btn.disabled = true;
+  try {
+    const res = await request('/api/rag/index', post({ folders: folders.length ? folders : undefined }));
+    showFeedback(`Indexed ${res.files_indexed} files (${res.chunks_indexed} chunks); ${res.files_skipped_unchanged} unchanged.`);
+    await refreshOfflineAndRagStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Folder indexing failed.', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+document.querySelector('#btn-rag-clear')?.addEventListener('click', async () => {
+  try {
+    await request('/api/rag/index', { method: 'DELETE' });
+    showFeedback('Local FTS5 index cleared.');
+    await refreshOfflineAndRagStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Failed clearing FTS5 index.', true);
+  }
+});
+
 void loadSettings();
 void refreshKeySummary();
 void refreshExtLlmStatus();
+void refreshOfflineAndRagStatus();

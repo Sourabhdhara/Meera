@@ -10,7 +10,24 @@ import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
 import { redactSecrets, sanitizeToolOutput } from "./safety";
 import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
-import { InputEngine, UIAutomationEngine, ScreenEngine } from "./desktop/index";
+import { InputEngine, UIAutomationEngine, ScreenEngine, executeDesktopTool as execNativeTool } from "./desktop/index";
+import {
+  getLocalRagStatus,
+  indexLocalFolders,
+  localDeepResearch,
+  clearLocalRagIndex
+} from "./local_rag";
+import {
+  setCachedOfflineSettings,
+  getCachedOfflineSettings,
+  getOfflineStackStatus,
+  startOllamaModelPull,
+  startWhisperInstall,
+  callOllamaText,
+  runOllamaOfflineTurn,
+  transcribeOfflinePcm16k,
+  synthesizeOfflineTtsPcm24k
+} from "./offline_ai";
 import {
   setCachedExtLlmConfig,
   getCachedExtLlmConfig,
@@ -902,6 +919,11 @@ async function startServer() {
       apiKey: initialSettings?.extLlmApiKey,
       model: initialSettings?.extLlmModel
     });
+    setCachedOfflineSettings({
+      offlineMode: initialSettings?.offlineMode || "auto",
+      ollamaModel: initialSettings?.offlineOllamaModel || "",
+      whisperModel: initialSettings?.offlineWhisperModel || "base"
+    });
   } catch { }
   let activeBoardStepIndex = studyBoardSteps.length - 1;
   const clampBoardIndex = () => {
@@ -1429,6 +1451,15 @@ async function startServer() {
           new Promise<never>((_, rej) => setTimeout(() => rej(new Error("Board planner timeout")), 6500))
         ]);
         raw = typeof res?.text === "function" ? res.text() : String(res?.text || "");
+      }
+      if (!raw && getCachedOfflineSettings().offlineMode !== "off") {
+        const localPlan = await callOllamaText({
+          system: "Return strict JSON ONLY matching {\"title\":\"...\",\"elements\":[...],\"caption\":\"...\"}.",
+          prompt,
+          temperature: 0.2,
+          timeoutMs: 12000
+        }).catch(() => null);
+        if (localPlan) raw = localPlan;
       }
       raw = raw || "{}";
       const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
@@ -1965,6 +1996,96 @@ async function startServer() {
       res.json({ ok: true, provider: "none", hasKey: false, model: "" });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || "Failed to remove external LLM config." });
+    }
+  });
+
+  app.get("/api/offline/status", async (_req, res) => {
+    try {
+      const status = await getOfflineStackStatus();
+      res.json({ ok: true, ...status });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed checking offline stack." });
+    }
+  });
+
+  app.post("/api/offline/config", async (req, res) => {
+    try {
+      const offlineMode = req.body?.offlineMode === "force" || req.body?.offlineMode === "off" ? req.body.offlineMode : "auto";
+      const ollamaModel = typeof req.body?.ollamaModel === "string" ? req.body.ollamaModel.trim() : "";
+      const whisperModel = typeof req.body?.whisperModel === "string" && req.body.whisperModel.trim() ? req.body.whisperModel.trim() : "base";
+      setCachedOfflineSettings({ offlineMode, ollamaModel, whisperModel });
+      await dbSetSettingsPatch({ offlineMode, offlineOllamaModel: ollamaModel, offlineWhisperModel: whisperModel });
+      logCommand(`OFFLINE_CONFIG_SAVED (mode=${offlineMode}, ollama=${ollamaModel || "auto"}, whisper=${whisperModel})`);
+      res.json({ ok: true, settings: getCachedOfflineSettings() });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed saving offline settings." });
+    }
+  });
+
+  app.post("/api/offline/pull-ollama", async (req, res) => {
+    try {
+      const model = typeof req.body?.model === "string" ? req.body.model.trim() : "qwen2.5:1.5b";
+      const r = startOllamaModelPull(model);
+      logCommand(`OFFLINE_OLLAMA_PULL (${model}): started=${r.started}`);
+      res.json({ ok: r.started, ...r });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed pulling Ollama model." });
+    }
+  });
+
+  app.post("/api/offline/install-whisper", async (_req, res) => {
+    try {
+      const r = startWhisperInstall();
+      logCommand(`OFFLINE_WHISPER_INSTALL: started=${r.started}`);
+      res.json({ ok: r.started, ...r });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed installing faster-whisper." });
+    }
+  });
+
+  app.get("/api/rag/status", async (_req, res) => {
+    try {
+      res.json(await getLocalRagStatus());
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed checking RAG status." });
+    }
+  });
+
+  app.post("/api/rag/index", async (req, res) => {
+    try {
+      const folders = Array.isArray(req.body?.folders) ? req.body.folders : undefined;
+      const maxFiles = typeof req.body?.maxFiles === "number" ? req.body.maxFiles : 150;
+      const r = await indexLocalFolders(folders, maxFiles);
+      logCommand(`LOCAL_RAG_INDEX indexed=${r.files_indexed} chunks=${r.chunks_indexed} skipped=${r.files_skipped_unchanged}`);
+      res.json(r);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed indexing local folders." });
+    }
+  });
+
+  app.post("/api/rag/search", async (req, res) => {
+    try {
+      const query = String(req.body?.query || "").trim();
+      const folderPath = typeof req.body?.folderPath === "string" ? req.body.folderPath : undefined;
+      const topK = typeof req.body?.topK === "number" ? req.body.topK : 6;
+      const r = await localDeepResearch(query, {
+        folderPath,
+        topK,
+        autoIndexIfEmpty: true,
+        synthesize: async (prompt) => callOllamaText({ prompt, timeoutMs: 20000 }).catch(() => null)
+      });
+      res.json(r);
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Local RAG search failed." });
+    }
+  });
+
+  app.delete("/api/rag/index", async (req, res) => {
+    try {
+      const folder = typeof req.body?.folderPath === "string" ? req.body.folderPath : undefined;
+      res.json(await clearLocalRagIndex(folder));
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || "Failed clearing RAG index." });
     }
   });
 
@@ -2509,7 +2630,7 @@ async function startServer() {
       keyMultiplexer.releaseHold("brain2:qwen");
     });
 
-    if (!apiKey) {
+    if (!apiKey && getCachedOfflineSettings().offlineMode === "off") {
       console.error("No Gemini API key configured.");
       clientWs.send(JSON.stringify({
         type: "error",
@@ -3715,10 +3836,18 @@ async function startServer() {
       let activeSession: any = null;
       let isClientClosed = false;
       let isReconnecting = false;
+      let isOfflineVoiceMode = false;
+      let offlineOnlineProbeTimer: NodeJS.Timeout | null = null;
+      let offlineSpeechTimer: NodeJS.Timeout | null = null;
+      let offlinePcmChunks: Int16Array[] = [];
+      let offlinePcmSamples = 0;
+      let offlineProcessingTurn = false;
+      let offlineTtsAborted = false;
+      const offlineChatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
       let reconnectionAttempts = 0;
       let reconnectTimer: NodeJS.Timeout | null = null;
       let activeGoAwayTimer: NodeJS.Timeout | null = null;
-      const MAX_RECONNECT_ATTEMPTS = 5;
+      const MAX_RECONNECT_ATTEMPTS = 3;
       const pendingAudioQueue: { data: string; rate: number }[] = [];
       let resumptionHandle: string | undefined = undefined;
       const SUPPORTED_MEERA_VOICES = new Set(["Leda", "Achernar", "Sulafat", "Despina", "Vindemiatrix", "Zephyr", "Kore", "Aoede"]);
@@ -3754,11 +3883,172 @@ async function startServer() {
         return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? Math.round(parsed) : fallback;
       };
 
-      const scheduleReconnect = (baseDelayMs: number, fastSwitch = false) => {
+      const streamOfflineTtsToClient = async (replyText: string) => {
         if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
+        offlineTtsAborted = false;
+        isModelSpeaking = true;
+        try {
+          clientWs.send(JSON.stringify({ type: "transcription", role: "meera", text: replyText }));
+          const pcm24k = await synthesizeOfflineTtsPcm24k(replyText);
+          if (pcm24k && pcm24k.length > 0 && !isClientClosed && !offlineTtsAborted && clientWs.readyState === WebSocket.OPEN) {
+            const CHUNK_BYTES = 6144; // ~128ms @ 24kHz Int16
+            for (let off = 0; off < pcm24k.length; off += CHUNK_BYTES) {
+              if (isClientClosed || offlineTtsAborted || clientWs.readyState !== WebSocket.OPEN) break;
+              const slice = pcm24k.subarray(off, Math.min(pcm24k.length, off + CHUNK_BYTES));
+              clientWs.send(JSON.stringify({
+                type: "audio",
+                audio: slice.toString("base64"),
+                sampleRate: 24000
+              }));
+            }
+          }
+        } catch (ttsErr: any) {
+          console.warn("[Offline TTS] Error:", ttsErr?.message || ttsErr);
+        } finally {
+          isModelSpeaking = false;
+          if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+            clientWs.send(JSON.stringify({ type: offlineTtsAborted ? "interrupted" : "turnComplete" }));
+          }
+        }
+      };
+
+      const executeOfflineTool = async (name: string, args: Record<string, any>) => {
+        logCommand(`OFFLINE_TOOL ${name} ${JSON.stringify(args || {})}`);
+        if (name === "recallMemory") {
+          const hits = await searchMemoriesAndEpisodes(String(args?.query || ""), "", { topK: 5 });
+          return { ok: true, result: hits };
+        }
+        if (name === "saveCustomMemory") {
+          await addMemory(String(args?.category || "preference") as any, String(args?.text || ""), "");
+          return { ok: true, result: "Saved to memory." };
+        }
+        return execNativeTool(name, args || {});
+      };
+
+      const handleOfflineUtteranceEnd = async () => {
+        if (!isOfflineVoiceMode || isClientClosed || offlineProcessingTurn || offlinePcmSamples < 5200) {
+          offlinePcmChunks = [];
+          offlinePcmSamples = 0;
+          return;
+        }
+        const total = offlinePcmSamples;
+        const merged = new Int16Array(total);
+        let offset = 0;
+        for (const c of offlinePcmChunks) {
+          merged.set(c, offset);
+          offset += c.length;
+        }
+        offlinePcmChunks = [];
+        offlinePcmSamples = 0;
+        offlineProcessingTurn = true;
+        try {
+          // Local Voice ID check before spending local Ollama compute
+          if (voiceIdManager.isActive()) {
+            const floatSamples = new Float32Array(merged.length);
+            for (let i = 0; i < merged.length; i++) floatSamples[i] = merged[i] / 32768.0;
+            const vMatch = await voiceIdManager.identifySpeaker(floatSamples);
+            if (vMatch.kind === "relation" && !voiceIdManager.isGuestAllowedForMatch(vMatch)) {
+              logLiveTrace("OFFLINE_VOICE_ID_SKIP", { speaker: vMatch.name, score: vMatch.score });
+              return;
+            }
+          }
+          const stt = await transcribeOfflinePcm16k(merged);
+          if (!stt.ok || !stt.text.trim()) return;
+          const userText = stt.text.trim();
+          logLiveTrace("OFFLINE_STT", { session: sessionEpisodeId, engine: stt.engine, text: userText.slice(0, 140) });
+          clientWs.send(JSON.stringify({ type: "transcription", role: "user", text: userText }));
+          dialogueHistory.push({ role: "user", text: userText });
+          dbInsertUserTranscript(sessionEpisodeId, userText).catch(() => { });
+
+          if (/^(?:online\s*(?:check|karo|mode)|gemini\s*(?:connect|try))/i.test(userText) && apiKey) {
+            setCachedOfflineSettings({ offlineMode: "auto" });
+            isOfflineVoiceMode = false;
+            if (offlineOnlineProbeTimer) { clearInterval(offlineOnlineProbeTimer); offlineOnlineProbeTimer = null; }
+            await streamOfflineTtsToClient("Theek hai boss, online Gemini se dubara connect kar rahi hoon.");
+            reconnectionAttempts = 0;
+            void connectGeminiLive(true);
+            return;
+          }
+
+          const systemPrompt =
+            "You are Meera, a warm Hinglish desktop companion created by Sourabh Dhara, currently running in 100% OFFLINE mode (Ollama + local FTS5 RAG + Windows tools). " +
+            "Speak casually in 1-2 short warm sentences using 'tum'. Never invent facts or claim web access while offline; use tools whenever Sourabh asks about local files, apps, time, or PC control.";
+          const llmRes = await runOllamaOfflineTurn({
+            userText,
+            history: offlineChatHistory,
+            systemPrompt,
+            executeTool: executeOfflineTool
+          });
+          offlineChatHistory.push({ role: "user", content: userText });
+          offlineChatHistory.push({ role: "assistant", content: llmRes.reply });
+          if (offlineChatHistory.length > 16) offlineChatHistory.splice(0, 4);
+
+          dialogueHistory.push({ role: "model", text: llmRes.reply });
+          dbInsertMeeraTranscript(sessionEpisodeId, llmRes.reply).catch(() => { });
+          logLiveTrace("OFFLINE_REPLY", { session: sessionEpisodeId, model: llmRes.model || "none", tools: llmRes.toolsUsed, text: llmRes.reply.slice(0, 120) });
+          await streamOfflineTtsToClient(llmRes.reply);
+        } finally {
+          offlineProcessingTurn = false;
+        }
+      };
+
+      const enterOfflineVoiceMode = async (reason: string) => {
+        if (isClientClosed || isOfflineVoiceMode) return;
+        isOfflineVoiceMode = true;
+        isReconnecting = false;
+        isReconnectingGlobal = false;
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        logLiveTrace("OFFLINE_MODE_ACTIVE", { session: sessionEpisodeId, reason });
+        const stack = await getOfflineStackStatus().catch(() => null);
+        const llmDesc = stack?.ollama?.activeModel ? `Ollama (${stack.ollama.activeModel})` : "Local Windows fallback";
+        const sttDesc = stack?.stt?.whisperBackend !== "none" ? stack?.stt?.whisperBackend : "Windows Speech";
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({
+            type: "status",
+            status: "offline_active",
+            message: `Offline AI active (${llmDesc} · ${sttDesc} · Windows TTS)`
+          }));
+        }
+        const announce = !stack?.ollama?.running || !stack?.ollama?.activeModel
+          ? "Boss, internet band hai — maine Offline Mode chalu kar diya hai. Offline replies ke liye Settings me Ollama ka ek chhota model pull kar do."
+          : `Boss, main offline mode me aa gayi hoon (${stack.ollama.activeModel} ke saath). Abhi bina internet ke bhi baat aur local files check kar sakti hoon.`;
+        void streamOfflineTtsToClient(announce);
+
+        if (getCachedOfflineSettings().offlineMode === "auto" && apiKey && !offlineOnlineProbeTimer) {
+          offlineOnlineProbeTimer = setInterval(async () => {
+            if (isClientClosed || !isOfflineVoiceMode || getCachedOfflineSettings().offlineMode !== "auto" || offlineProcessingTurn || isModelSpeaking) {
+              return;
+            }
+            try {
+              const probe = await fetch("https://generativelanguage.googleapis.com", { method: "HEAD", signal: AbortSignal.timeout(2500) });
+              if (probe) {
+                clearInterval(offlineOnlineProbeTimer!);
+                offlineOnlineProbeTimer = null;
+                isOfflineVoiceMode = false;
+                reconnectionAttempts = 0;
+                logLiveTrace("ONLINE_RECOVERED", { session: sessionEpisodeId });
+                void connectGeminiLive(true);
+              }
+            } catch { }
+          }, 20000);
+        }
+      };
+
+      const scheduleReconnect = (baseDelayMs: number, fastSwitch = false) => {
+        if (isClientClosed || isOfflineVoiceMode || clientWs.readyState !== WebSocket.OPEN) return;
         if (reconnectTimer) clearTimeout(reconnectTimer);
 
+        if (getCachedOfflineSettings().offlineMode === "force") {
+          void enterOfflineVoiceMode("forced_offline");
+          return;
+        }
+
         if (reconnectionAttempts >= MAX_RECONNECT_ATTEMPTS) {
+          if (getCachedOfflineSettings().offlineMode !== "off") {
+            console.warn(`[Gemini Live] Network/upstream unreachable after ${MAX_RECONNECT_ATTEMPTS} retries — activating Offline AI (Ollama + STT/TTS).`);
+            void enterOfflineVoiceMode("network_fallback");
+            return;
+          }
           console.warn(`[Gemini Live] Reached max reconnection attempts (${MAX_RECONNECT_ATTEMPTS}). User appears offline.`);
           isReconnecting = false;
           isReconnectingGlobal = false;
@@ -6213,7 +6503,11 @@ async function startServer() {
         }
       };
 
-      await connectGeminiLive(false);
+      if (getCachedOfflineSettings().offlineMode === "force" || !apiKey) {
+        await enterOfflineVoiceMode(!apiKey ? "no_gemini_key" : "forced_offline");
+      } else {
+        await connectGeminiLive(false);
+      }
 
       // -----------------------------------------------------------------------
       // ObserverDaemon: Zero-Token Local Heuristic Watcher
@@ -6332,11 +6626,40 @@ async function startServer() {
       clientWs.on("message", (rawMsg) => {
         try {
           const msg = JSON.parse(rawMsg.toString());
+          if (msg.type === "bargeIn") {
+            offlineTtsAborted = true;
+            return;
+          }
           if (msg.audio) {
             const nowMs = Date.now();
             const inputRate = resolveAudioRate(msg.sampleRate, 16000);
             const isSpeech = msg.speech === true;
             const isSilence = msg.speech === false;
+
+            if (isOfflineVoiceMode) {
+              if (isSpeech) {
+                lastUserSpeechAt = nowMs;
+                lastUserActivity = nowMs;
+                if (isModelSpeaking) {
+                  offlineTtsAborted = true;
+                  return;
+                }
+                const floatSamples = pcm16Base64ToFloat32(msg.audio, inputRate);
+                const i16 = new Int16Array(floatSamples.length);
+                for (let k = 0; k < floatSamples.length; k++) {
+                  i16[k] = Math.max(-32768, Math.min(32767, Math.round(floatSamples[k] * 32767)));
+                }
+                if (offlinePcmSamples < 16000 * 14) {
+                  offlinePcmChunks.push(i16);
+                  offlinePcmSamples += i16.length;
+                }
+                if (offlineSpeechTimer) clearTimeout(offlineSpeechTimer);
+                offlineSpeechTimer = setTimeout(() => { void handleOfflineUtteranceEnd(); }, 680);
+              } else if (isSilence && offlinePcmSamples >= 5200 && !offlineSpeechTimer) {
+                offlineSpeechTimer = setTimeout(() => { void handleOfflineUtteranceEnd(); }, 450);
+              }
+              return;
+            }
 
             // ALWAYS forward audio immediately with ZERO delay — never cut or stall the mic stream!
             forwardMicChunk(msg.audio, inputRate);
@@ -6487,6 +6810,15 @@ async function startServer() {
           clearTimeout(voiceGate.silenceTimer);
           voiceGate.silenceTimer = null;
         }
+        if (offlineSpeechTimer) {
+          clearTimeout(offlineSpeechTimer);
+          offlineSpeechTimer = null;
+        }
+        if (offlineOnlineProbeTimer) {
+          clearInterval(offlineOnlineProbeTimer);
+          offlineOnlineProbeTimer = null;
+        }
+        offlineTtsAborted = true;
         console.log("Client disconnected, closing Gemini session");
         isClientClosed = true;
         activeVoiceDeliverers.delete(registeredVoiceDeliver);

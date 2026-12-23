@@ -305,6 +305,9 @@ class MeeraLiveClient {
                   bargeInPreToSend = this._bargeInPreFrames;
                   this._bargeInPreFrames = [];
                   this.setOutputDucking(true);
+                  if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+                    try { this.ws.send(JSON.stringify({ type: 'bargeIn' })); } catch {}
+                  }
                 } else {
                   // Only cache preceding above-threshold frame so speaker residual echo never leaks into Gemini
                   this._bargeInPreFrames.push(new Float32Array(inputData));
@@ -433,6 +436,21 @@ class MeeraLiveClient {
               this.serverTurnActive = false;
               this._lastAudioChunkAt = 0;
               this.setState('connecting');
+            } else if (msg.status === 'offline_active') {
+              this.serverTurnActive = false;
+              this._lastAudioChunkAt = 0;
+              this.echoGraceUntil = 0;
+              if (this._offlineRetryTimer) {
+                clearTimeout(this._offlineRetryTimer);
+                this._offlineRetryTimer = null;
+              }
+              if (this._preConnectAudioQueue.length > 0) {
+                const buffered = this._preConnectAudioQueue.splice(0);
+                for (const item of buffered) {
+                  this.sendPcmFrame(item.samples, item.isSpeech);
+                }
+              }
+              this.setState('listening');
             } else if (msg.status === 'offline') {
               this.serverTurnActive = false;
               this._lastAudioChunkAt = 0;

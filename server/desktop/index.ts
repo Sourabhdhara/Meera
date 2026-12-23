@@ -44,7 +44,9 @@ import {
   SearchFilesTool,
   RecycleFileTool,
   WriteToNotepadTool,
-  ReadDocumentTool
+  ReadDocumentTool,
+  IndexLocalFolderTool,
+  LocalDeepResearchTool
 } from "./tools/tools_files";
 
 import {
@@ -138,6 +140,8 @@ const toolsList: BaseTool[] = [
   new RecycleFileTool(),
   new WriteToNotepadTool(),
   new ReadDocumentTool(),
+  new IndexLocalFolderTool(),
+  new LocalDeepResearchTool(),
 
   new ListWindowsTool(),
   new FocusWindowTool(),

@@ -2,6 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { BaseTool } from "../base";
+import { indexLocalFolders, localDeepResearch } from "../../local_rag";
+import { callOllamaText } from "../../offline_ai";
+import { callExtLlmText, isExtLlmConfigured } from "../../ext_llm";
 
 export class ReadFileTool extends BaseTool {
   name = "read_file";
@@ -159,6 +162,53 @@ export class ReadDocumentTool extends BaseTool {
 
     if (!docRes.ok) this.fail(docRes.error || "Document reading failed.");
     return { result: docRes.text, format: docRes.format, pages: docRes.pages };
+  }
+}
+
+export class IndexLocalFolderTool extends BaseTool {
+  name = "index_local_folder";
+  description = "Indexes local folders (PDF, DOCX, PPTX, TXT, MD, code, CSV, JSON) incrementally into a SQLite FTS5 BM25 database for fast offline/local Deep-Research RAG.";
+
+  async run(args?: { folder_path?: string; max_files?: number }) {
+    const folders = args?.folder_path ? [args.folder_path] : ["~/Documents", "~/Desktop", "~/Downloads"];
+    const res = await indexLocalFolders(folders, args?.max_files || 150);
+    if (!res.ok) this.fail(res.errors[0] || "Local folder indexing failed.");
+    return {
+      result: `Indexed ${res.files_indexed} updated file(s) (${res.chunks_indexed} chunks); ${res.files_skipped_unchanged} unchanged skipped across ${res.folders_scanned.join(", ")}.`,
+      ...res
+    };
+  }
+}
+
+export class LocalDeepResearchTool extends BaseTool {
+  name = "local_deep_research";
+  description = "Performs multi-hop SQLite FTS5 BM25 deep research over indexed local documents (Desktop, Documents, Downloads, or a given folder) and returns ranked excerpts with exact file citations — works 100% offline.";
+
+  async run(args: { query: string; folder_path?: string; top_k?: number }) {
+    if (!args?.query || !String(args.query).trim()) {
+      this.fail("query is required for local_deep_research.");
+    }
+    const res = await localDeepResearch(args.query, {
+      folderPath: args.folder_path,
+      topK: args.top_k || 6,
+      autoIndexIfEmpty: true,
+      synthesize: async (prompt) => {
+        if (isExtLlmConfigured()) {
+          const g = await callExtLlmText({ prompt, timeoutMs: 12000 }).catch(() => null);
+          if (g) return g;
+        }
+        return callOllamaText({ prompt, timeoutMs: 25000 }).catch(() => null);
+      }
+    });
+    if (!res.ok) this.fail(res.error || "Local deep research failed.");
+    return {
+      result: res.answer
+        ? res.answer
+        : (res.passages.length > 0
+            ? res.passages.map((p, i) => `[${i + 1}] ${p.file} (${p.path}): ${p.snippet}`).join("\n")
+            : `No matching local documents found for '${args.query}' (indexed docs: ${res.indexed_docs_total}).`),
+      ...res
+    };
   }
 }
 

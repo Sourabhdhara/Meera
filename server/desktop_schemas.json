@@ -1051,5 +1051,46 @@
         }
       }
     }
+  },
+  {
+    "name": "index_local_folder",
+    "description": "Indexes local folders (Desktop, Documents, Downloads, or folder_path) incrementally into SQLite FTS5 for offline Deep-Research RAG.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "folder_path": {
+          "type": "STRING",
+          "description": "Folder to index (e.g. '~/Documents', '~/Desktop', or an absolute path). Defaults to Desktop, Documents, and Downloads."
+        },
+        "max_files": {
+          "type": "INTEGER",
+          "description": "Maximum files to scan per folder (default 150)."
+        }
+      }
+    }
+  },
+  {
+    "name": "local_deep_research",
+    "description": "Searches indexed local PDFs, DOCX, PPTX, notes, and code files using multi-hop SQLite FTS5 BM25 ranking with file citations — works 100% offline.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "query": {
+          "type": "STRING",
+          "description": "Topic, keywords, or question to research across local documents."
+        },
+        "folder_path": {
+          "type": "STRING",
+          "description": "Optional specific folder path to filter or auto-index first."
+        },
+        "top_k": {
+          "type": "INTEGER",
+          "description": "Number of matching document passages to retrieve (default 6)."
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
   }
 ]

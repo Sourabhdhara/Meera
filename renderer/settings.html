@@ -76,6 +76,35 @@
           </div>
           <small id="ext-llm-status">Checking optional LLM status…</small>
         </div>
+        <div class="vault-card" id="offline-ai-card">
+          <div class="vault-head">
+            <div>
+              <strong>Offline AI &amp; Local Doc RAG (Ollama · Whisper · FTS5)</strong>
+              <small>Works 100% without internet: Ollama local LLM + Whisper/Windows STT + Windows Voice TTS + SQLite FTS5 local document search.</small>
+            </div>
+          </div>
+          <label class="vault-label" for="offline-mode-select">Offline Fallback Mode</label>
+          <select id="offline-mode-select" class="field">
+            <option value="auto">Auto Fallback (switch to Ollama+STT/TTS if net/Gemini drops)</option>
+            <option value="force">Force 100% Offline Mode</option>
+            <option value="off">Off (Online Gemini only)</option>
+          </select>
+          <label class="vault-label" for="offline-ollama-model">Ollama Local Model (e.g. qwen2.5:1.5b, llama3.2:3b)</label>
+          <input id="offline-ollama-model" class="field" type="text" placeholder="qwen2.5:1.5b">
+          <div class="vault-actions">
+            <button type="button" class="action" id="btn-offline-save">Save Mode</button>
+            <button type="button" class="action vault-secondary" id="btn-offline-pull">Pull Ollama Model</button>
+            <button type="button" class="action vault-secondary" id="btn-offline-whisper">Install Whisper</button>
+          </div>
+          <small id="offline-ai-status">Checking Ollama &amp; Whisper status…</small>
+          <label class="vault-label" for="rag-folders-input">Local Deep-Research Folders (comma-separated)</label>
+          <input id="rag-folders-input" class="field" type="text" placeholder="~/Documents, ~/Desktop, ~/Downloads">
+          <div class="vault-actions">
+            <button type="button" class="action" id="btn-rag-index">Index Folders (FTS5)</button>
+            <button type="button" class="action vault-secondary" id="btn-rag-clear">Clear Index</button>
+          </div>
+          <small id="rag-index-status">Checking FTS5 index…</small>
+        </div>
         <h2>Voice &amp; appearance</h2>
         <div class="row">
           <div class="field-group">
