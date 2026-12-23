@@ -344,6 +344,7 @@ class VoiceIdManager {
     previousNonOwner: [],
     previousAny: []
   };
+  private recentUtterances: Array<{ audio: Float32Array; wasOwner: boolean; at: number }> = [];
 
   constructor() {
     this.loadStore();
@@ -456,13 +457,147 @@ class VoiceIdManager {
   finalizeUtteranceClip(wasOwner: boolean): Float32Array {
     const merged = concatFloat32(this.lastSpeakerClips.current);
     if (merged.length >= SAMPLE_RATE * 0.6) {
-      this.lastSpeakerClips.previousAny = [merged.slice(Math.max(0, merged.length - MAX_CLIP_SAMPLES))];
+      const trimmed = merged.slice(Math.max(0, merged.length - MAX_CLIP_SAMPLES));
+      this.lastSpeakerClips.previousAny = [trimmed];
       if (!wasOwner) {
-        this.lastSpeakerClips.previousNonOwner = [merged.slice(Math.max(0, merged.length - MAX_CLIP_SAMPLES))];
+        this.lastSpeakerClips.previousNonOwner = [trimmed];
       }
+      this.recentUtterances.push({ audio: trimmed, wasOwner, at: Date.now() });
+      const cutoff = Date.now() - 90_000;
+      this.recentUtterances = this.recentUtterances
+        .filter((u) => u.at >= cutoff)
+        .slice(-10);
     }
     this.lastSpeakerClips.current = [];
     return merged;
+  }
+
+  /**
+   * Returns a candidate embedding for enrolling a relation while actively filtering out:
+   * - the owner's voice (so Sourabh's "ye meri Didi hai" never poisons Didi's voiceprint)
+   * - any other already-enrolled relation's voice (so Mummy's voice never mixes into Didi)
+   * Also checks sliding 1.2s windows inside long clips to extract only the pure new speaker.
+   */
+  async pickPureRelationEmbedding(
+    targetName: string,
+    preferredSource: "current_utterance" | "previous_speaker" = "previous_speaker"
+  ): Promise<{ ok: boolean; embedding?: number[]; error?: string; skippedVoices?: string[]; usedWindowFilter?: boolean }> {
+    const targetKey = normalizeSpeakerKey(targetName);
+    const cur = concatFloat32(this.lastSpeakerClips.current);
+    const candidates: Float32Array[] = [];
+
+    if (preferredSource === "previous_speaker") {
+      for (let i = this.recentUtterances.length - 1; i >= 0; i--) {
+        candidates.push(this.recentUtterances[i].audio);
+      }
+      if (estimateSpeechSeconds(cur) >= MIN_SPEECH_SECONDS) candidates.push(cur);
+    } else {
+      if (estimateSpeechSeconds(cur) >= MIN_SPEECH_SECONDS) candidates.push(cur);
+      for (let i = this.recentUtterances.length - 1; i >= 0; i--) {
+        candidates.push(this.recentUtterances[i].audio);
+      }
+    }
+
+    const skippedVoices = new Set<string>();
+    const isRejectedByKnownSpeakers = (emb: number[]): string | null => {
+      if (this.store.owner?.embedding?.length) {
+        const ownerScore = dotProduct(emb, this.store.owner.embedding);
+        if (ownerScore >= this.store.ownerThreshold) {
+          return this.store.owner.name || "Owner";
+        }
+      }
+      const existingTarget = this.store.relations[targetKey];
+      const targetScore = existingTarget?.embedding?.length ? dotProduct(emb, existingTarget.embedding) : -1;
+      for (const [k, rel] of Object.entries(this.store.relations)) {
+        if (k === targetKey || !rel?.embedding?.length) continue;
+        const sc = dotProduct(emb, rel.embedding);
+        if (sc >= this.store.relationThreshold && sc > targetScore + 0.05) {
+          return rel.name;
+        }
+      }
+      return null;
+    };
+
+    for (const clip of candidates) {
+      if (estimateSpeechSeconds(clip) < MIN_SPEECH_SECONDS) continue;
+
+      // Fast path: full clip is already pure (not owner, not another known relation)
+      const fullEmb = await this.embed(clip);
+      const rejectWhole = isRejectedByKnownSpeakers(fullEmb);
+      if (!rejectWhole) {
+        return { ok: true, embedding: fullEmb, skippedVoices: Array.from(skippedVoices), usedWindowFilter: false };
+      }
+
+      // If clip is long (>= 2.0s), try sliding 1.2s windows to isolate only the new person's segment
+      if (clip.length >= SAMPLE_RATE * 2.0) {
+        const winLen = Math.floor(SAMPLE_RATE * 1.2);
+        const hopLen = Math.floor(SAMPLE_RATE * 0.5);
+        const pureWindowEmbs: number[][] = [];
+        for (let off = 0; off + winLen <= clip.length; off += hopLen) {
+          const win = clip.subarray(off, off + winLen);
+          if (estimateSpeechSeconds(win) < MIN_SPEECH_SECONDS) continue;
+          const wEmb = await this.embed(win);
+          if (!isRejectedByKnownSpeakers(wEmb)) {
+            pureWindowEmbs.push(wEmb);
+          }
+        }
+        if (pureWindowEmbs.length > 0) {
+          const dim = pureWindowEmbs[0].length;
+          const mean = new Array<number>(dim).fill(0);
+          for (const e of pureWindowEmbs) {
+            for (let i = 0; i < dim; i++) mean[i] += e[i];
+          }
+          for (let i = 0; i < dim; i++) mean[i] /= pureWindowEmbs.length;
+          return { ok: true, embedding: l2Normalize(mean), skippedVoices: Array.from(skippedVoices), usedWindowFilter: true };
+        }
+      }
+
+      skippedVoices.add(rejectWhole);
+    }
+
+    if (skippedVoices.size > 0) {
+      return {
+        ok: false,
+        skippedVoices: Array.from(skippedVoices),
+        error: `Refused to mix voices: recent clip(s) matched already-known speaker(s) (${Array.from(skippedVoices).join(", ")}). Ask '${targetName}' to speak alone for 1-2 seconds, then try again.`
+      };
+    }
+    return { ok: false, error: "No recent clear voice clip (need >=1s speech). Ask the person to speak a short sentence first." };
+  }
+
+  /**
+   * Enrolls a relation using a pre-filtered pure embedding (anti-mix safe).
+   */
+  enrollRelationEmbedding(
+    emb: number[],
+    name: string,
+    relation = "family"
+  ): { ok: boolean; key?: string; samples?: number; error?: string } {
+    const cleanName = String(name || "").trim();
+    if (!cleanName) return { ok: false, error: "Speaker name/label is required." };
+    const key = normalizeSpeakerKey(cleanName);
+    const existing = this.store.relations[key];
+    if (existing && existing.embedding.length === emb.length) {
+      const n = existing.samples;
+      const blended = emb.map((v, i) => (existing.embedding[i] * n + v) / (n + 1));
+      this.store.relations[key] = {
+        name: cleanName,
+        relation: String(relation || existing.relation).trim() || "family",
+        samples: n + 1,
+        embedding: l2Normalize(blended),
+        updatedAt: new Date().toISOString()
+      };
+    } else {
+      this.store.relations[key] = {
+        name: cleanName,
+        relation: String(relation || "family").trim() || "family",
+        samples: 1,
+        embedding: l2Normalize(emb),
+        updatedAt: new Date().toISOString()
+      };
+    }
+    this.saveStore();
+    return { ok: true, key, samples: this.store.relations[key].samples };
   }
 
   getRecentClipForEnrollment(source: "current_utterance" | "previous_speaker" = "current_utterance"): Float32Array | null {
@@ -628,7 +763,25 @@ class VoiceIdManager {
         return { ok: false, error: `Clip too short (${speechSec.toFixed(2)}s speech). Please speak for at least 1-2 seconds.` };
       }
       const emb = await this.embed(audio16k);
+      // Anti-mix guard: once owner exists, never let a known relation or completely different voice overwrite owner.
       if (this.store.owner && this.store.owner.embedding.length === emb.length) {
+        const ownerScore = dotProduct(emb, this.store.owner.embedding);
+        for (const rel of Object.values(this.store.relations)) {
+          if (!rel?.embedding?.length) continue;
+          const relScore = dotProduct(emb, rel.embedding);
+          if (relScore >= this.store.relationThreshold && relScore > ownerScore + 0.05) {
+            return {
+              ok: false,
+              error: `Refused to update owner voice: clip matched '${rel.name}' (${relScore.toFixed(2)}) instead of '${this.store.owner.name}' (${ownerScore.toFixed(2)}).`
+            };
+          }
+        }
+        if (ownerScore < 0.20) {
+          return {
+            ok: false,
+            error: `Refused to update owner voice: clip did not match existing owner '${this.store.owner.name}' (score=${ownerScore.toFixed(2)}). Say 'forget owner' first to re-enroll a new owner.`
+          };
+        }
         const n = this.store.owner.samples;
         const blended = emb.map((v, i) => (this.store.owner!.embedding[i] * n + v) / (n + 1));
         this.store.owner = {

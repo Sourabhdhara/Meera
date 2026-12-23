@@ -5190,14 +5190,51 @@ async function startServer() {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "Voice ID model is not downloaded yet. Wait a moment or trigger download in Settings." });
                             return;
                           }
+                          if (role === "relation") {
+                            // Anti-mix smart enrollment: automatically skips Sourabh's voice & other known relations,
+                            // and checks 1.2s sliding windows if a clip contains mixed voices.
+                            const picked = await voiceIdManager.pickPureRelationEmbedding(name, source);
+                            if (!picked.ok || !picked.embedding) {
+                              logLiveTrace("VOICE_ID_ENROLL_REJECTED", {
+                                session: sessionEpisodeId,
+                                role,
+                                name,
+                                relation,
+                                skippedVoices: picked.skippedVoices || [],
+                                reason: picked.error || "no_pure_clip"
+                              });
+                              sendSafeToolResponse(session, fc.name, fc.id, {
+                                ok: false,
+                                skippedVoices: picked.skippedVoices,
+                                error: picked.error || "No pure voice clip found."
+                              });
+                              return;
+                            }
+                            const res = voiceIdManager.enrollRelationEmbedding(picked.embedding, name, relation);
+                            logLiveTrace("VOICE_ID_ENROLL", {
+                              session: sessionEpisodeId,
+                              role,
+                              name,
+                              relation,
+                              source,
+                              skippedVoices: picked.skippedVoices || [],
+                              windowFiltered: Boolean(picked.usedWindowFilter),
+                              ok: res.ok
+                            });
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              ...res,
+                              skippedVoices: picked.skippedVoices,
+                              windowFiltered: Boolean(picked.usedWindowFilter),
+                              status: voiceIdManager.getStatus()
+                            });
+                            return;
+                          }
                           const clip = voiceIdManager.getRecentClipForEnrollment(source);
                           if (!clip) {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "No recent clear voice clip (need >=1s speech). Ask the person to speak a short sentence first." });
                             return;
                           }
-                          const res = role === "relation"
-                            ? await voiceIdManager.enrollRelation(clip, name, relation)
-                            : await voiceIdManager.enrollOwner(clip, name || "Sourabh");
+                          const res = await voiceIdManager.enrollOwner(clip, name || "Sourabh");
                           logLiveTrace("VOICE_ID_ENROLL", { session: sessionEpisodeId, role, name, relation, source, ok: res.ok });
                           sendSafeToolResponse(session, fc.name, fc.id, { ...res, status: voiceIdManager.getStatus() });
                         } catch (err: any) {
