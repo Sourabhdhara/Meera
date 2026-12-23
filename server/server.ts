@@ -3594,10 +3594,12 @@ async function startServer() {
         "save_automation_script"
       ]);
       const buildLiveToolSets = () => {
+        const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
         const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => {
           const hint = SLOT3_PREFERRED_TOOLS.has(tool.name) ? "[Multi-step/code/debug: prefer run_slot3_engineer] " : "";
           return {
             ...tool,
+            ...nbFlag,
             description: truncateSchemaText(`${hint}${tool.description || ""}`, 150),
             parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
           };
@@ -3606,6 +3608,7 @@ async function startServer() {
         const extendedRawMcpTools = dynamicMcpTools.filter((t: any) => !isCoreLiveMcpTool(t));
         const baseGeminiMcpTools = coreRawMcpTools.map((tool: any) => ({
           name: tool.name,
+          ...nbFlag,
           description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 160),
           parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 80)
         }));
@@ -3613,6 +3616,7 @@ async function startServer() {
         const extendedMcpMetaTool = extendedRawMcpTools.length > 0
           ? {
               name: "invoke_extended_mcp_tool",
+              ...nbFlag,
               description: `Search or invoke ${extendedRawMcpTools.length} specialized MCP tools (${extendedServerNames.join(", ")}: rich Docs/Sheets formatting, Slides, Tasks, PR reviews, branch ops). Pass 'query' to discover names/params, or 'tool_name' + 'arguments_json' to execute.`,
               parameters: {
                 type: Type.OBJECT,
@@ -3778,7 +3782,10 @@ async function startServer() {
           try {
             const functionResponse: any = { name, response: { output }, id };
             if (useNonBlockingToolBehavior) {
-              if (options?.scheduling !== undefined) functionResponse.scheduling = options.scheduling;
+              // Default to WHEN_IDLE so slow tools never freeze or cut off Meera's voice mid-sentence;
+              // callers like stay_silent explicitly pass FunctionResponseScheduling.SILENT.
+              functionResponse.scheduling =
+                options?.scheduling !== undefined ? options.scheduling : FunctionResponseScheduling.WHEN_IDLE;
               if (options?.willContinue !== undefined) functionResponse.willContinue = options.willContinue;
             }
             targetSession.sendToolResponse({
@@ -3885,6 +3892,7 @@ async function startServer() {
                   },
                   {
                     name: "saveCustomMemory",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Allows Meera to save or update a piece of critical user information to her persistent memory core. Automatically merges and updates existing records on the same subject to prevent duplicates.",
                     parameters: {
                       type: Type.OBJECT,
@@ -3904,6 +3912,7 @@ async function startServer() {
                   },
                   {
                     name: "recallMemory",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Searches Meera's persistent vector memories, past session summaries, AND exact verbatim conversation transcripts. ALWAYS call this whenever the user references earlier conversations, drafted messages, or asks what you talked about last time.",
                     parameters: {
                       type: Type.OBJECT,
@@ -3964,6 +3973,7 @@ async function startServer() {
                   },
                   {
                     name: "enroll_voice_speaker",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
                     description: "Learns a person's voiceprint locally (offline WeSpeaker ONNX) so MEERA recognizes who is speaking. Use role='owner' when Sourabh says 'meri awaaz yaad kar lo', and role='relation' (e.g. name='Mummy', relation='mother', source='previous_speaker') when Sourabh introduces a family member or friend.",
                     parameters: {
                       type: Type.OBJECT,
