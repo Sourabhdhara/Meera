@@ -16,7 +16,7 @@ await esbuild.build({
   platform: "node",
   target: "node20",
   format: "cjs",
-  external: ["vite", "express", "ws", "@google/genai", "dotenv", "sql.js", "pdf-parse", "mammoth", "puppeteer-core", "onnxruntime-node"],
+  external: ["vite", "express", "ws", "@google/genai", "dotenv", "sql.js", "pdf-parse", "mammoth", "puppeteer-core", "onnxruntime-node", "@huggingface/transformers", "sharp"],
   banner: {
     js: "process.env.NODE_ENV = process.env.NODE_ENV || 'production';",
   },
@@ -41,16 +41,6 @@ for (const scriptName of ["popup.ps1", "pointer_hud.ps1"]) {
   if (fs.existsSync(src)) {
     fs.copyFileSync(src, dest);
     console.log(`[Build] Copied ${scriptName} to dist/${scriptName}.`);
-  }
-}
-
-// Copy Python offline/RAG workers to dist
-for (const pyName of ["local_rag_worker.py", "offline_audio_worker.py"]) {
-  const src = path.resolve("server", pyName);
-  const dest = path.join(distDir, pyName);
-  if (fs.existsSync(src)) {
-    fs.copyFileSync(src, dest);
-    console.log(`[Build] Copied ${pyName} to dist/${pyName}.`);
   }
 }
 

@@ -167,7 +167,7 @@ export class ReadDocumentTool extends BaseTool {
 
 export class IndexLocalFolderTool extends BaseTool {
   name = "index_local_folder";
-  description = "Indexes local folders (PDF, DOCX, PPTX, TXT, MD, code, CSV, JSON) incrementally into a SQLite FTS5 BM25 database for fast offline/local Deep-Research RAG.";
+  description = "Indexes local folders (PDF, DOCX, PPTX, TXT, MD, code, CSV, JSON) incrementally into a pure-Node SQLite FTS4 BM25 database for fast offline Deep-Research RAG.";
 
   async run(args?: { folder_path?: string; max_files?: number }) {
     const folders = args?.folder_path ? [args.folder_path] : ["~/Documents", "~/Desktop", "~/Downloads"];
@@ -182,7 +182,7 @@ export class IndexLocalFolderTool extends BaseTool {
 
 export class LocalDeepResearchTool extends BaseTool {
   name = "local_deep_research";
-  description = "Performs multi-hop SQLite FTS5 BM25 deep research over indexed local documents (Desktop, Documents, Downloads, or a given folder) and returns ranked excerpts with exact file citations — works 100% offline.";
+  description = "Performs multi-hop SQLite FTS4 BM25 deep research over indexed local documents (Desktop, Documents, Downloads, or a given folder) and returns ranked excerpts with exact file citations — 100% pure JS & offline.";
 
   async run(args: { query: string; folder_path?: string; top_k?: number }) {
     if (!args?.query || !String(args.query).trim()) {

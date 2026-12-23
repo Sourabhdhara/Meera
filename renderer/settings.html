@@ -79,8 +79,8 @@
         <div class="vault-card" id="offline-ai-card">
           <div class="vault-head">
             <div>
-              <strong>Offline AI &amp; Local Doc RAG (Ollama · Whisper · FTS5)</strong>
-              <small>Works 100% without internet: Ollama local LLM + Whisper/Windows STT + Windows Voice TTS + SQLite FTS5 local document search.</small>
+              <strong>Offline AI &amp; Local Doc RAG (Ollama · Whisper JS · SQLite FTS4)</strong>
+              <small>100% Pure Node.js/JS offline stack: Ollama local LLM + Whisper ONNX/Windows STT + Windows Voice TTS + SQLite FTS4 document search.</small>
             </div>
           </div>
           <label class="vault-label" for="offline-mode-select">Offline Fallback Mode</label>
@@ -94,16 +94,16 @@
           <div class="vault-actions">
             <button type="button" class="action" id="btn-offline-save">Save Mode</button>
             <button type="button" class="action vault-secondary" id="btn-offline-pull">Pull Ollama Model</button>
-            <button type="button" class="action vault-secondary" id="btn-offline-whisper">Install Whisper</button>
+            <button type="button" class="action vault-secondary" id="btn-offline-whisper">Download Whisper ONNX</button>
           </div>
           <small id="offline-ai-status">Checking Ollama &amp; Whisper status…</small>
           <label class="vault-label" for="rag-folders-input">Local Deep-Research Folders (comma-separated)</label>
           <input id="rag-folders-input" class="field" type="text" placeholder="~/Documents, ~/Desktop, ~/Downloads">
           <div class="vault-actions">
-            <button type="button" class="action" id="btn-rag-index">Index Folders (FTS5)</button>
+            <button type="button" class="action" id="btn-rag-index">Index Folders (FTS4)</button>
             <button type="button" class="action vault-secondary" id="btn-rag-clear">Clear Index</button>
           </div>
-          <small id="rag-index-status">Checking FTS5 index…</small>
+          <small id="rag-index-status">Checking FTS4 index…</small>
         </div>
         <h2>Voice &amp; appearance</h2>
         <div class="row">

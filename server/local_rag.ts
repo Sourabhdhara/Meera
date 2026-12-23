@@ -1,13 +1,12 @@
 /**
- * MEERA Local Doc Deep-Research RAG (SQLite FTS5 + BM25 Multi-Hop)
- * Indexes local folders incrementally using MEERA's document parsers
- * (.pdf, .docx, .pptx, .md, .txt, .ts, .js, .py, .json, .csv, etc.)
- * into %APPDATA%\MEERA\local_rag.db via Python SQLite FTS5.
+ * MEERA 100% Pure TypeScript Local Doc Deep-Research RAG
+ * Uses SQLite FTS4 (sql.js WASM, tokenize=unicode61, snippet(), offsets())
+ * with BM25 multi-hop scoring — zero Python or external binaries required.
  */
-import { spawn } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
+import initSqlJs, { Database } from "sql.js";
 import { FileEngine } from "./desktop/core/files";
 import { DATA_DIR } from "./server_paths";
 
@@ -26,7 +25,7 @@ const INDEXABLE_EXTS = new Set([
   ".html", ".htm", ".xml", ".sql", ".c", ".cpp", ".h", ".java"
 ]);
 
-const MAX_FILE_BYTES = 12 * 1024 * 1024; // 12 MB safety cap per document
+const MAX_FILE_BYTES = 12 * 1024 * 1024;
 const DEFAULT_MAX_CHARS = 160_000;
 
 export interface RagSearchHit {
@@ -50,56 +49,84 @@ export interface RagStatusResult {
   error?: string;
 }
 
-function resolveRagWorkerScript(): string | null {
+let ragDbPromise: Promise<Database> | null = null;
+let ragDbInstance: Database | null = null;
+
+function resolveSqlWasmPath(): string {
   const candidates = [
-    path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "local_rag_worker.py"),
-    path.join(__dirname, "local_rag_worker.py"),
-    path.join(process.cwd(), "dist", "local_rag_worker.py"),
-    path.join(process.cwd(), "server", "local_rag_worker.py")
+    path.join(process.cwd(), "node_modules", "sql.js", "dist", "sql-wasm.wasm"),
+    path.join(process.env.MEERA_APP_ROOT || process.cwd(), "node_modules", "sql.js", "dist", "sql-wasm.wasm"),
+    path.join(__dirname, "..", "node_modules", "sql.js", "dist", "sql-wasm.wasm")
   ];
-  return candidates.find((p) => fs.existsSync(p)) || null;
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
 }
 
-function runPythonRagWorker(payload: Record<string, any>, timeoutMs = 45000): Promise<any> {
-  const scriptPath = resolveRagWorkerScript();
-  if (!scriptPath) {
-    return Promise.resolve({ ok: false, error: "local_rag_worker.py not found." });
-  }
-  const reqBody = JSON.stringify({ db_path: RAG_DB_PATH, ...payload });
-  return new Promise((resolve) => {
-    const child = spawn("python", [scriptPath], {
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"]
-    });
-    let stdout = "";
-    let stderr = "";
-    const timer = setTimeout(() => {
-      try { child.kill(); } catch { }
-      resolve({ ok: false, error: `FTS5 worker timed out after ${timeoutMs}ms` });
-    }, timeoutMs);
+async function getRagDb(customDbPath?: string): Promise<Database> {
+  if (!customDbPath && ragDbInstance) return ragDbInstance;
+  if (!customDbPath && ragDbPromise) return ragDbPromise;
 
-    child.stdout?.on("data", (d) => { stdout += d.toString("utf8"); });
-    child.stderr?.on("data", (d) => { stderr += d.toString("utf8"); });
-    child.on("close", (code) => {
-      clearTimeout(timer);
+  const targetPath = customDbPath || RAG_DB_PATH;
+  const loader = (async () => {
+    const wasmFile = resolveSqlWasmPath();
+    const SQL = await initSqlJs({
+      locateFile: () => wasmFile
+    });
+    let db: Database;
+    if (fs.existsSync(targetPath)) {
       try {
-        const parsed = JSON.parse(stdout.trim() || "{}");
-        resolve(parsed);
+        db = new SQL.Database(fs.readFileSync(targetPath));
       } catch {
-        resolve({ ok: false, error: stderr.trim() || `FTS5 worker exited (${code})` });
+        db = new SQL.Database();
       }
-    });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ ok: false, error: err.message });
-    });
-    try {
-      child.stdin?.end(reqBody, "utf8");
-    } catch (e: any) {
-      clearTimeout(timer);
-      resolve({ ok: false, error: e?.message || "Failed writing stdin to FTS5 worker" });
+    } else {
+      fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+      db = new SQL.Database();
     }
-  });
+
+    db.run(`
+      CREATE TABLE IF NOT EXISTS docs_meta (
+        doc_path TEXT PRIMARY KEY,
+        folder TEXT NOT NULL,
+        title TEXT NOT NULL,
+        ext TEXT NOT NULL,
+        size INTEGER NOT NULL DEFAULT 0,
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        chunk_count INTEGER NOT NULL DEFAULT 0,
+        indexed_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_docs_meta_folder ON docs_meta(folder);
+      CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts4(
+        doc_path,
+        folder,
+        title,
+        chunk_index,
+        content,
+        tokenize=unicode61
+      );
+    `);
+
+    if (!customDbPath) ragDbInstance = db;
+    return db;
+  })();
+
+  if (!customDbPath) {
+    ragDbPromise = loader;
+    try {
+      return await loader;
+    } catch (e) {
+      ragDbPromise = null;
+      throw e;
+    }
+  }
+  return loader;
+}
+
+function flushRagDbToDisk(db: Database, customDbPath?: string): void {
+  const targetPath = customDbPath || RAG_DB_PATH;
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp`;
+  fs.writeFileSync(tmpPath, Buffer.from(db.export()));
+  fs.renameSync(tmpPath, targetPath);
 }
 
 function resolveUserFolder(rawFolder: string): string {
@@ -202,29 +229,95 @@ async function collectCandidateFiles(
   return results;
 }
 
+function tokenizeQueryTerms(rawQuery: string): string[] {
+  const matches = String(rawQuery || "").match(/[\p{L}\p{N}_]{2,}/gu) || [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const m of matches) {
+    const low = m.toLowerCase();
+    if (!seen.has(low)) {
+      seen.add(low);
+      out.push(m);
+    }
+    if (out.length >= 14) break;
+  }
+  return out;
+}
+
+function buildFts4Query(terms: string[], mode: "and" | "or"): string {
+  if (terms.length === 0) return "";
+  const safe = terms.map((t) => `"${t.replace(/"/g, "")}"`);
+  return mode === "or" ? safe.join(" OR ") : safe.join(" ");
+}
+
+/** Computes BM25 score across SQLite FTS4 hits using offsets(chunks_fts) term occurrences. */
+function computeBm25Score(
+  terms: string[],
+  offsetsStr: string,
+  title: string,
+  content: string,
+  totalChunks: number
+): number {
+  const docLen = Math.max(20, content.split(/\s+/).length);
+  const avgDocLen = 140;
+  const k1 = 1.5;
+  const b = 0.75;
+
+  // FTS4 offsets() yields tuples of 4 ints: [colIdx, termIdx, byteOffset, byteLen]
+  const nums = String(offsetsStr || "").trim().split(/\s+/).map(Number).filter(Number.isFinite);
+  const termFreqs = new Map<number, number>();
+  for (let i = 0; i + 3 < nums.length; i += 4) {
+    const colIdx = nums[i];
+    const termIdx = nums[i + 1];
+    const weight = colIdx === 2 ? 2.5 : 1.0; // Boost title matches
+    termFreqs.set(termIdx, (termFreqs.get(termIdx) || 0) + weight);
+  }
+
+  let score = 0;
+  const lowTitle = title.toLowerCase();
+  for (let ti = 0; ti < terms.length; ti++) {
+    const tf = termFreqs.get(ti) || (lowTitle.includes(terms[ti].toLowerCase()) ? 1 : 0);
+    if (tf <= 0) continue;
+    const idf = Math.log(1 + (Math.max(1, totalChunks) + 0.5) / 1.5);
+    const denom = tf + k1 * (1 - b + b * (docLen / avgDocLen));
+    score += idf * ((tf * (k1 + 1)) / denom);
+  }
+  return score;
+}
+
 export async function getLocalRagStatus(): Promise<RagStatusResult> {
-  const res = await runPythonRagWorker({ action: "status" }, 10000);
-  if (!res?.ok) {
+  try {
+    const db = await getRagDb();
+    const docCount = Number(db.exec("SELECT COUNT(*) FROM docs_meta")[0]?.values?.[0]?.[0] || 0);
+    const chunkCount = Number(db.exec("SELECT COUNT(*) FROM chunks_fts")[0]?.values?.[0]?.[0] || 0);
+    const foldersRows = db.exec("SELECT DISTINCT folder FROM docs_meta ORDER BY folder ASC LIMIT 50")[0]?.values || [];
+    const recentRows = db.exec("SELECT doc_path, title, chunk_count, indexed_at FROM docs_meta ORDER BY indexed_at DESC LIMIT 20")[0]?.values || [];
+    return {
+      ok: true,
+      engine: "sqlite_fts4_bm25_js",
+      db_path: RAG_DB_PATH,
+      docs_count: docCount,
+      chunks_count: chunkCount,
+      folders: foldersRows.map((r) => String(r[0] || "")),
+      recent_docs: recentRows.map((r) => ({
+        path: String(r[0] || ""),
+        title: String(r[1] || ""),
+        chunks: Number(r[2] || 0),
+        indexed_at: String(r[3] || "")
+      }))
+    };
+  } catch (e: any) {
     return {
       ok: false,
-      engine: "sqlite_fts5_bm25",
+      engine: "sqlite_fts4_bm25_js",
       db_path: RAG_DB_PATH,
       docs_count: 0,
       chunks_count: 0,
       folders: [],
       recent_docs: [],
-      error: res?.error || "FTS5 index unavailable"
+      error: e?.message || String(e)
     };
   }
-  return {
-    ok: true,
-    engine: res.engine || "sqlite_fts5_bm25",
-    db_path: RAG_DB_PATH,
-    docs_count: res.docs_count || 0,
-    chunks_count: res.chunks_count || 0,
-    folders: res.folders || [],
-    recent_docs: res.recent_docs || []
-  };
 }
 
 export async function indexLocalFolders(
@@ -256,6 +349,7 @@ export async function indexLocalFolders(
     };
   }
 
+  const db = await getRagDb();
   const fileEngine = new FileEngine();
   const limit = Math.max(10, Math.min(500, Math.round(maxFilesPerFolder || 150)));
   const errors: string[] = [];
@@ -264,67 +358,82 @@ export async function indexLocalFolders(
   let totalSkipped = 0;
   let totalChunks = 0;
 
-  for (const folder of uniqueFolders) {
-    const candidates = await collectCandidateFiles(folder, limit);
-    totalDiscovered += candidates.length;
-    if (candidates.length === 0) continue;
+  const metaStmt = db.prepare("SELECT size, mtime_ms, chunk_count FROM docs_meta WHERE doc_path = ?");
+  const delChunksStmt = db.prepare("DELETE FROM chunks_fts WHERE doc_path = ?");
+  const insChunkStmt = db.prepare("INSERT INTO chunks_fts(doc_path, folder, title, chunk_index, content) VALUES (?, ?, ?, ?, ?)");
+  const upsertMetaStmt = db.prepare(`
+    INSERT INTO docs_meta(doc_path, folder, title, ext, size, mtime_ms, chunk_count, indexed_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(doc_path) DO UPDATE SET
+      folder=excluded.folder,
+      title=excluded.title,
+      ext=excluded.ext,
+      size=excluded.size,
+      mtime_ms=excluded.mtime_ms,
+      chunk_count=excluded.chunk_count,
+      indexed_at=excluded.indexed_at
+  `);
 
-    const metaRes = await runPythonRagWorker({
-      action: "get_meta",
-      doc_paths: candidates.map((c) => c.fullPath)
-    });
-    const existingMeta: Record<string, { size: number; mtime_ms: number; chunk_count: number }> =
-      metaRes?.ok && metaRes.meta ? metaRes.meta : {};
+  try {
+    db.run("BEGIN TRANSACTION;");
+    for (const folder of uniqueFolders) {
+      const candidates = await collectCandidateFiles(folder, limit);
+      totalDiscovered += candidates.length;
 
-    const batch: any[] = [];
-    for (const item of candidates) {
-      const prev = existingMeta[item.fullPath];
-      if (prev && prev.size === item.size && prev.mtime_ms === item.mtimeMs && prev.chunk_count > 0) {
-        totalSkipped++;
-        continue;
-      }
-      try {
-        const parsed = await fileEngine.readDocumentText(item.fullPath, DEFAULT_MAX_CHARS);
-        if (!parsed.ok || !parsed.text?.trim()) continue;
-        const chunks = splitIntoChunks(parsed.text);
-        if (chunks.length === 0) continue;
-        batch.push({
-          doc_path: item.fullPath,
-          folder,
-          title: path.basename(item.fullPath),
-          ext: item.ext,
-          size: item.size,
-          mtime_ms: item.mtimeMs,
-          indexed_at: new Date().toISOString(),
-          chunks
-        });
-      } catch (e: any) {
-        errors.push(`${path.basename(item.fullPath)}: ${e?.message || e}`);
-      }
-
-      if (batch.length >= 20) {
-        const up = await runPythonRagWorker({ action: "upsert_batch", docs: batch }, 45000);
-        if (up?.ok) {
-          totalIndexed += up.upserted_docs || 0;
-          totalChunks += up.upserted_chunks || 0;
-        } else if (up?.error) {
-          errors.push(up.error);
+      for (const item of candidates) {
+        metaStmt.bind([item.fullPath]);
+        const hasPrev = metaStmt.step();
+        const prevRow = hasPrev ? metaStmt.get() : null;
+        metaStmt.reset();
+        if (
+          prevRow &&
+          Number(prevRow[0]) === item.size &&
+          Number(prevRow[1]) === item.mtimeMs &&
+          Number(prevRow[2]) > 0
+        ) {
+          totalSkipped++;
+          continue;
         }
-        batch.length = 0;
-      }
-    }
 
-    if (batch.length > 0) {
-      const up = await runPythonRagWorker({ action: "upsert_batch", docs: batch }, 45000);
-      if (up?.ok) {
-        totalIndexed += up.upserted_docs || 0;
-        totalChunks += up.upserted_chunks || 0;
-      } else if (up?.error) {
-        errors.push(up.error);
+        try {
+          const parsed = await fileEngine.readDocumentText(item.fullPath, DEFAULT_MAX_CHARS);
+          if (!parsed.ok || !parsed.text?.trim()) continue;
+          const chunks = splitIntoChunks(parsed.text);
+          if (chunks.length === 0) continue;
+
+          delChunksStmt.run([item.fullPath]);
+          for (let ci = 0; ci < chunks.length; ci++) {
+            insChunkStmt.run([item.fullPath, folder, path.basename(item.fullPath), ci, chunks[ci]]);
+            totalChunks++;
+          }
+          upsertMetaStmt.run([
+            item.fullPath,
+            folder,
+            path.basename(item.fullPath),
+            item.ext,
+            item.size,
+            item.mtimeMs,
+            chunks.length,
+            new Date().toISOString()
+          ]);
+          totalIndexed++;
+        } catch (e: any) {
+          errors.push(`${path.basename(item.fullPath)}: ${e?.message || e}`);
+        }
       }
     }
+    db.run("COMMIT;");
+  } catch (txErr: any) {
+    try { db.run("ROLLBACK;"); } catch { }
+    errors.push(txErr?.message || String(txErr));
+  } finally {
+    metaStmt.free();
+    delChunksStmt.free();
+    insChunkStmt.free();
+    upsertMetaStmt.free();
   }
 
+  flushRagDbToDisk(db);
   return {
     ok: true,
     folders_scanned: uniqueFolders,
@@ -337,8 +446,21 @@ export async function indexLocalFolders(
 }
 
 export async function clearLocalRagIndex(folderPath?: string): Promise<{ ok: boolean; error?: string }> {
-  const folder = folderPath ? resolveUserFolder(folderPath) : "";
-  return runPythonRagWorker({ action: "clear", folder }, 15000);
+  try {
+    const db = await getRagDb();
+    const folder = folderPath ? resolveUserFolder(folderPath) : "";
+    if (folder) {
+      db.run("DELETE FROM chunks_fts WHERE LOWER(folder) LIKE LOWER(?)", [`${folder}%`]);
+      db.run("DELETE FROM docs_meta WHERE LOWER(folder) LIKE LOWER(?)", [`${folder}%`]);
+    } else {
+      db.run("DELETE FROM chunks_fts");
+      db.run("DELETE FROM docs_meta");
+    }
+    flushRagDbToDisk(db);
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || String(e) };
+  }
 }
 
 export async function searchLocalRag(
@@ -346,25 +468,104 @@ export async function searchLocalRag(
   folderPath?: string,
   topK: number = 8
 ): Promise<{ ok: boolean; hits: RagSearchHit[]; error?: string }> {
-  const folder = folderPath ? resolveUserFolder(folderPath) : "";
-  const res = await runPythonRagWorker({ action: "search", query, folder, top_k: topK }, 15000);
-  if (!res?.ok) return { ok: false, hits: [], error: res?.error || "Search failed" };
-  return { ok: true, hits: Array.isArray(res.hits) ? res.hits : [] };
+  try {
+    const db = await getRagDb();
+    const limit = Math.max(1, Math.min(30, Math.round(topK || 8)));
+    const terms = tokenizeQueryTerms(query);
+    if (terms.length === 0) return { ok: true, hits: [] };
+
+    const folderFilter = folderPath ? resolveUserFolder(folderPath) : "";
+    const totalChunks = Number(db.exec("SELECT COUNT(*) FROM chunks_fts")[0]?.values?.[0]?.[0] || 1);
+    const hits: RagSearchHit[] = [];
+    const seen = new Set<string>();
+
+    for (const mode of ["and", "or"] as const) {
+      const ftsQ = buildFts4Query(terms, mode);
+      if (!ftsQ) continue;
+
+      let sql = `
+        SELECT doc_path, folder, title, chunk_index, content,
+               snippet(chunks_fts, '[', ']', '...', 4, 18) AS snip,
+               offsets(chunks_fts) AS offs
+        FROM chunks_fts
+        WHERE chunks_fts MATCH ?
+      `;
+      const params: any[] = [ftsQ];
+      if (folderFilter) {
+        sql += " AND LOWER(folder) LIKE LOWER(?)";
+        params.push(`${folderFilter}%`);
+      }
+      sql += " LIMIT 48";
+
+      const stmt = db.prepare(sql);
+      stmt.bind(params);
+      try {
+        while (stmt.step()) {
+          const row = stmt.get();
+          const docPath = String(row[0] || "");
+          const chunkIdx = Number(row[3] || 0);
+          const key = `${docPath}#${chunkIdx}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+
+          const title = String(row[2] || "");
+          const content = String(row[4] || "");
+          const bm25 = computeBm25Score(terms, String(row[6] || ""), title, content, totalChunks);
+          hits.push({
+            doc_path: docPath,
+            folder: String(row[1] || ""),
+            title,
+            chunk_index: chunkIdx,
+            content,
+            bm25,
+            snippet: String(row[5] || "")
+          });
+        }
+      } catch {
+        // Ignore FTS query syntax fallback
+      } finally {
+        stmt.free();
+      }
+      if (hits.length >= Math.min(3, limit) || mode === "or") break;
+    }
+
+    hits.sort((a, b) => b.bm25 - a.bm25);
+    return { ok: true, hits: hits.slice(0, limit) };
+  } catch (e: any) {
+    return { ok: false, hits: [], error: e?.message || String(e) };
+  }
+}
+
+function getChunkNeighbors(db: Database, docPath: string, chunkIndex: number): string {
+  const stmt = db.prepare(
+    "SELECT chunk_index, content FROM chunks_fts WHERE doc_path = ? AND CAST(chunk_index AS INTEGER) BETWEEN ? AND ? ORDER BY CAST(chunk_index AS INTEGER) ASC"
+  );
+  stmt.bind([docPath, Math.max(0, chunkIndex - 1), chunkIndex + 1]);
+  const parts: string[] = [];
+  try {
+    while (stmt.step()) {
+      const r = stmt.get();
+      const txt = String(r[1] || "").trim();
+      if (txt) parts.push(txt);
+    }
+  } finally {
+    stmt.free();
+  }
+  return parts.join("\n");
 }
 
 function extractFollowupKeywords(hits: RagSearchHit[], originalQuery: string): string {
-  const origTokens = new Set((originalQuery.toLowerCase().match(/[\w\u0900-\u097F]{3,}/g) || []));
+  const origTokens = new Set((originalQuery.toLowerCase().match(/[\p{L}\p{N}_]{3,}/gu) || []));
   const freq = new Map<string, number>();
   const stop = new Set(["the", "and", "for", "that", "this", "with", "from", "are", "was", "have", "not", "your", "you", "can", "hai", "hain", "mein", "aur", "par", "nahi", "kya", "kar"]);
   for (const h of hits.slice(0, 4)) {
-    const tokens = h.content.toLowerCase().match(/[a-z\u0900-\u097F]{4,}/g) || [];
+    const tokens = h.content.toLowerCase().match(/[\p{L}]{4,}/gu) || [];
     for (const t of tokens) {
       if (stop.has(t) || origTokens.has(t)) continue;
       freq.set(t, (freq.get(t) || 0) + 1);
     }
   }
-  const ranked = Array.from(freq.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0]);
-  return ranked.join(" ");
+  return Array.from(freq.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3).map((x) => x[0]).join(" ");
 }
 
 export async function localDeepResearch(
@@ -400,7 +601,6 @@ export async function localDeepResearch(
   const hop1 = await searchLocalRag(q, opts?.folderPath, topK);
   let combinedHits = [...hop1.hits];
 
-  // Multi-hop expansion: if few hits, follow top keywords from hop 1
   if (combinedHits.length > 0 && combinedHits.length < 4) {
     const hop2Query = extractFollowupKeywords(combinedHits, q);
     if (hop2Query) {
@@ -416,28 +616,17 @@ export async function localDeepResearch(
     }
   }
 
+  const db = await getRagDb();
   const topHits = combinedHits.slice(0, topK);
-  let neighborMap: Record<string, Array<{ chunk_index: number; content: string }>> = {};
-  if (topHits.length > 0) {
-    const nRes = await runPythonRagWorker({
-      action: "neighbors",
-      pairs: topHits.slice(0, 4).map((h) => ({ doc_path: h.doc_path, chunk_index: h.chunk_index }))
-    });
-    if (nRes?.ok && nRes.neighbors) neighborMap = nRes.neighbors;
-  }
-
-  const passages = topHits.map((h) => {
-    const nKey = `${h.doc_path}#${h.chunk_index}`;
-    const mergedText = Array.isArray(neighborMap[nKey]) && neighborMap[nKey].length > 0
-      ? neighborMap[nKey].map((x) => x.content).join("\n")
-      : h.content;
+  const passages = topHits.map((h, i) => {
+    const expanded = i < 4 ? getChunkNeighbors(db, h.doc_path, h.chunk_index) : h.content;
     return {
       file: h.title,
       path: h.doc_path,
       chunk_index: h.chunk_index,
       snippet: h.snippet || h.content.slice(0, 220),
-      excerpt: mergedText.slice(0, 1400),
-      score: Number((-h.bm25).toFixed(3))
+      excerpt: (expanded || h.content).slice(0, 1400),
+      score: Number(h.bm25.toFixed(3))
     };
   });
 

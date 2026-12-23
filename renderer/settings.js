@@ -595,8 +595,8 @@ async function refreshOfflineAndRagStatus() {
           ? `Ollama: ready (${off.ollama.models.join(', ')})`
           : (off.ollama.pullState?.running ? `Ollama pulling ${off.ollama.pullState.model}: ${off.ollama.pullState.status}` : 'Ollama: running (no models pulled yet)'));
       const sttTxt = off.stt?.whisperBackend !== 'none'
-        ? `STT: ${off.stt.whisperBackend}`
-        : (off.stt?.installState?.running ? `STT: installing faster-whisper...` : 'STT: Windows SAPI (install Whisper optional)');
+        ? `STT: ${off.stt.whisperBackend} (${off.stt.cachedModel || 'cached'})`
+        : (off.stt?.installState?.running ? `STT: ${off.stt.installState.status}` : 'STT: Windows SAPI (Download Whisper ONNX optional)');
       offStatusEl.textContent = `${ollamaTxt} | ${sttTxt} | TTS: Windows Zira 24kHz`;
     }
   } catch {
@@ -606,11 +606,11 @@ async function refreshOfflineAndRagStatus() {
     const rag = await request('/api/rag/status');
     if (ragStatusEl) {
       ragStatusEl.textContent = rag.ok
-        ? `FTS5 Index: ${rag.docs_count} docs (${rag.chunks_count} chunks) indexed.`
-        : `FTS5 Index error: ${rag.error || 'unavailable'}`;
+        ? `FTS4 Index: ${rag.docs_count} docs (${rag.chunks_count} chunks) indexed.`
+        : `FTS4 Index error: ${rag.error || 'unavailable'}`;
     }
   } catch {
-    if (ragStatusEl) ragStatusEl.textContent = 'Could not check FTS5 index.';
+    if (ragStatusEl) ragStatusEl.textContent = 'Could not check FTS4 index.';
   }
 }
 

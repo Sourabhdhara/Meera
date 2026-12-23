@@ -1,8 +1,8 @@
 /**
- * MEERA 100% Offline AI Fallback Engine
- * - LLM: Local Ollama (http://127.0.0.1:11434) with native desktop + FTS5 RAG tool execution
- * - STT: Persistent offline Whisper worker (faster-whisper / whisper) with built-in
- *        Windows System.Speech.Recognition (MS-1033) zero-install fallback
+ * MEERA 100% Pure TypeScript / Node.js Offline AI Fallback Engine (Zero Python)
+ * - LLM: Local Ollama (http://127.0.0.1:11434) with native desktop + FTS4 RAG tool execution
+ * - STT: Pure JS/ONNX Whisper via @huggingface/transformers (cached in %APPDATA%\MEERA\whisper_models)
+ *        with zero-install Windows System.Speech.Recognition (MS-1033) fallback
  * - TTS: Windows System.Speech.Synthesis WAV -> 24kHz Int16 PCM streamed cleanly over WS
  */
 import { spawn } from "child_process";
@@ -13,6 +13,7 @@ import { DATA_DIR } from "./server_paths";
 import { redactSecrets } from "./safety";
 
 const OLLAMA_BASE_URL = process.env.MEERA_OLLAMA_URL || "http://127.0.0.1:11434";
+const WHISPER_CACHE_DIR = path.join(DATA_DIR, "whisper_models");
 
 export interface OfflineAiSettings {
   offlineMode: "auto" | "force" | "off";
@@ -23,7 +24,7 @@ export interface OfflineAiSettings {
 let cachedOfflineSettings: OfflineAiSettings = {
   offlineMode: "auto",
   ollamaModel: "",
-  whisperModel: "base"
+  whisperModel: "tiny"
 };
 
 let ollamaServeAttempted = false;
@@ -36,6 +37,10 @@ let activeWhisperInstallState: { running: boolean; status: string; error?: strin
   running: false,
   status: ""
 };
+
+let whisperAsrPipeline: any = null;
+let whisperLoadedModelId = "";
+let whisperLoadPromise: Promise<any> | null = null;
 
 export function setCachedOfflineSettings(patch: Partial<OfflineAiSettings>): void {
   const mode = patch.offlineMode === "force" || patch.offlineMode === "off" || patch.offlineMode === "auto"
@@ -52,6 +57,32 @@ export function setCachedOfflineSettings(patch: Partial<OfflineAiSettings>): voi
 
 export function getCachedOfflineSettings(): OfflineAiSettings {
   return { ...cachedOfflineSettings };
+}
+
+function resolveWhisperRepoId(raw?: string): string {
+  const s = String(raw || cachedOfflineSettings.whisperModel || "tiny").trim().toLowerCase();
+  if (s.includes("/")) return String(raw || cachedOfflineSettings.whisperModel).trim();
+  if (s === "base") return "Xenova/whisper-base";
+  if (s === "small") return "Xenova/whisper-small";
+  return "Xenova/whisper-tiny";
+}
+
+function isWhisperModelCachedOnDisk(repoId?: string): boolean {
+  try {
+    const id = repoId || resolveWhisperRepoId();
+    const parts = id.split("/");
+    const candidate = path.join(WHISPER_CACHE_DIR, ...parts);
+    const onnxDir = path.join(candidate, "onnx");
+    if (fs.existsSync(onnxDir) && fs.readdirSync(onnxDir).some((f) => f.endsWith(".onnx"))) {
+      return true;
+    }
+    if (fs.existsSync(candidate) && fs.readdirSync(candidate).length > 0) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function findOllamaBinary(): string | null {
@@ -113,42 +144,50 @@ export async function ensureOllamaRunning(): Promise<{ installed: boolean; runni
   };
 }
 
-function resolveOfflineAudioWorkerPath(): string | null {
-  const candidates = [
-    path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "offline_audio_worker.py"),
-    path.join(__dirname, "offline_audio_worker.py"),
-    path.join(process.cwd(), "dist", "offline_audio_worker.py"),
-    path.join(process.cwd(), "server", "offline_audio_worker.py")
-  ];
-  return candidates.find((p) => fs.existsSync(p)) || null;
+async function loadWhisperPipeline(allowDownload: boolean): Promise<any | null> {
+  const repoId = resolveWhisperRepoId();
+  if (whisperAsrPipeline && whisperLoadedModelId === repoId) return whisperAsrPipeline;
+  if (!allowDownload && !isWhisperModelCachedOnDisk(repoId)) return null;
+  if (whisperLoadPromise) return whisperLoadPromise;
+
+  whisperLoadPromise = (async () => {
+    try {
+      fs.mkdirSync(WHISPER_CACHE_DIR, { recursive: true });
+      // Dynamic import keeps startup instant and uses pure Node.js onnxruntime-node
+      const transformers = await import("@huggingface/transformers");
+      const env = transformers.env;
+      env.cacheDir = WHISPER_CACHE_DIR;
+      env.allowLocalModels = true;
+      env.allowRemoteModels = allowDownload;
+      const pipe = await transformers.pipeline("automatic-speech-recognition", repoId, {
+        dtype: "q8",
+        device: "cpu"
+      });
+      whisperAsrPipeline = pipe;
+      whisperLoadedModelId = repoId;
+      return pipe;
+    } catch (err: any) {
+      console.warn("[Offline Whisper JS] Could not load model:", err?.message || err);
+      return null;
+    } finally {
+      whisperLoadPromise = null;
+    }
+  })();
+  return whisperLoadPromise;
 }
 
-export async function checkWhisperBackend(): Promise<{ backend: "faster_whisper" | "openai_whisper" | "none" }> {
-  const workerPath = resolveOfflineAudioWorkerPath();
-  if (!workerPath) return { backend: "none" };
-  return new Promise((resolve) => {
-    const child = spawn("python", [workerPath, "--check"], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-    let out = "";
-    const timer = setTimeout(() => { try { child.kill(); } catch { } resolve({ backend: "none" }); }, 3500);
-    child.stdout?.on("data", (d) => { out += d.toString(); });
-    child.on("close", () => {
-      clearTimeout(timer);
-      try {
-        const j = JSON.parse(out.trim() || "{}");
-        if (j.backend === "faster_whisper" || j.backend === "openai_whisper") {
-          return resolve({ backend: j.backend });
-        }
-      } catch { }
-      resolve({ backend: "none" });
-    });
-    child.on("error", () => { clearTimeout(timer); resolve({ backend: "none" }); });
-  });
+export async function checkWhisperBackend(): Promise<{ backend: "whisper_onnx_js" | "none"; cachedModel?: string }> {
+  const repoId = resolveWhisperRepoId();
+  if (isWhisperModelCachedOnDisk(repoId)) {
+    return { backend: "whisper_onnx_js", cachedModel: repoId };
+  }
+  return { backend: "none" };
 }
 
 export async function getOfflineStackStatus(): Promise<{
   settings: OfflineAiSettings;
   ollama: { installed: boolean; running: boolean; models: string[]; activeModel: string; pullState: typeof activePullState };
-  stt: { whisperBackend: "faster_whisper" | "openai_whisper" | "none"; fallbackEngine: string; installState: typeof activeWhisperInstallState };
+  stt: { whisperBackend: "whisper_onnx_js" | "none"; cachedModel?: string; fallbackEngine: string; installState: typeof activeWhisperInstallState };
   tts: { engine: string; voice: string };
 }> {
   const [ollama, stt] = await Promise.all([ensureOllamaRunning(), checkWhisperBackend()]);
@@ -157,6 +196,7 @@ export async function getOfflineStackStatus(): Promise<{
     ollama: { ...ollama, pullState: { ...activePullState } },
     stt: {
       whisperBackend: stt.backend,
+      cachedModel: stt.cachedModel,
       fallbackEngine: stt.backend !== "none" ? stt.backend : "windows_sapi_en_us",
       installState: { ...activeWhisperInstallState }
     },
@@ -203,103 +243,28 @@ export function startOllamaModelPull(modelName: string): { started: boolean; mes
 
 export function startWhisperInstall(): { started: boolean; message: string } {
   if (activeWhisperInstallState.running) {
-    return { started: false, message: `Whisper install already running (${activeWhisperInstallState.status}).` };
+    return { started: false, message: `Whisper ONNX download already running (${activeWhisperInstallState.status}).` };
   }
-  activeWhisperInstallState = { running: true, status: "pip install faster-whisper..." };
-  const child = spawn("python", ["-m", "pip", "install", "--quiet", "faster-whisper"], {
-    windowsHide: true,
-    stdio: ["ignore", "pipe", "pipe"]
-  });
-  let errTxt = "";
-  child.stderr?.on("data", (d) => { errTxt += d.toString(); });
-  child.on("close", (code) => {
-    if (code === 0) {
-      activeWhisperInstallState = { running: false, status: "installed" };
-    } else {
-      activeWhisperInstallState = { running: false, status: "failed", error: errTxt.slice(-220) || `pip exited ${code}` };
+  const repoId = resolveWhisperRepoId();
+  activeWhisperInstallState = { running: true, status: `Downloading ${repoId} ONNX model...` };
+  void (async () => {
+    try {
+      const pipe = await loadWhisperPipeline(true);
+      if (pipe) {
+        activeWhisperInstallState = { running: false, status: `ready (${repoId})` };
+      } else {
+        activeWhisperInstallState = { running: false, status: "failed", error: "Could not download Whisper ONNX model." };
+      }
+    } catch (e: any) {
+      activeWhisperInstallState = { running: false, status: "failed", error: e?.message || String(e) };
     }
-  });
-  child.on("error", (e) => {
-    activeWhisperInstallState = { running: false, status: "failed", error: e.message };
-  });
-  return { started: true, message: "Started installing faster-whisper via pip in background." };
+  })();
+  return { started: true, message: `Started downloading offline Node/ONNX Whisper model (${repoId}) in background.` };
 }
 
 // ---------------------------------------------------------------------------
-// Persistent Whisper STT Worker + Windows System.Speech Offline Fallback
+// Offline STT: Pure JS Whisper ONNX + Windows System.Speech Fallback
 // ---------------------------------------------------------------------------
-let whisperProc: ReturnType<typeof spawn> | null = null;
-let whisperReady = false;
-let whisperStartPromise: Promise<boolean> | null = null;
-let whisperReqSeq = 0;
-const pendingWhisperReqs = new Map<string, (res: { ok: boolean; text: string; language?: string; error?: string }) => void>();
-
-function ensureWhisperWorker(): Promise<boolean> {
-  if (whisperProc && !whisperProc.killed && whisperReady) return Promise.resolve(true);
-  if (whisperStartPromise) return whisperStartPromise;
-
-  const scriptPath = resolveOfflineAudioWorkerPath();
-  if (!scriptPath) return Promise.resolve(false);
-
-  whisperStartPromise = new Promise<boolean>((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) return;
-      settled = true;
-      whisperStartPromise = null;
-      resolve(ok);
-    };
-    const child = spawn("python", [scriptPath], {
-      windowsHide: true,
-      env: { ...process.env, MEERA_WHISPER_MODEL: cachedOfflineSettings.whisperModel || "base" },
-      stdio: ["pipe", "pipe", "pipe"]
-    });
-    whisperProc = child;
-    whisperReady = false;
-    let buf = "";
-    const timer = setTimeout(() => finish(false), 25000);
-    child.stdout?.on("data", (d) => {
-      buf += d.toString("utf8");
-      let nl = buf.indexOf("\n");
-      while (nl !== -1) {
-        const line = buf.slice(0, nl).trim();
-        buf = buf.slice(nl + 1);
-        try {
-          const msg = JSON.parse(line);
-          if (msg.ready) {
-            clearTimeout(timer);
-            whisperReady = true;
-            finish(true);
-          } else if (msg.id && pendingWhisperReqs.has(String(msg.id))) {
-            const cb = pendingWhisperReqs.get(String(msg.id))!;
-            pendingWhisperReqs.delete(String(msg.id));
-            cb({ ok: Boolean(msg.ok), text: String(msg.text || ""), language: msg.language, error: msg.error });
-          } else if (msg.ok === false && !whisperReady) {
-            clearTimeout(timer);
-            finish(false);
-          }
-        } catch { }
-        nl = buf.indexOf("\n");
-      }
-    });
-    const cleanup = () => {
-      clearTimeout(timer);
-      if (whisperProc === child) {
-        whisperProc = null;
-        whisperReady = false;
-      }
-      for (const [, cb] of pendingWhisperReqs) {
-        try { cb({ ok: false, text: "", error: "Whisper worker closed" }); } catch { }
-      }
-      pendingWhisperReqs.clear();
-      finish(false);
-    };
-    child.on("close", cleanup);
-    child.on("error", cleanup);
-  });
-  return whisperStartPromise;
-}
-
 function buildWavFromPcm16(pcmSamples: Int16Array, sampleRate = 16000): Buffer {
   const dataBytes = pcmSamples.length * 2;
   const buf = Buffer.alloc(44 + dataBytes);
@@ -307,13 +272,13 @@ function buildWavFromPcm16(pcmSamples: Int16Array, sampleRate = 16000): Buffer {
   buf.writeUInt32LE(36 + dataBytes, 4);
   buf.write("WAVE", 8);
   buf.write("fmt ", 12);
-  buf.writeUInt32LE(16, 16); // PCM chunk size
-  buf.writeUInt16LE(1, 20);  // PCM format
-  buf.writeUInt16LE(1, 22);  // Mono
+  buf.writeUInt32LE(16, 16);
+  buf.writeUInt16LE(1, 20);
+  buf.writeUInt16LE(1, 22);
   buf.writeUInt32LE(sampleRate, 24);
   buf.writeUInt32LE(sampleRate * 2, 28);
-  buf.writeUInt16LE(2, 32);  // Block align
-  buf.writeUInt16LE(16, 34); // Bits per sample
+  buf.writeUInt16LE(2, 32);
+  buf.writeUInt16LE(16, 34);
   buf.write("data", 36);
   buf.writeUInt32LE(dataBytes, 40);
   for (let i = 0; i < pcmSamples.length; i++) {
@@ -322,8 +287,10 @@ function buildWavFromPcm16(pcmSamples: Int16Array, sampleRate = 16000): Buffer {
   return buf;
 }
 
-async function runWindowsSapiStt(wavPath: string): Promise<string> {
-  const safePath = wavPath.replace(/'/g, "''");
+async function runWindowsSapiStt(pcmSamples: Int16Array): Promise<string> {
+  const tmpWav = path.join(os.tmpdir(), `meera_off_stt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
+  await fs.promises.writeFile(tmpWav, buildWavFromPcm16(pcmSamples, 16000));
+  const safePath = tmpWav.replace(/'/g, "''");
   const ps = `
     $ErrorActionPreference = 'SilentlyContinue'
     Add-Type -AssemblyName System.Speech
@@ -340,60 +307,55 @@ async function runWindowsSapiStt(wavPath: string): Promise<string> {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
     Write-Output ($texts -join ' ')
   `;
-  return new Promise((resolve) => {
-    const encoded = Buffer.from(ps, "utf16le").toString("base64");
-    const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
-      windowsHide: true,
-      stdio: ["ignore", "pipe", "ignore"]
+  try {
+    return await new Promise((resolve) => {
+      const encoded = Buffer.from(ps, "utf16le").toString("base64");
+      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "ignore"]
+      });
+      let out = "";
+      const timer = setTimeout(() => { try { child.kill(); } catch { } resolve(""); }, 8000);
+      child.stdout?.on("data", (d) => { out += d.toString("utf8"); });
+      child.on("close", () => { clearTimeout(timer); resolve(out.trim()); });
+      child.on("error", () => { clearTimeout(timer); resolve(""); });
     });
-    let out = "";
-    const timer = setTimeout(() => { try { child.kill(); } catch { } resolve(""); }, 8000);
-    child.stdout?.on("data", (d) => { out += d.toString("utf8"); });
-    child.on("close", () => { clearTimeout(timer); resolve(out.trim()); });
-    child.on("error", () => { clearTimeout(timer); resolve(""); });
-  });
+  } finally {
+    fs.promises.unlink(tmpWav).catch(() => { });
+  }
 }
 
 export async function transcribeOfflinePcm16k(
   pcmSamples: Int16Array
-): Promise<{ ok: boolean; text: string; engine: "whisper" | "windows_sapi"; error?: string }> {
+): Promise<{ ok: boolean; text: string; engine: "whisper_onnx_js" | "windows_sapi"; error?: string }> {
   if (!pcmSamples || pcmSamples.length < 3200) {
     return { ok: false, text: "", engine: "windows_sapi", error: "Audio clip too short." };
   }
-  const tmpWav = path.join(os.tmpdir(), `meera_off_stt_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.wav`);
-  await fs.promises.writeFile(tmpWav, buildWavFromPcm16(pcmSamples, 16000));
 
+  // Tier 1: Pure JS/ONNX Whisper (only loads locally if already cached, 0 network dependency)
   try {
-    const whisperOk = await ensureWhisperWorker();
-    if (whisperOk && whisperProc && !whisperProc.killed && whisperProc.stdin?.writable) {
-      const id = `w_${++whisperReqSeq}`;
-      const res = await new Promise<{ ok: boolean; text: string; error?: string }>((resolve) => {
-        const timer = setTimeout(() => {
-          pendingWhisperReqs.delete(id);
-          resolve({ ok: false, text: "", error: "Whisper timed out" });
-        }, 20000);
-        pendingWhisperReqs.set(id, (r) => { clearTimeout(timer); resolve(r); });
-        try {
-          whisperProc!.stdin!.write(JSON.stringify({ id, wav_path: tmpWav }) + "\n");
-        } catch {
-          clearTimeout(timer);
-          pendingWhisperReqs.delete(id);
-          resolve({ ok: false, text: "", error: "Failed writing to Whisper worker" });
-        }
-      });
-      if (res.ok && res.text.trim()) {
-        return { ok: true, text: res.text.trim(), engine: "whisper" };
+    const pipe = await loadWhisperPipeline(false);
+    if (pipe) {
+      const float32 = new Float32Array(pcmSamples.length);
+      for (let i = 0; i < pcmSamples.length; i++) {
+        float32[i] = pcmSamples[i] / 32768.0;
+      }
+      const res: any = await pipe(float32, { sampling_rate: 16000, task: "transcribe" });
+      const text = String(res?.text || "").trim();
+      if (text) {
+        return { ok: true, text, engine: "whisper_onnx_js" };
       }
     }
-
-    const sapiText = await runWindowsSapiStt(tmpWav);
-    if (sapiText) {
-      return { ok: true, text: sapiText, engine: "windows_sapi" };
-    }
-    return { ok: false, text: "", engine: whisperOk ? "whisper" : "windows_sapi", error: "No speech recognized offline." };
-  } finally {
-    fs.promises.unlink(tmpWav).catch(() => { });
+  } catch (e: any) {
+    console.warn("[Offline Whisper JS] Transcribe error:", e?.message || e);
   }
+
+  // Tier 2: Built-in Windows System.Speech offline dictation engine
+  const sapiText = await runWindowsSapiStt(pcmSamples);
+  if (sapiText) {
+    return { ok: true, text: sapiText, engine: "windows_sapi" };
+  }
+  return { ok: false, text: "", engine: "windows_sapi", error: "No speech recognized offline." };
 }
 
 // ---------------------------------------------------------------------------
@@ -633,7 +595,7 @@ const OFFLINE_TOOLS_OLLAMA = [
     type: "function",
     function: {
       name: "index_local_folder",
-      description: "Indexes a local folder into SQLite FTS5 for offline deep research.",
+      description: "Indexes a local folder into SQLite FTS4 for offline deep research.",
       parameters: {
         type: "object",
         properties: { folder_path: { type: "string" } }
@@ -644,7 +606,7 @@ const OFFLINE_TOOLS_OLLAMA = [
     type: "function",
     function: {
       name: "local_deep_research",
-      description: "Searches indexed local documents (FTS5 BM25) to answer questions from PC files offline.",
+      description: "Searches indexed local documents (FTS4 BM25) to answer questions from PC files offline.",
       parameters: {
         type: "object",
         properties: { query: { type: "string" }, folder_path: { type: "string" } },
@@ -718,7 +680,6 @@ export async function runOllamaOfflineTurn(opts: {
         stream: false,
         options: { temperature: 0.35 }
       };
-      // Include tools unless a previous retry already detected a model without tool support
       if (step === 0 || toolsUsed.length > 0) {
         payload.tools = OFFLINE_TOOLS_OLLAMA;
       }
