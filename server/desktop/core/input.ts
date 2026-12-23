@@ -12,11 +12,21 @@ export interface ClickVisualMeta {
   lingerMs?: number;
 }
 
-// Shared persistent HUD overlay daemon so every click renders in <5ms with 50 FPS dart tracking.
+// Shared persistent HUD overlay daemon so every click renders in <5ms with 50 FPS dart tracking
+// and executes glide + physical abort + click in compiled C# (~0.4s total, zero cold PS spawn).
 let sharedHudProc: ReturnType<typeof spawn> | null = null;
 let sharedHudReady = false;
 let sharedHudStartPromise: Promise<boolean> | null = null;
 let sharedHudActionSeq = 0;
+let sharedHudReqSeq = 0;
+const pendingHudClicks = new Map<string, (status: string) => void>();
+
+function flushPendingHudClicks(status: string) {
+  for (const [, cb] of pendingHudClicks) {
+    try { cb(status); } catch { }
+  }
+  pendingHudClicks.clear();
+}
 
 function resolveSharedPointerHudPath(): string | null {
   const candidates = [
@@ -57,10 +67,30 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
       let stdoutBuf = "";
       child.stdout?.on("data", (d) => {
         stdoutBuf += d.toString();
-        if (!sharedHudReady && stdoutBuf.includes("HUD_READY")) {
-          clearTimeout(timer);
-          sharedHudReady = true;
-          finish(true);
+        let nlIdx = stdoutBuf.indexOf("\n");
+        while (nlIdx !== -1) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (line.includes("HUD_READY")) {
+            if (!sharedHudReady) {
+              clearTimeout(timer);
+              sharedHudReady = true;
+              finish(true);
+            }
+          } else if (line.startsWith("HUD_CLICK_DONE:")) {
+            const rest = line.slice("HUD_CLICK_DONE:".length);
+            const sep = rest.indexOf(":");
+            if (sep > 0) {
+              const reqId = rest.slice(0, sep);
+              const status = rest.slice(sep + 1);
+              const cb = pendingHudClicks.get(reqId);
+              if (cb) {
+                pendingHudClicks.delete(reqId);
+                try { cb(status); } catch { }
+              }
+            }
+          }
+          nlIdx = stdoutBuf.indexOf("\n");
         }
       });
       child.on("close", () => {
@@ -68,6 +98,7 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
         if (sharedHudProc === child) {
           sharedHudProc = null;
           sharedHudReady = false;
+          flushPendingHudClicks("ERROR:HUD_CLOSED");
         }
         finish(false);
       });
@@ -76,6 +107,7 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
         if (sharedHudProc === child) {
           sharedHudProc = null;
           sharedHudReady = false;
+          flushPendingHudClicks("ERROR:HUD_ERROR");
         }
         finish(false);
       });
@@ -424,10 +456,82 @@ export class InputEngine {
     return { ok: true, x: rx, y: ry, result: `Cursor smoothly glided in an arc to (${rx}, ${ry}).` };
   }
 
+  private async glideClickFast(
+    x: number,
+    y: number,
+    button: string,
+    clicks: number,
+    smooth: boolean,
+    visualMeta?: ClickVisualMeta
+  ): Promise<{ ok: boolean; aborted?: boolean; result: string; x: number; y: number } | null> {
+    const ready = await ensurePointerHudDaemon();
+    if (!ready || !sharedHudProc || sharedHudProc.killed || !sharedHudProc.stdin?.writable) {
+      return null;
+    }
+    sharedHudActionSeq = (sharedHudActionSeq % 99) + 1;
+    const step = visualMeta?.step || String(sharedHudActionSeq).padStart(2, "0");
+    const reqId = `${Date.now()}_${++sharedHudReqSeq}`;
+    const rx = Math.round(x);
+    const ry = Math.round(y);
+    const payload = JSON.stringify({
+      cmd: "glide_click",
+      reqId,
+      cx: rx,
+      cy: ry,
+      bx: Math.round(visualMeta?.bounds?.x || 0),
+      by: Math.round(visualMeta?.bounds?.y || 0),
+      bw: Math.round(visualMeta?.bounds?.width || 0),
+      bh: Math.round(visualMeta?.bounds?.height || 0),
+      label: (visualMeta?.label || `Click (${rx}, ${ry})`).slice(0, 56),
+      step,
+      state: "gliding",
+      dur: "...",
+      linger: 3500,
+      smooth,
+      button,
+      clicks
+    });
+
+    const status = await new Promise<string>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingHudClicks.delete(reqId);
+        resolve("ERROR:TIMEOUT");
+      }, 4500);
+      pendingHudClicks.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      try {
+        sharedHudProc!.stdin!.write(payload + "\n");
+      } catch {
+        clearTimeout(timer);
+        pendingHudClicks.delete(reqId);
+        resolve("ERROR:WRITE");
+      }
+    });
+
+    if (status === "ABORT:ESC") {
+      return { ok: false, aborted: true, result: "Stopped: you pressed Esc twice before clicking.", x, y };
+    }
+    if (status === "ABORT:MOUSE") {
+      return { ok: false, aborted: true, result: "Stopped: you moved the mouse before clicking.", x, y };
+    }
+    if (status === "OK") {
+      const actDesc = clicks === 2 ? "Double-clicked" : "Clicked";
+      const btnDesc = button === "right" ? "right" : (button === "middle" ? "middle" : "left");
+      return { ok: true, result: `${actDesc} with ${btnDesc} mouse button at (${rx}, ${ry}).`, x, y };
+    }
+    return null;
+  }
+
   public async click(x?: number, y?: number, button: string = "left", clicks: number = 1, smooth: boolean = true, visualMeta?: ClickVisualMeta): Promise<{ ok: boolean; aborted?: boolean; result: string; x?: number; y?: number }> {
     const t0 = Date.now();
     let activeStep: string | undefined = visualMeta?.step;
     if (x !== undefined && y !== undefined) {
+      const fastRes = await this.glideClickFast(x, y, button, clicks, smooth, visualMeta);
+      if (fastRes) return fastRes;
+
+      // Fallback path only if HUD daemon failed to start/respond
       await ensurePointerHudDaemon();
       activeStep = this.showPointerHud(x, y, { ...visualMeta, step: activeStep, state: "gliding", lingerMs: 3500 });
       if (smooth) {
