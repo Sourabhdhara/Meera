@@ -404,6 +404,7 @@
       ? {
           bg: "#faf8f2",
           stroke: "#1e293b",
+          text: "#1e293b",
           fill: "#ffffff",
           muted: "#64748b",
           accent: "#0284c7",
@@ -415,6 +416,7 @@
       : {
           bg: "#0f161e",
           stroke: "#e2e8f0",
+          text: "#f8fafc",
           fill: "#182432",
           muted: "#94a3b8",
           accent: "#38bdf8",
@@ -1568,11 +1570,6 @@
   function renderCodePane(step) {
     codePane.style.fontFamily = boardFontFamily(step);
     const hasCode = !!(step && String(step.code || "").trim());
-    const notesSec = codePane.querySelector("#board-notes-section");
-    if (notesSec) {
-      notesSec.style.display = "none";
-      notesSec.innerHTML = "";
-    }
     codeBody.style.fontSize = `${Math.max(11, Math.min(22, notesFontPx - 3))}px`;
     if (!hasCode) {
       codePane.classList.add("hidden");
@@ -2834,12 +2831,12 @@
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const r = Math.round(spc.r ?? nums[2] ?? 40);
       next = `circle ${cx},${cy},${r}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
-    } else if (k === "ellipse") {
+    } else if (k === "ellipse" || k === "oval") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
       const rx = Math.round(spc.rx ?? nums[2] ?? 60);
       const ry = Math.round(spc.ry ?? nums[3] ?? 35);
-      next = `ellipse ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
+      next = `${k} ${cx},${cy},${rx},${ry}|${spc.label ?? spc.p1 ?? ""}|${overrideColor || spc.color || spc.p2 || ""}${fillSuffix}`;
     } else if (k === "diamond") {
       const cx = Math.round((spc.cx ?? nums[0] ?? 200) + dx);
       const cy = Math.round((spc.cy ?? nums[1] ?? 200) + dy);
@@ -4016,8 +4013,6 @@
     try { if (window.localStorage) window.localStorage.setItem("meera_board_font_px", String(notesFontPx)); } catch {}
     const sidePx = `${Math.max(11, Math.min(22, notesFontPx - 3))}px`;
     codeBody.style.fontSize = sidePx;
-    const notesSec = codePane.querySelector("#board-notes-section");
-    if (notesSec) notesSec.style.fontSize = sidePx;
     drawFrame();
   }
   if (btnFontDown) btnFontDown.addEventListener("click", () => adjustBoardFont(-2));
@@ -4092,12 +4087,12 @@
         const cy = ty(spec.cy ?? nums[1] ?? 200, elemIdx);
         const r = (spec.r ?? nums[2] ?? 40) * fitScale + 4;
         out.push({ elemIdx, tool: "highlight_shape", kind: "circle", cx, cy, r, minX: cx - r, minY: cy - r, maxX: cx + r, maxY: cy + r, label: String(spec.label ?? spec.p1 ?? "circle") });
-      } else if (kind === "ellipse") {
+      } else if (kind === "ellipse" || kind === "oval") {
         const cx = tx(spec.cx ?? nums[0] ?? 200);
         const cy = ty(spec.cy ?? nums[1] ?? 200, elemIdx);
         const rx = (spec.rx ?? nums[2] ?? 60) * fitScale + 4;
         const ry = (spec.ry ?? nums[3] ?? 35) * fitScale + 4;
-        out.push({ elemIdx, tool: "highlight_shape", kind: "ellipse", cx, cy, rx, ry, minX: cx - rx, minY: cy - ry, maxX: cx + rx, maxY: cy + ry, label: String(spec.label ?? spec.p1 ?? "ellipse") });
+        out.push({ elemIdx, tool: "highlight_shape", kind: "ellipse", cx, cy, rx, ry, minX: cx - rx, minY: cy - ry, maxX: cx + rx, maxY: cy + ry, label: String(spec.label ?? spec.p1 ?? kind) });
       } else if (kind === "diamond") {
         const cx = tx(spec.cx ?? nums[0] ?? 200);
         const cy = ty(spec.cy ?? nums[1] ?? 200, elemIdx);
@@ -4141,11 +4136,6 @@
       }
     }
     return out;
-  }
-
-  function findElementsInRect(step, rx, ry, rw, rh) {
-    const boxes = getSceneElementBoxes(step);
-    return boxes.filter((b) => b.minX <= rx + rw && b.maxX >= rx && b.minY <= ry + rh && b.maxY >= ry);
   }
 
   function extractHighlightedItems(step, paths) {

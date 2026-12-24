@@ -67,6 +67,7 @@ export class ControlMediaTool extends BaseTool {
 
   async run(args: { action: string }) {
     const res = await this.system.controlMedia(args.action);
+    if (!res.ok) this.fail(res.result || "Media playback action failed");
     return { result: res.result };
   }
 }
@@ -77,6 +78,7 @@ export class EmptyRecycleBinTool extends BaseTool {
 
   async run() {
     const res = await this.system.emptyRecycleBin();
+    if (!res.ok) this.fail(res.result || "Failed to empty Recycle Bin");
     return { result: res.result };
   }
 }
@@ -117,6 +119,7 @@ export class GetVolumeTool extends BaseTool {
 
   async run() {
     const res = await this.system.getVolume();
+    if (!res.ok) this.fail(res.result || "Failed reading system volume");
     return { result: res.result, volume: res.volume, is_muted: res.is_muted };
   }
 }
@@ -142,6 +145,7 @@ export class AdjustVolumeTool extends BaseTool {
       }
     }
     const res = await this.system.adjustVolume(delta);
+    if (!res.ok) this.fail(res.result || "Failed adjusting system volume");
     return { result: res.result, previous_volume: res.previous_volume, new_volume: res.new_volume };
   }
 }
@@ -153,6 +157,7 @@ export class SetVolumeTool extends BaseTool {
   async run(args: { level?: number; volume?: number }) {
     const lvl = typeof args?.level === "number" ? args.level : (typeof args?.volume === "number" ? args.volume : 50);
     const res = await this.system.setVolume(lvl);
+    if (!res.ok) this.fail(res.result || "Failed setting system volume");
     return { result: res.result, volume: res.volume };
   }
 }
@@ -163,6 +168,7 @@ export class ToggleMuteTool extends BaseTool {
 
   async run(args: { mute?: boolean }) {
     const res = await this.system.toggleMute(args.mute !== undefined ? Boolean(args.mute) : true);
+    if (!res.ok) this.fail(res.result || "Failed toggling mute");
     return { result: res.result };
   }
 }

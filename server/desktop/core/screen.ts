@@ -116,12 +116,57 @@ public class WinStationCapture {
 "@ -ErrorAction SilentlyContinue
 `;
 
+function writeCachedPsScript(filePath: string, body: string): void {
+  const normalized = body.trim();
+  try {
+    if (fs.existsSync(filePath) && fs.readFileSync(filePath, "utf8") === normalized) return;
+  } catch {}
+  fs.writeFileSync(filePath, normalized, "utf8");
+}
+
 export class ScreenEngine {
+  /** Converts an existing PNG capture into a compact JPEG Buffer without re-capturing the screen. */
+  public pngToJpgBuffer(pngPath: string): Promise<Buffer | null> {
+    if (!pngPath || !fs.existsSync(pngPath)) return Promise.resolve(null);
+    const tmpJpg = path.join(os.tmpdir(), `meera_vis_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.jpg`);
+    const safePng = pngPath.replace(/'/g, "''");
+    const safeJpg = tmpJpg.replace(/'/g, "''");
+    const ps = `
+      $ProgressPreference = 'SilentlyContinue';
+      Add-Type -AssemblyName System.Drawing
+      $bmp = [System.Drawing.Bitmap]::FromFile('${safePng}')
+      try {
+        $bmp.Save('${safeJpg}', [System.Drawing.Imaging.ImageFormat]::Jpeg)
+      } finally {
+        $bmp.Dispose()
+      }
+    `;
+    return new Promise((resolve) => {
+      const encoded = Buffer.from(ps.trim(), "utf16le").toString("base64");
+      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+        windowsHide: true,
+        stdio: ["ignore", "ignore", "ignore"]
+      });
+      const cleanup = () => { try { fs.unlinkSync(tmpJpg); } catch {} };
+      const timer = setTimeout(() => { try { child.kill(); } catch {} cleanup(); resolve(null); }, 4000);
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        let buf: Buffer | null = null;
+        if (code === 0 && fs.existsSync(tmpJpg)) {
+          try { buf = fs.readFileSync(tmpJpg); } catch {}
+        }
+        cleanup();
+        resolve(buf);
+      });
+      child.on("error", () => { clearTimeout(timer); cleanup(); resolve(null); });
+    });
+  }
+
   public capture(targetPath?: string): Promise<{ ok: boolean; path: string; width: number; height: number; result?: string; error?: string }> {
     const rawTarget = (targetPath || "").trim();
     const dest = rawTarget
-      ? (rawTarget.startsWith("~/")
-          ? path.resolve(path.join(os.homedir(), rawTarget.slice(2)))
+      ? (rawTarget === "~" || rawTarget.startsWith("~/") || rawTarget.startsWith("~\\")
+          ? path.resolve(path.join(os.homedir(), rawTarget.slice(1)))
           : (!/[\\/]/.test(rawTarget)
               ? path.join(os.homedir(), "Desktop", rawTarget)
               : path.resolve(rawTarget)))
@@ -134,7 +179,7 @@ export class ScreenEngine {
       const ps = `
         $ProgressPreference = 'SilentlyContinue';
         ${WIN_STATION_CAPTURE_CS}
-        $dest = "${dest.replace(/\\/g, "\\\\")}"
+        $dest = '${dest.replace(/'/g, "''")}'
         $ok = [WinStationCapture]::Capture($dest)
         if ($ok -and (Test-Path $dest)) {
           $w = [WinStationCapture]::GetSystemMetrics(0)
@@ -152,8 +197,19 @@ export class ScreenEngine {
       });
 
       let stdout = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch {}
+        resolve({ ok: false, path: dest, width: 0, height: 0, error: "Screenshot timed out." });
+      }, 8000);
       child.stdout.on("data", d => { stdout += d.toString(); });
+      child.stderr.on("data", () => {});
       child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
         if (code === 0 && fs.existsSync(dest) && fs.statSync(dest).size > 100) {
           const [w, h] = stdout.trim().split("|").map(Number);
           resolve({ ok: true, path: dest, width: w || 1920, height: h || 1080, result: `Screenshot saved to '${path.basename(dest)}'.` });
@@ -161,7 +217,12 @@ export class ScreenEngine {
           resolve({ ok: false, path: dest, width: 0, height: 0, error: "Failed capturing screenshot." });
         }
       });
-      child.on("error", err => resolve({ ok: false, path: dest, width: 0, height: 0, error: err.message }));
+      child.on("error", err => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, path: dest, width: 0, height: 0, error: err.message });
+      });
     });
   }
 
@@ -187,6 +248,241 @@ export class ScreenEngine {
         resolve({ width: w || 1920, height: h || 1080 });
       });
       child.on("error", () => resolve({ width: 1920, height: 1080 }));
+    });
+  }
+
+  /**
+   * Captures a tight high-res JPEG crop of screen rectangle (x, y, width, height) in logical/DPI-aware pixels
+   * so coarse-to-fine Vision refinement and neighbor icon inspection see crisp icon details.
+   */
+  public captureRegionJpg(
+    rx: number,
+    ry: number,
+    rw: number,
+    rh: number
+  ): Promise<{ ok: boolean; buffer?: Buffer; x: number; y: number; width: number; height: number }> {
+    const x = Math.max(0, Math.round(rx));
+    const y = Math.max(0, Math.round(ry));
+    const w = Math.max(40, Math.round(rw));
+    const h = Math.max(40, Math.round(rh));
+    return new Promise((resolve) => {
+      const ps = `
+        $ProgressPreference = 'SilentlyContinue';
+        Add-Type -ReferencedAssemblies "System.Drawing" @"
+        using System;
+        using System.Drawing;
+        using System.Drawing.Imaging;
+        using System.IO;
+        using System.Runtime.InteropServices;
+        using System.Threading;
+
+        public class WinRegionCrop {
+            [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+            [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+            [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop);
+            [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+            [DllImport("user32.dll")] public static extern int GetSystemMetrics(int smIndex);
+
+            public static string CaptureCrop(int rx, int ry, int rw, int rh) {
+                SetProcessDPIAware();
+                string b64 = "";
+                Thread t = new Thread(() => {
+                    IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+                    if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+                    try {
+                        int sw = GetSystemMetrics(0);
+                        int sh = GetSystemMetrics(1);
+                        int cx = Math.Max(0, Math.Min(rx, sw - 40));
+                        int cy = Math.Max(0, Math.Min(ry, sh - 40));
+                        int cw = Math.Min(rw, sw - cx);
+                        int ch = Math.Min(rh, sh - cy);
+                        using (Bitmap bmp = new Bitmap(cw, ch)) {
+                            using (Graphics g = Graphics.FromImage(bmp)) {
+                                g.CopyFromScreen(cx, cy, 0, 0, new Size(cw, ch));
+                            }
+                            using (MemoryStream ms = new MemoryStream()) {
+                                bmp.Save(ms, ImageFormat.Jpeg);
+                                b64 = cx + "|" + cy + "|" + cw + "|" + ch + "|" + Convert.ToBase64String(ms.ToArray());
+                            }
+                        }
+                    } finally {
+                        if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+                    }
+                });
+                t.SetApartmentState(ApartmentState.STA);
+                t.Start();
+                t.Join();
+                return b64;
+            }
+        }
+"@ -ErrorAction SilentlyContinue
+        [WinRegionCrop]::CaptureCrop(${x}, ${y}, ${w}, ${h})
+      `;
+      const encoded = Buffer.from(ps.trim(), "utf16le").toString("base64");
+      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let stdout = "";
+      const timer = setTimeout(() => { try { child.kill(); } catch {} resolve({ ok: false, x, y, width: w, height: h }); }, 4500);
+      child.stdout.on("data", (d) => { stdout += d.toString(); });
+      child.on("close", () => {
+        clearTimeout(timer);
+        const raw = stdout.trim();
+        const parts = raw.split("|");
+        if (parts.length >= 5 && parts[4]) {
+          resolve({
+            ok: true,
+            x: Number(parts[0]) || x,
+            y: Number(parts[1]) || y,
+            width: Number(parts[2]) || w,
+            height: Number(parts[3]) || h,
+            buffer: Buffer.from(parts.slice(4).join("|"), "base64")
+          });
+        } else {
+          resolve({ ok: false, x, y, width: w, height: h });
+        }
+      });
+      child.on("error", () => { clearTimeout(timer); resolve({ ok: false, x, y, width: w, height: h }); });
+    });
+  }
+
+  /**
+   * OpenUltron Set-of-Marks (_locate): Captures the live desktop and draws small crisp
+   * red numbered badges [1], [2], [3]... at the top-left corner of every clickable UIA/MSAA
+   * element (both named and unnamed!) so Vision only needs to read a badge number.
+   */
+  public renderSetOfMarksJpg(
+    marks: Array<{ id: number; x: number; y: number; width: number; height: number }>
+  ): Promise<{ ok: boolean; buffer?: Buffer; width: number; height: number }> {
+    const cleanMarks = (marks || [])
+      .filter((m) => Number.isFinite(m.id) && m.width > 0 && m.height > 0)
+      .slice(0, 150)
+      .map((m) => ({
+        id: Math.round(m.id),
+        x: Math.round(m.x),
+        y: Math.round(m.y),
+        w: Math.round(m.width),
+        h: Math.round(m.height)
+      }));
+    if (cleanMarks.length === 0) {
+      return Promise.resolve({ ok: false, width: 0, height: 0 });
+    }
+    const jsonStr = JSON.stringify(cleanMarks);
+    const psBody = `param([string]$MarksFile)
+$ProgressPreference = 'SilentlyContinue';
+Add-Type -ReferencedAssemblies "System.Drawing" @"
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+public class WinSomRenderer {
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int smIndex);
+
+    public static string Render(int[] ids, int[] xs, int[] ys, int[] ws, int[] hs) {
+        SetProcessDPIAware();
+        string res = "";
+        Thread t = new Thread(() => {
+            IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+            if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+            try {
+                int sw = Math.Max(400, GetSystemMetrics(0));
+                int sh = Math.Max(300, GetSystemMetrics(1));
+                using (Bitmap bmp = new Bitmap(sw, sh)) {
+                    using (Graphics g = Graphics.FromImage(bmp)) {
+                        g.CopyFromScreen(0, 0, 0, 0, new Size(sw, sh));
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (Font font = new Font("Segoe UI", 10f, FontStyle.Bold, GraphicsUnit.Pixel))
+                        using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(228, 220, 0, 0)))
+                        using (SolidBrush fgBrush = new SolidBrush(Color.White))
+                        using (Pen borderPen = new Pen(Color.FromArgb(210, 220, 38, 38), 1.5f)) {
+                            for (int i = 0; i < ids.Length; i++) {
+                                int bx = Math.Max(0, Math.Min(sw - 26, xs[i]));
+                                int by = Math.Max(0, Math.Min(sh - 16, ys[i]));
+                                int bw = Math.Max(4, Math.Min(ws[i], sw - bx));
+                                int bh = Math.Max(4, Math.Min(hs[i], sh - by));
+                                if (bw <= 340 && bh <= 180) {
+                                    g.DrawRectangle(borderPen, bx, by, bw, bh);
+                                }
+                                string txt = ids[i].ToString();
+                                SizeF sz = g.MeasureString(txt, font);
+                                int tagW = Math.Max(14, (int)Math.Ceiling(sz.Width) + 4);
+                                int tagH = 14;
+                                g.FillRectangle(bgBrush, bx, by, tagW, tagH);
+                                g.DrawString(txt, font, fgBrush, bx + 2, by + 1);
+                            }
+                        }
+                    }
+                    using (MemoryStream ms = new MemoryStream()) {
+                        bmp.Save(ms, ImageFormat.Jpeg);
+                        res = sw + "|" + sh + "|" + Convert.ToBase64String(ms.ToArray());
+                    }
+                }
+            } finally {
+                if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return res;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+$rawJson = [System.IO.File]::ReadAllText($MarksFile, [System.Text.Encoding]::UTF8)
+$arr = $rawJson | ConvertFrom-Json
+[int[]]$ids = @(); [int[]]$xs = @(); [int[]]$ys = @(); [int[]]$ws = @(); [int[]]$hs = @()
+foreach ($m in $arr) {
+  $ids += [int]$m.id; $xs += [int]$m.x; $ys += [int]$m.y; $ws += [int]$m.w; $hs += [int]$m.h
+}
+[WinSomRenderer]::Render($ids, $xs, $ys, $ws, $hs)
+`;
+    const psFile = path.join(os.tmpdir(), "meera_som_renderer_v2.ps1");
+    writeCachedPsScript(psFile, psBody);
+    const marksFile = path.join(os.tmpdir(), `meera_som_marks_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.json`);
+    fs.writeFileSync(marksFile, jsonStr, "utf8");
+
+    return new Promise((resolve) => {
+      let child: ReturnType<typeof spawn>;
+      try {
+        child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile, "-MarksFile", marksFile], {
+          windowsHide: true,
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+      } catch {
+        try { fs.unlinkSync(marksFile); } catch {}
+        resolve({ ok: false, width: 0, height: 0 });
+        return;
+      }
+      let stdout = "";
+      const cleanup = () => { try { fs.unlinkSync(marksFile); } catch {} };
+      const timer = setTimeout(() => { try { child.kill(); } catch {} cleanup(); resolve({ ok: false, width: 0, height: 0 }); }, 5000);
+      child.stdout?.on("data", (d) => { stdout += d.toString(); });
+      child.on("close", () => {
+        clearTimeout(timer);
+        cleanup();
+        const parts = stdout.trim().split("|");
+        if (parts.length >= 3 && parts[2]) {
+          resolve({
+            ok: true,
+            width: Number(parts[0]) || 1440,
+            height: Number(parts[1]) || 900,
+            buffer: Buffer.from(parts.slice(2).join("|"), "base64")
+          });
+        } else {
+          resolve({ ok: false, width: 0, height: 0 });
+        }
+      });
+      child.on("error", () => { clearTimeout(timer); cleanup(); resolve({ ok: false, width: 0, height: 0 }); });
     });
   }
 
@@ -236,23 +532,24 @@ export class ScreenEngine {
       ? path.resolve(sourceImagePath)
       : path.join(os.tmpdir(), `meera_unified_scan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.png`);
 
-    const ps = `
+    const psBody = `
+      param([string]$ImgFile, [int]$CustomFlag = 0)
       $ProgressPreference = 'SilentlyContinue';
       ${WIN_STATION_CAPTURE_CS}
 
-      $imgFile = [System.IO.Path]::GetFullPath("${tempCapture.replace(/\\/g, "\\\\")}")
-      ${isCustom ? `
-      if (-not (Test-Path $imgFile)) {
+      $imgFile = [System.IO.Path]::GetFullPath($ImgFile)
+      if ($CustomFlag -eq 1) {
+        if (-not (Test-Path $imgFile)) {
           Write-Output '{"width":1920,"height":1080,"items":[]}'
           exit 0
-      }
-      ` : `
-      $captured = [WinStationCapture]::Capture($imgFile)
-      if (-not $captured -or -not (Test-Path $imgFile)) {
+        }
+      } else {
+        $captured = [WinStationCapture]::Capture($imgFile)
+        if (-not $captured -or -not (Test-Path $imgFile)) {
           Write-Output '{"width":1920,"height":1080,"items":[]}'
           exit 0
+        }
       }
-      `}
 
       Add-Type -AssemblyName System.Runtime.WindowsRuntime
       [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
@@ -271,10 +568,45 @@ export class ScreenEngine {
           return $netTask.Result
       }
 
-      $storageFile = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($imgFile)) ([Windows.Storage.StorageFile])
+      $ocrTargetFile = $imgFile
+      $ocrScale = 2
+      $tempUpscaled = ""
+      try {
+        Add-Type -AssemblyName System.Drawing
+        $srcBmp = [System.Drawing.Bitmap]::FromFile($imgFile)
+        try {
+          $origW = [int]$srcBmp.Width
+          $origH = [int]$srcBmp.Height
+          if (($origW * 2) -gt 10000 -or ($origH * 2) -gt 10000) {
+            $ocrScale = 1
+          } else {
+            $tempUpscaled = [System.IO.Path]::Combine([System.IO.Path]::GetTempPath(), ("meera_ocr2x_" + [System.Guid]::NewGuid().ToString("N") + ".png"))
+            $upBmp = New-Object System.Drawing.Bitmap(($origW * 2), ($origH * 2))
+            try {
+              $gUp = [System.Drawing.Graphics]::FromImage($upBmp)
+              $gUp.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+              $gUp.DrawImage($srcBmp, 0, 0, ($origW * 2), ($origH * 2))
+              $gUp.Dispose()
+              $upBmp.Save($tempUpscaled, [System.Drawing.Imaging.ImageFormat]::Png)
+              $ocrTargetFile = $tempUpscaled
+            } finally {
+              $upBmp.Dispose()
+            }
+          }
+        } finally {
+          $srcBmp.Dispose()
+        }
+      } catch {
+        $ocrScale = 1
+        $ocrTargetFile = $imgFile
+      }
+
+      $storageFile = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ocrTargetFile)) ([Windows.Storage.StorageFile])
       $stream = Await ($storageFile.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
       $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
       $softwareBitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      try { $stream.Dispose() } catch {}
+      if ($tempUpscaled -and (Test-Path $tempUpscaled)) { Remove-Item $tempUpscaled -Force -ErrorAction SilentlyContinue }
 
       $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
       if (-not $engine) {
@@ -293,10 +625,10 @@ export class ScreenEngine {
         $wordList = @()
 
         foreach ($w in $line.Words) {
-          [double]$bx = $w.BoundingRect.X
-          [double]$by = $w.BoundingRect.Y
-          [double]$bw = $w.BoundingRect.Width
-          [double]$bh = $w.BoundingRect.Height
+          [double]$bx = $w.BoundingRect.X / $ocrScale
+          [double]$by = $w.BoundingRect.Y / $ocrScale
+          [double]$bw = $w.BoundingRect.Width / $ocrScale
+          [double]$bh = $w.BoundingRect.Height / $ocrScale
 
           if ($bx -lt $minX) { $minX = $bx }
           if ($by -lt $minY) { $minY = $by }
@@ -334,30 +666,51 @@ export class ScreenEngine {
         }
       }
 
-      ${isCustom ? "" : "Remove-Item $imgFile -Force -ErrorAction SilentlyContinue"}
+      if ($CustomFlag -eq 0 -and $imgFile -and (Test-Path $imgFile)) { Remove-Item $imgFile -Force -ErrorAction SilentlyContinue }
 
       $payload = [PSCustomObject]@{
-        width = [int]$decoder.PixelWidth
-        height = [int]$decoder.PixelHeight
+        width = [int]([math]::Round($decoder.PixelWidth / $ocrScale))
+        height = [int]([math]::Round($decoder.PixelHeight / $ocrScale))
         items = $items
       }
 
       $payload | ConvertTo-Json -Compress -Depth 4
     `;
 
+    const psFile = path.join(os.tmpdir(), "meera_ocr_scan_v2.ps1");
+    writeCachedPsScript(psFile, psBody);
+
     return new Promise((resolve) => {
-      const encoded = Buffer.from(ps.trim(), "utf16le").toString("base64");
-      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      const child = spawn("powershell.exe", [
+        "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+        "-File", psFile,
+        "-ImgFile", tempCapture,
+        "-CustomFlag", isCustom ? "1" : "0"
+      ], {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"]
       });
 
       let stdout = "";
-      child.stdout.on("data", d => { stdout += d.toString(); });
-      child.on("close", () => {
+      let settled = false;
+      const cleanupTemp = () => {
         if (!isCustom) {
           try { fs.unlinkSync(tempCapture); } catch {}
         }
+      };
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch {}
+        cleanupTemp();
+        resolve({ ok: false, elements: [], width: 1920, height: 1080, result: "OCR scan timed out." });
+      }, 12000);
+      child.stdout.on("data", d => { stdout += d.toString(); });
+      child.on("close", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupTemp();
         try {
           const sanitized = stdout.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "");
           const parsed = JSON.parse(sanitized.trim());
@@ -414,9 +767,10 @@ export class ScreenEngine {
         }
       });
       child.on("error", () => {
-        if (!isCustom) {
-          try { fs.unlinkSync(tempCapture); } catch {}
-        }
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupTemp();
         resolve({ ok: false, elements: [], width: 1920, height: 1080, result: "Scanner failed." });
       });
     });
@@ -451,11 +805,11 @@ export class ScreenEngine {
 
     if (!rawTgt) return { found: false };
 
-    // Check if target contains embedded ordinal request
-    if (rawTgt.includes("first")) return this.resolveTarget(elements, "", "first");
-    if (rawTgt.includes("second") || rawTgt.includes("2nd")) return this.resolveTarget(elements, "", "second");
-    if (rawTgt.includes("third") || rawTgt.includes("3rd")) return this.resolveTarget(elements, "", "third");
-    if (rawTgt.includes("last")) return this.resolveTarget(elements, "", "last");
+    // Match positional ordinal phrases only ("first", "1st result", "last item") — never labels like "First Name" or "Last Modified".
+    if (/^(?:the\s+)?(?:first|1st)(?:\s+(?:one|item|link|result|tab|option|row|button))?$/i.test(rawTgt)) return this.resolveTarget(elements, "", "first");
+    if (/^(?:the\s+)?(?:second|2nd)(?:\s+(?:one|item|link|result|tab|option|row|button))?$/i.test(rawTgt)) return this.resolveTarget(elements, "", "second");
+    if (/^(?:the\s+)?(?:third|3rd)(?:\s+(?:one|item|link|result|tab|option|row|button))?$/i.test(rawTgt)) return this.resolveTarget(elements, "", "third");
+    if (/^(?:the\s+)?last(?:\s+(?:one|item|link|result|tab|option|row|button))?$/i.test(rawTgt)) return this.resolveTarget(elements, "", "last");
 
     // OCR returns visible labels (for example "Save"), while the model often
     // describes the control as "Save button" or "Settings tab". Strip those
@@ -684,19 +1038,40 @@ export class ScreenEngine {
       }
     `;
 
+    const psFile = path.join(os.tmpdir(), `meera_winrt_ocr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}.ps1`);
+    try {
+      fs.writeFileSync(psFile, psScript.trim(), "utf8");
+    } catch (wErr: any) {
+      return Promise.resolve({ ok: false, error: wErr?.message || String(wErr) });
+    }
+
     return new Promise((resolve) => {
-      const encoded = Buffer.from(psScript, "utf16le").toString("base64");
-      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
+      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile], {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"]
       });
 
       let stdout = "";
       let stderr = "";
+      let settled = false;
+      const cleanupPs = () => { try { fs.unlinkSync(psFile); } catch {} };
+      const timeoutMs = Math.max(15000, Math.min(120000, (Number(pagesProcessed) || 1) * 8000));
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { child.kill(); } catch {}
+        cleanupPs();
+        resolve({ ok: false, error: `WinRT OCR timed out after ${Math.round(timeoutMs / 1000)}s.` });
+      }, timeoutMs);
+
       child.stdout.on("data", d => { stdout += d.toString(); });
       child.stderr.on("data", d => { stderr += d.toString(); });
 
       child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupPs();
         if (code === 0 && stdout.trim().length > 0) {
           resolve({ ok: true, text: stdout.trim(), pagesProcessed });
         } else {
@@ -704,7 +1079,13 @@ export class ScreenEngine {
         }
       });
 
-      child.on("error", (err) => resolve({ ok: false, error: err.message }));
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        cleanupPs();
+        resolve({ ok: false, error: err.message });
+      });
     });
   }
 

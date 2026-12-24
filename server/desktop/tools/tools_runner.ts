@@ -4,7 +4,7 @@ export class RunCommandTool extends BaseTool {
   name = "execute_command";
   description = "Executes a Windows shell / CMD command or batch script (e.g. 'dir', 'ipconfig', 'netstat', 'ping', 'where'). Captures stdout and stderr.";
 
-  async run(args: { command?: string; cmd?: string; code?: string; timeout_seconds?: number }) {
+  async run(args: { command?: string; cmd?: string; code?: string; timeout_seconds?: number; _cwd?: string }) {
     let cmd = "";
     if (args?.code && args.code.trim()) {
       cmd = args.code;
@@ -15,7 +15,8 @@ export class RunCommandTool extends BaseTool {
     }
 
     if (!cmd.trim()) this.fail("Command is required.");
-    const res = await this.script.runCommand(cmd, args?.timeout_seconds || 15);
+    const cwdOverride = typeof args?._cwd === "string" && args._cwd.trim() ? args._cwd.trim() : undefined;
+    const res = await this.script.runCommand(cmd, args?.timeout_seconds || 15, cwdOverride);
     if (!res.ok) this.fail(res.stderr || "Command failed");
     return { result: res.result, stdout: res.stdout, returncode: res.returncode };
   }
@@ -25,7 +26,7 @@ export class RunPowerShellScriptTool extends BaseTool {
   name = "execute_powershell_script";
   description = "Executes a PowerShell command or script to query Windows management instrumentation, check services, or perform system administration tasks.";
 
-  async run(args: { command?: string; script?: string; code?: string; timeout_seconds?: number }) {
+  async run(args: { command?: string; script?: string; code?: string; timeout_seconds?: number; _cwd?: string }) {
     // LLMs often put descriptive comments in 'command' and actual PowerShell code in 'code' or 'script'.
     // If 'code' or 'script' contains actual PowerShell syntax, prioritize it over a plain narrative 'command'.
     let s = "";
@@ -40,7 +41,8 @@ export class RunPowerShellScriptTool extends BaseTool {
     if (!s.trim()) this.fail("PowerShell script code is required.");
     // Respect the timeout decided dynamically by Gemini; default to 60s if unspecified
     const timeout = Math.max(5, args?.timeout_seconds || 60);
-    const res = await this.script.runPowerShell(s, timeout);
+    const cwdOverride = typeof args?._cwd === "string" && args._cwd.trim() ? args._cwd.trim() : undefined;
+    const res = await this.script.runPowerShell(s, timeout, cwdOverride);
     if (!res.ok) this.fail(res.stderr || "PowerShell script failed");
     return { result: res.result, stdout: res.stdout, returncode: res.returncode };
   }
@@ -125,10 +127,10 @@ export class TraceGitChangesTool extends BaseTool {
     } else if (mode === "diff") {
       gitCmd = `git diff --stat`;
     } else if (mode === "last_night") {
-      gitCmd = `git log --since="yesterday" --oneline && git diff --stat`;
+      gitCmd = `git log --since="yesterday" --oneline; if ($LASTEXITCODE -eq 0) { git diff --stat }`;
     }
 
-    const res = await this.script.runPowerShell(`Set-Location "${repoPath}"; ${gitCmd}`, 15);
+    const res = await this.script.runPowerShell(`Set-Location -LiteralPath '${repoPath.replace(/'/g, "''")}'; ${gitCmd}`, 15, repoPath);
     if (!res.ok) this.fail(res.stderr || "Git forensic trace failed");
     return { mode, output: res.stdout || res.result || "No changes or commits detected." };
   }

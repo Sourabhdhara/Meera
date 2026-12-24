@@ -40,24 +40,28 @@ updateAppearance();
 async function applyAnimationPreference() {
   const cachedCharacterTheme = localStorage.getItem('meera.characterTheme');
   if (cachedCharacterTheme) document.body.dataset.theme = cachedCharacterTheme;
-  try {
-    const res = await fetch('http://127.0.0.1:3000/api/settings', { signal: AbortSignal.timeout(2000) });
-    if (res.ok) {
-      const settings = await res.json();
-      document.body.classList.toggle('animations-disabled', settings.animations === false);
-      const characterTheme = settings.characterTheme || settings.theme;
-      if (characterTheme) {
-        document.body.dataset.theme = characterTheme;
-        localStorage.setItem('meera.characterTheme', characterTheme);
-        if (!settings.characterTheme && settings.theme) {
-          fetch('http://127.0.0.1:3000/api/settings', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ characterTheme: settings.theme })
-          }).catch(() => {});
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      const res = await fetch('http://127.0.0.1:3000/api/settings', { signal: AbortSignal.timeout(2000) });
+      if (res.ok) {
+        const settings = await res.json();
+        document.body.classList.toggle('animations-disabled', settings.animations === false);
+        const characterTheme = settings.characterTheme || settings.theme;
+        if (characterTheme) {
+          document.body.dataset.theme = characterTheme;
+          localStorage.setItem('meera.characterTheme', characterTheme);
+          if (!settings.characterTheme && settings.theme) {
+            fetch('http://127.0.0.1:3000/api/settings', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ characterTheme: settings.theme })
+            }).catch(() => {});
+          }
         }
+        return;
       }
-    }
-  } catch {}
+    } catch {}
+    if (attempt < 4) await new Promise((r) => setTimeout(r, 900));
+  }
 }
 applyAnimationPreference();
 
@@ -110,6 +114,7 @@ window.meeraLiveClient = liveClient;
 
 // Double click, single click (awaken/sleep), right click and dragging handlers
 let lastRightClick = 0;
+let rightClickTimer = null;
 let dragging = false;
 let dragStartX = 0;
 let dragStartY = 0;
@@ -126,6 +131,10 @@ meeraGif.addEventListener('contextmenu', (event) => {
   const now = Date.now();
   if (now - lastRightClick < 450) {
     // Double right-click -> close app
+    if (rightClickTimer) {
+      clearTimeout(rightClickTimer);
+      rightClickTimer = null;
+    }
     lastRightClick = 0;
     window.meera.close();
     return;
@@ -133,7 +142,9 @@ meeraGif.addEventListener('contextmenu', (event) => {
   lastRightClick = now;
 
   // Single right-click -> toggle awaken / sleep
-  setTimeout(() => {
+  if (rightClickTimer) clearTimeout(rightClickTimer);
+  rightClickTimer = setTimeout(() => {
+    rightClickTimer = null;
     if (lastRightClick === now && !hasDragged) {
       liveClient?.toggleAwaken();
     }
@@ -176,6 +187,7 @@ meeraGif.addEventListener('pointermove', (event) => {
 });
 
 function endDrag() {
+  if (!dragging) return;
   dragging = false;
   hasDragged = false;
   meeraGif.classList.remove('is-dragging', 'tilt-left', 'tilt-right');
@@ -183,7 +195,8 @@ function endDrag() {
 }
 
 meeraGif.addEventListener('pointerup', (event) => {
-  meeraGif.releasePointerCapture(event.pointerId);
+  if (!dragging) return;
+  try { meeraGif.releasePointerCapture(event.pointerId); } catch {}
   endDrag();
 });
 

@@ -448,8 +448,12 @@ async function loadSlot3State() {
           toggleBtn.className = 'action vault-secondary';
           toggleBtn.textContent = sch.enabled ? 'Pause' : 'Resume';
           toggleBtn.addEventListener('click', async () => {
-            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/toggle`, post({}));
-            await loadSlot3State();
+            try {
+              await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/toggle`, post({}));
+              await loadSlot3State();
+            } catch (err) {
+              showFeedback(err?.message || 'Failed to toggle schedule.', true);
+            }
           });
 
           const runBtn = document.createElement('button');
@@ -457,9 +461,13 @@ async function loadSlot3State() {
           runBtn.className = 'action';
           runBtn.textContent = 'Run Now';
           runBtn.addEventListener('click', async () => {
-            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/run`, post({}));
-            showFeedback(`Triggered schedule "${sch.label}".`);
-            await loadSlot3State();
+            try {
+              await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}/run`, post({}));
+              showFeedback(`Triggered schedule "${sch.label}".`);
+              await loadSlot3State();
+            } catch (err) {
+              showFeedback(err?.message || 'Failed to run schedule.', true);
+            }
           });
 
           const delBtn = document.createElement('button');
@@ -467,8 +475,12 @@ async function loadSlot3State() {
           delBtn.className = 'action vault-secondary';
           delBtn.textContent = 'Delete';
           delBtn.addEventListener('click', async () => {
-            await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}`, { method: 'DELETE' });
-            await loadSlot3State();
+            try {
+              await request(`/api/slot3/schedules/${encodeURIComponent(sch.id)}`, { method: 'DELETE' });
+              await loadSlot3State();
+            } catch (err) {
+              showFeedback(err?.message || 'Failed to delete schedule.', true);
+            }
           });
 
           btns.appendChild(toggleBtn);
@@ -574,34 +586,73 @@ document.querySelector('#btn-ext-llm-clear')?.addEventListener('click', async ()
   }
 });
 
+async function refreshBenLlmStatus() {
+  const providerEl = document.querySelector('#ben-llm-provider');
+  const modelEl = document.querySelector('#ben-llm-model');
+  const primaryEl = document.querySelector('#ben-llm-primary');
+  const statusEl = document.querySelector('#ben-llm-status');
+  if (!providerEl || !statusEl) return;
+  try {
+    const info = await request('/api/config/ben-llm');
+    providerEl.value = info.provider || 'none';
+    if (modelEl && info.model) modelEl.value = info.model;
+    if (primaryEl) primaryEl.checked = info.primary !== false;
+    statusEl.textContent = info.hasKey && info.provider === 'nvidia'
+      ? `Active for Ben: NVIDIA NIM (${info.model}) · ${info.primary ? 'Primary' : 'Fallback'}`
+      : 'Off — Ben uses Gemini Slot 3+ pool (or Groq fallback).';
+  } catch {
+    statusEl.textContent = 'Could not read Ben NVIDIA status.';
+  }
+}
+
+document.querySelector('#btn-ben-llm-save')?.addEventListener('click', async () => {
+  const providerEl = document.querySelector('#ben-llm-provider');
+  const keyEl = document.querySelector('#ben-llm-key');
+  const modelEl = document.querySelector('#ben-llm-model');
+  const primaryEl = document.querySelector('#ben-llm-primary');
+  const btn = document.querySelector('#btn-ben-llm-save');
+  if (!providerEl || !btn) return;
+  const typedKey = (keyEl?.value || '').trim();
+  const provider = providerEl.value === 'none' && typedKey ? 'nvidia' : providerEl.value;
+  btn.disabled = true;
+  try {
+    const res = await request('/api/config/ben-llm', post({
+      provider,
+      apiKey: typedKey,
+      model: (modelEl?.value || '').trim(),
+      primary: primaryEl ? Boolean(primaryEl.checked) : true
+    }));
+    if (keyEl) keyEl.value = '';
+    showFeedback(
+      res.provider === 'nvidia'
+        ? `Ben NVIDIA active: ${res.model} (${res.primary ? 'Primary' : 'Fallback'}).`
+        : 'Ben NVIDIA disabled (using Gemini pool).'
+    );
+    await refreshBenLlmStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not validate Ben NVIDIA key.', true);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.querySelector('#btn-ben-llm-clear')?.addEventListener('click', async () => {
+  try {
+    await request('/api/config/ben-llm', { method: 'DELETE' });
+    showFeedback('Ben NVIDIA disabled.');
+    await refreshBenLlmStatus();
+  } catch (err) {
+    showFeedback(err?.message || 'Could not disable Ben NVIDIA.', true);
+  }
+});
+
 document.querySelector('#close').addEventListener('click', () => {
   stopLogAutoRefresh();
   window.close();
 });
 
-async function refreshOfflineAndRagStatus() {
-  const modeEl = document.querySelector('#offline-mode-select');
-  const modelEl = document.querySelector('#offline-ollama-model');
-  const offStatusEl = document.querySelector('#offline-ai-status');
+async function refreshRagStatus() {
   const ragStatusEl = document.querySelector('#rag-index-status');
-  try {
-    const off = await request('/api/offline/status');
-    if (modeEl && off.settings?.offlineMode) modeEl.value = off.settings.offlineMode;
-    if (modelEl && !modelEl.value) modelEl.value = off.settings?.ollamaModel || off.ollama?.activeModel || '';
-    if (offStatusEl) {
-      const ollamaTxt = !off.ollama?.installed
-        ? 'Ollama: not installed'
-        : (off.ollama.models?.length
-          ? `Ollama: ready (${off.ollama.models.join(', ')})`
-          : (off.ollama.pullState?.running ? `Ollama pulling ${off.ollama.pullState.model}: ${off.ollama.pullState.status}` : 'Ollama: running (no models pulled yet)'));
-      const sttTxt = off.stt?.whisperBackend !== 'none'
-        ? `STT: ${off.stt.whisperBackend} (${off.stt.cachedModel || 'cached'})`
-        : (off.stt?.installState?.running ? `STT: ${off.stt.installState.status}` : 'STT: Windows SAPI (Download Whisper ONNX optional)');
-      offStatusEl.textContent = `${ollamaTxt} | ${sttTxt} | TTS: Windows Zira 24kHz`;
-    }
-  } catch {
-    if (offStatusEl) offStatusEl.textContent = 'Could not check Offline AI status.';
-  }
   try {
     const rag = await request('/api/rag/status');
     if (ragStatusEl) {
@@ -614,43 +665,6 @@ async function refreshOfflineAndRagStatus() {
   }
 }
 
-document.querySelector('#btn-offline-save')?.addEventListener('click', async () => {
-  const modeEl = document.querySelector('#offline-mode-select');
-  const modelEl = document.querySelector('#offline-ollama-model');
-  try {
-    await request('/api/offline/config', post({
-      offlineMode: modeEl?.value || 'auto',
-      ollamaModel: (modelEl?.value || '').trim()
-    }));
-    showFeedback('Offline AI configuration saved.');
-    await refreshOfflineAndRagStatus();
-  } catch (err) {
-    showFeedback(err?.message || 'Could not save offline configuration.', true);
-  }
-});
-
-document.querySelector('#btn-offline-pull')?.addEventListener('click', async () => {
-  const modelEl = document.querySelector('#offline-ollama-model');
-  const model = (modelEl?.value || '').trim() || 'qwen2.5:1.5b';
-  try {
-    const res = await request('/api/offline/pull-ollama', post({ model }));
-    showFeedback(res.message || `Pulling ${model}...`);
-    await refreshOfflineAndRagStatus();
-  } catch (err) {
-    showFeedback(err?.message || 'Failed starting Ollama pull.', true);
-  }
-});
-
-document.querySelector('#btn-offline-whisper')?.addEventListener('click', async () => {
-  try {
-    const res = await request('/api/offline/install-whisper', post({}));
-    showFeedback(res.message || 'Installing faster-whisper...');
-    await refreshOfflineAndRagStatus();
-  } catch (err) {
-    showFeedback(err?.message || 'Failed installing faster-whisper.', true);
-  }
-});
-
 document.querySelector('#btn-rag-index')?.addEventListener('click', async () => {
   const btn = document.querySelector('#btn-rag-index');
   const inp = document.querySelector('#rag-folders-input');
@@ -659,7 +673,7 @@ document.querySelector('#btn-rag-index')?.addEventListener('click', async () => 
   try {
     const res = await request('/api/rag/index', post({ folders: folders.length ? folders : undefined }));
     showFeedback(`Indexed ${res.files_indexed} files (${res.chunks_indexed} chunks); ${res.files_skipped_unchanged} unchanged.`);
-    await refreshOfflineAndRagStatus();
+    await refreshRagStatus();
   } catch (err) {
     showFeedback(err?.message || 'Folder indexing failed.', true);
   } finally {
@@ -670,14 +684,15 @@ document.querySelector('#btn-rag-index')?.addEventListener('click', async () => 
 document.querySelector('#btn-rag-clear')?.addEventListener('click', async () => {
   try {
     await request('/api/rag/index', { method: 'DELETE' });
-    showFeedback('Local FTS5 index cleared.');
-    await refreshOfflineAndRagStatus();
+    showFeedback('Local FTS4 index cleared.');
+    await refreshRagStatus();
   } catch (err) {
-    showFeedback(err?.message || 'Failed clearing FTS5 index.', true);
+    showFeedback(err?.message || 'Failed clearing FTS4 index.', true);
   }
 });
 
 void loadSettings();
 void refreshKeySummary();
+void refreshBenLlmStatus();
 void refreshExtLlmStatus();
-void refreshOfflineAndRagStatus();
+void refreshRagStatus();

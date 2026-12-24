@@ -1,12 +1,14 @@
 import path from "path";
 import fs from "fs";
-import { spawn, ChildProcessWithoutNullStreams } from "child_process";
+import net from "net";
+import { StringDecoder } from "string_decoder";
+import { spawn, execFileSync, ChildProcessWithoutNullStreams } from "child_process";
 import crossSpawn from "cross-spawn";
 import { getMcpConfigPath, getMcpCachePath, getWhatsAppDir, getMcpTokensDir } from "../server_paths";
 import { extractOAuthUrl, openExternalUrl } from "../url_opener";
 
 type ServerConfig = { id: string; name?: string; enabled?: boolean; transport: "stdio" | "http" | "sse"; command?: string; args?: string[]; workingDirectory?: string; environment?: Record<string, string>; url?: string };
-type Pending = { resolve: (v: any) => void; reject: (e: Error) => void };
+type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
 
 export class McpManager {
   private configs: ServerConfig[] = [];
@@ -14,6 +16,7 @@ export class McpManager {
   private pending = new Map<string, Pending>();
   private manuallyStopped = new Set<string>();
   private remoteUrls = new Map<string, string>();
+  private remoteConnected = new Set<string>();
   private inFlightStarts = new Map<string, Promise<any>>();
   private sequence = 0;
   private toolMapping = new Map<string, { server: string; original: string }>();
@@ -55,8 +58,16 @@ export class McpManager {
         void this.stop(id).catch((error) => console.warn(`[MCP] stop ${id}:`, (error as Error).message));
       }
     }
+    for (const id of Array.from(this.remoteConnected)) {
+      const config = this.configs.find((item) => item.id === id);
+      if (!config || config.enabled === false) {
+        this.remoteConnected.delete(id);
+        this.remoteUrls.delete(id);
+      }
+    }
     for (const config of this.configs.filter((item) => item.enabled !== false)) {
-      if (!this.processes.has(config.id) && !this.manuallyStopped.has(config.id) && !this.inFlightStarts.has(config.id)) {
+      const isRunning = this.processes.has(config.id) || this.remoteConnected.has(config.id);
+      if (!isRunning && !this.manuallyStopped.has(config.id) && !this.inFlightStarts.has(config.id)) {
         void this.start(config.id).catch((error) => console.warn(`[MCP] ${config.id}:`, (error as Error).message));
       }
     }
@@ -66,10 +77,31 @@ export class McpManager {
   private async rpc(id: string, method: string, params: any = {}, timeoutMs: number = 300000) {
     const child = this.processes.get(id); if (!child) throw new Error(`MCP server '${id}' is not running.`);
     const requestId = String(++this.sequence);
+    const reqKey = `${id}:${requestId}`;
     return new Promise<any>((resolve, reject) => {
-      this.pending.set(`${id}:${requestId}`, { resolve, reject });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }) + "\n");
-      setTimeout(() => { if (this.pending.delete(`${id}:${requestId}`)) reject(new Error(`MCP request timed out: ${method}`)); }, timeoutMs);
+      const timer = setTimeout(() => {
+        if (this.pending.delete(reqKey)) {
+          reject(new Error(`MCP request timed out: ${method}`));
+        }
+      }, timeoutMs);
+      this.pending.set(reqKey, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+        timer
+      });
+      try {
+        if (!child.stdin.writable) {
+          this.pending.delete(reqKey);
+          clearTimeout(timer);
+          reject(new Error(`MCP server '${id}' stdin is not connected.`));
+          return;
+        }
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: requestId, method, params }) + "\n");
+      } catch (wErr: any) {
+        this.pending.delete(reqKey);
+        clearTimeout(timer);
+        reject(new Error(`MCP server '${id}' write error: ${wErr?.message || wErr}`));
+      }
     });
   }
 
@@ -80,12 +112,14 @@ export class McpManager {
       const init = await this.remoteRpc(config.id, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "MEERA", version: "1.0.0" } });
       await this.remoteRpc(config.id, "notifications/initialized", {});
       const listed = await this.remoteRpc(config.id, "tools/list");
+      this.remoteConnected.add(config.id);
       return listed?.tools || init?.tools || [];
     }
     if (config.transport === "sse") {
       if (!config.url) throw new Error(`MCP server '${config.id}' has no URL.`);
       this.remoteUrls.set(config.id, config.url);
       const listed = await this.remoteRpc(config.id, "tools/list");
+      this.remoteConnected.add(config.id);
       return listed?.tools || [];
     }
     const command = process.platform === "win32" && config.command === "npx" ? "npx.cmd" : (config.command || "node");
@@ -147,10 +181,28 @@ export class McpManager {
       shell: false
     }) as ChildProcessWithoutNullStreams;
     this.processes.set(config.id, child);
+    const rejectPendingForServer = (reason: string) => {
+      const prefix = `${config.id}:`;
+      for (const [k, entry] of this.pending.entries()) {
+        if (k.startsWith(prefix)) {
+          this.pending.delete(k);
+          entry.reject(new Error(reason));
+        }
+      }
+    };
+    child.on("error", (err: any) => {
+      this.processes.delete(config.id);
+      rejectPendingForServer(`MCP server '${config.id}' process error: ${err?.message || err}`);
+    });
+    child.stdin.on("error", (err: any) => {
+      rejectPendingForServer(`MCP server '${config.id}' stdin error (${err?.code || err?.message || "broken pipe"})`);
+    });
     const openedAuthUrls = new Set<string>();
+    const stderrDecoder = new StringDecoder("utf8");
+    const stdoutDecoder = new StringDecoder("utf8");
     let stderrBuf = "";
     child.stderr.on("data", (chunk: Buffer) => {
-      stderrBuf += chunk.toString();
+      stderrBuf += stderrDecoder.write(chunk);
       const lines = stderrBuf.split(/\r?\n/);
       stderrBuf = lines.pop() || "";
       for (const txt of lines) {
@@ -189,7 +241,7 @@ export class McpManager {
           }
           continue;
         }
-        if (/authorization (?:complete|successful)|authentication successful|authenticated successfully|token stored to|using saved credentials/i.test(txt)) {
+        if (/authorization (?:complete|successful)|authentication successful|authenticated successfully|token stored to|using saved credentials|oauth callback timed out|oauth callback server closed|authorization failed|returned no refresh token/i.test(txt)) {
           this.pendingAuthUrls.delete(config.id);
           continue;
         }
@@ -209,7 +261,7 @@ export class McpManager {
     });
     let stdoutBuffer = "";
     child.stdout.on("data", (chunk: Buffer) => {
-      stdoutBuffer += chunk.toString();
+      stdoutBuffer += stdoutDecoder.write(chunk);
       const lines = stdoutBuffer.split("\n");
       stdoutBuffer = lines.pop() || "";
       for (const line of lines) {
@@ -218,17 +270,45 @@ export class McpManager {
           const msg = JSON.parse(line);
           if (msg.id != null) {
             const reqKey = `${config.id}:${msg.id}`;
-            this.pending.get(reqKey)?.resolve(msg.result ?? msg.error);
-            this.pending.delete(reqKey);
+            const entry = this.pending.get(reqKey);
+            if (entry) {
+              this.pending.delete(reqKey);
+              if (msg.error) {
+                const errMsg = typeof msg.error === "string" ? msg.error : (msg.error?.message || JSON.stringify(msg.error));
+                entry.reject(new Error(`MCP JSON-RPC error (${config.id}): ${errMsg}`));
+              } else {
+                entry.resolve(msg.result);
+              }
+            }
           }
         } catch {}
       }
     });
-    child.on("exit", () => this.processes.delete(config.id));
-    await this.rpc(config.id, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "MEERA", version: "1.0.0" } }, 25000);
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-    const listed = await this.rpc(config.id, "tools/list", {}, 25000);
-    return listed?.tools || [];
+    child.on("exit", (code, signal) => {
+      this.processes.delete(config.id);
+      rejectPendingForServer(`MCP server '${config.id}' exited (code=${code ?? "null"}, signal=${signal ?? "none"})`);
+    });
+    try {
+      await this.rpc(config.id, "initialize", { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "MEERA", version: "1.0.0" } }, 25000);
+      if (child.stdin.writable) {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      }
+      const listed = await this.rpc(config.id, "tools/list", {}, 25000);
+      return listed?.tools || [];
+    } catch (initErr) {
+      if (this.processes.get(config.id) === child) {
+        this.processes.delete(config.id);
+      }
+      rejectPendingForServer(`MCP server '${config.id}' initialization failed.`);
+      try {
+        if (process.platform === "win32" && child.pid) {
+          execFileSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore", timeout: 2000 });
+        } else {
+          child.kill("SIGTERM");
+        }
+      } catch {}
+      throw initErr;
+    }
   }
 
   private async remoteRpc(id: string, method: string, params: any = {}) {
@@ -236,9 +316,20 @@ export class McpManager {
     if (!url) throw new Error(`MCP server '${id}' is not connected.`);
     const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" }, body: JSON.stringify({ jsonrpc: "2.0", id: String(++this.sequence), method, params }) });
     if (!response.ok) throw new Error(`Remote MCP ${response.status}: ${await response.text()}`);
-    const body = await response.text();
-    const data = body.startsWith("data:") ? body.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trim()).join("") : body;
-    return JSON.parse(data || "{}").result;
+    const body = (await response.text()).trim();
+    let parsed: any = {};
+    if (/^(?:event:|data:|id:|:)/m.test(body) && body.includes("data:")) {
+      const dataLines = body.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
+      const lastPayload = dataLines[dataLines.length - 1] || "{}";
+      parsed = JSON.parse(dataLines.length === 1 ? lastPayload : (lastPayload.startsWith("{") ? lastPayload : dataLines.join("\n")));
+    } else if (body) {
+      parsed = JSON.parse(body);
+    }
+    if (parsed?.error) {
+      const errMsg = typeof parsed.error === "string" ? parsed.error : (parsed.error?.message || JSON.stringify(parsed.error));
+      throw new Error(`Remote MCP JSON-RPC error (${id}): ${errMsg}`);
+    }
+    return parsed?.result;
   }
 
   async start(id: string) {
@@ -247,23 +338,32 @@ export class McpManager {
     if (!config) throw new Error(`MCP server '${id}' is not configured.`);
     if (config.enabled === false) return { running: false, disabled: true, message: `MCP server '${id}' is disabled in mcp-servers.json.` };
     this.manuallyStopped.delete(id);
-    if (this.processes.has(id)) return { running: true };
+    if (this.processes.has(id) || this.remoteConnected.has(id)) return { running: true };
     const existingStart = this.inFlightStarts.get(id);
     if (existingStart) {
       const tools = await existingStart;
-      return { running: this.processes.has(id), tools };
+      return { running: this.processes.has(id) || this.remoteConnected.has(id), tools };
     }
     const startPromise = this.connect(config).finally(() => {
       this.inFlightStarts.delete(id);
     });
     this.inFlightStarts.set(id, startPromise);
     const tools = await startPromise;
-    return { running: this.processes.has(id), tools };
+    return { running: this.processes.has(id) || this.remoteConnected.has(id), tools };
   }
 
   async stop(id: string) {
     this.manuallyStopped.add(id);
     this.pendingAuthUrls.delete(id);
+    this.remoteConnected.delete(id);
+    this.remoteUrls.delete(id);
+    for (const [reqKey, p] of Array.from(this.pending.entries())) {
+      if (reqKey.startsWith(`${id}:`)) {
+        clearTimeout(p.timer);
+        this.pending.delete(reqKey);
+        p.reject(new Error(`MCP server '${id}' was stopped.`));
+      }
+    }
     const child = this.processes.get(id);
     if (child) {
       try {
@@ -283,8 +383,30 @@ export class McpManager {
   }
   status(id: string) {
     const child = this.processes.get(id);
-    const running = Boolean(child && !child.killed && child.exitCode === null);
+    const running = Boolean((child && !child.killed && child.exitCode === null) || this.remoteConnected.has(id));
     return { running, starting: !running && this.inFlightStarts.has(id), pid: child?.pid || null };
+  }
+
+  stopAllSync() {
+    this.remoteConnected.clear();
+    this.remoteUrls.clear();
+    for (const [reqKey, p] of Array.from(this.pending.entries())) {
+      clearTimeout(p.timer);
+      this.pending.delete(reqKey);
+      p.reject(new Error("MCP manager shutting down."));
+    }
+    for (const [id, child] of this.processes.entries()) {
+      this.manuallyStopped.add(id);
+      this.pendingAuthUrls.delete(id);
+      try {
+        if (process.platform === "win32" && child.pid) {
+          execFileSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore", timeout: 2000 });
+        } else if (!child.killed) {
+          child.kill("SIGTERM");
+        }
+      } catch {}
+    }
+    this.processes.clear();
   }
 
   async discover() {
@@ -429,8 +551,43 @@ export class McpManager {
       if (typeof value !== "string") return value;
       return value.replace(/^([A-Za-z]):\\\1:\\+/i, "$1:\\");
     }));
-    if (!current || current.killed || current.exitCode !== null) await this.start(id);
-    const alreadyPendingUrl = this.pendingAuthUrls.get(id);
+    const isRemote = this.remoteConnected.has(id);
+    if (!isRemote && (!current || current.killed || current.exitCode !== null)) await this.start(id);
+    const isLocalCallbackAlive = async (authUrl: string): Promise<boolean> => {
+      try {
+        const redirectRaw = new URL(authUrl).searchParams.get("redirect_uri");
+        if (!redirectRaw) return true;
+        const ru = new URL(redirectRaw);
+        const host = ru.hostname.toLowerCase();
+        if (host !== "localhost" && host !== "127.0.0.1" && host !== "::1") return true;
+        const port = Number(ru.port || (ru.protocol === "https:" ? 443 : 80));
+        if (!port) return false;
+        const checkHost = (targetHost: string) => new Promise<boolean>((resolve) => {
+          const sock = net.createConnection({ host: targetHost, port });
+          const done = (ok: boolean) => { try { sock.destroy(); } catch {} resolve(ok); };
+          sock.setTimeout(350);
+          sock.once("connect", () => done(true));
+          sock.once("timeout", () => done(false));
+          sock.once("error", () => done(false));
+        });
+        return (await checkHost("127.0.0.1")) || (await checkHost("::1"));
+      } catch {
+        return true;
+      }
+    };
+
+    let alreadyPendingUrl = original === "account_add" ? undefined : this.pendingAuthUrls.get(id);
+    if (alreadyPendingUrl) {
+      const alive = await isLocalCallbackAlive(alreadyPendingUrl);
+      if (!alive) {
+        console.warn(`[MCP Auth] Cached OAuth callback listener for '${id}' expired/closed; restarting '${id}' for a fresh OAuth URL...`);
+        this.pendingAuthUrls.delete(id);
+        await this.stop(id).catch(() => {});
+        await this.start(id);
+        await new Promise((r) => setTimeout(r, 900));
+        alreadyPendingUrl = this.pendingAuthUrls.get(id);
+      }
+    }
     if (alreadyPendingUrl) {
       openExternalUrl(alreadyPendingUrl);
       return {
@@ -444,11 +601,13 @@ export class McpManager {
     // Do not restart the MCP for a tool-level error. Invalid file paths,
     // rejected recipients, and WhatsApp API errors must be returned to Gemini
     // without disturbing the authenticated session.
-    const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload") || original.includes("delete_message")))
+    const callTimeoutMs = (id === "whatsapp" && (original.includes("send_file") || original.includes("upload") || original.includes("delete_message") || original.includes("generate_image")))
       ? 120000
-      : (id === "whatsapp" && original.includes("get_chat_messages"))
-        ? 45000
-        : 22000;
+      : (id === "whatsapp" && (original.includes("get_chat_messages") || original.includes("download_media") || original.includes("send_voice_note") || original.includes("transcribe_voice")))
+        ? 60000
+        : (id === "google-docs" && original === "account_add")
+          ? 120000
+          : 22000;
     const executeRpc = async () => (
       this.remoteUrls.has(id)
         ? await this.remoteRpc(id, "tools/call", { name: original, arguments: normalizedArgs })
@@ -473,9 +632,11 @@ export class McpManager {
           }]
         };
       }
-      // Self-healing: if a stdio MCP server died mid-session (EPIPE / closed / not connected),
-      // restart it once cleanly and retry the tool call automatically.
-      if (!this.remoteUrls.has(id) && !this.manuallyStopped.has(id) && /(?:not connected|epipe|broken pipe|exited|destroyed|closed)/i.test(errMsg)) {
+      // Self-healing: restart ONLY on actual stdio transport failures (never on JSON-RPC tool errors
+      // or non-idempotent outbound messaging tools).
+      const isTransportFailure = !/^MCP JSON-RPC error/i.test(errMsg) && /(?:not connected|epipe|broken pipe|exited|stdin error)/i.test(errMsg);
+      const isNonIdempotentSend = /send_message|send_voice_note|send_file|delete_message/i.test(original);
+      if (!this.remoteUrls.has(id) && !this.manuallyStopped.has(id) && isTransportFailure && !isNonIdempotentSend) {
         console.warn(`[MCP Self-Heal] Restarting '${id}' after transport error (${errMsg}) and retrying '${original}'...`);
         await this.stop(id).catch(() => {});
         await this.start(id);

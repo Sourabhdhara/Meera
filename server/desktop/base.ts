@@ -7,6 +7,7 @@ import { ScriptEngine } from "./core/script";
 import { CompanionEngine } from "./core/companion";
 import { NetworkEngine } from "./core/network";
 import { UIAutomationEngine } from "./core/uia";
+import { BrowserEngine, getSharedBrowserEngine } from "./core/browser";
 
 // ---------------------------------------------------------------------------
 // MEERA Desktop Control Agent — BaseTool Architecture
@@ -23,6 +24,7 @@ const _script = new ScriptEngine();
 const _companion = new CompanionEngine();
 const _network = new NetworkEngine();
 const _uia = new UIAutomationEngine();
+const _browser = getSharedBrowserEngine();
 
 export abstract class BaseTool {
   abstract name: string;
@@ -38,6 +40,7 @@ export abstract class BaseTool {
   public static companion: CompanionEngine = _companion;
   public static network: NetworkEngine = _network;
   public static uia: UIAutomationEngine = _uia;
+  public static browser: BrowserEngine = _browser;
 
   public get system(): SystemEngine { return BaseTool.system; }
   public get files(): FileEngine { return BaseTool.files; }
@@ -48,6 +51,7 @@ export abstract class BaseTool {
   public get companion(): CompanionEngine { return BaseTool.companion; }
   public get network(): NetworkEngine { return BaseTool.network; }
   public get uia(): UIAutomationEngine { return BaseTool.uia; }
+  public get browser(): BrowserEngine { return BaseTool.browser; }
 
   abstract run(args: Record<string, any>): Promise<any> | any;
 

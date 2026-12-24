@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import { UIAutomationEngine } from "./uia";
 
 export interface ClickVisualMeta {
@@ -31,9 +32,10 @@ function flushPendingHudClicks(status: string) {
 }
 
 function resolveSharedPointerHudPath(): string | null {
+  const curDir = typeof __dirname !== "undefined" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
     path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "pointer_hud.ps1"),
-    path.join(__dirname, "pointer_hud.ps1"),
+    path.join(curDir, "pointer_hud.ps1"),
     path.join(process.cwd(), "dist", "pointer_hud.ps1"),
     path.join(process.cwd(), "server", "desktop", "core", "pointer_hud.ps1")
   ];
@@ -65,7 +67,16 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
       );
       sharedHudProc = child;
       sharedHudReady = false;
-      const timer = setTimeout(() => finish(false), 6000);
+      const timer = setTimeout(() => {
+        if (!settled) {
+          if (sharedHudProc === child) {
+            sharedHudProc = null;
+            sharedHudReady = false;
+          }
+          try { if (!child.killed) child.kill(); } catch {}
+          finish(false);
+        }
+      }, 6000);
       let stdoutBuf = "";
       child.stdout?.on("data", (d) => {
         stdoutBuf += d.toString();
@@ -121,6 +132,24 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
   return sharedHudStartPromise;
 }
 
+export function shutdownPointerHudDaemon(): void {
+  activeSweepToken++;
+  flushPendingHudClicks("ERROR:HUD_SHUTDOWN");
+  const proc = sharedHudProc;
+  sharedHudProc = null;
+  sharedHudReady = false;
+  sharedHudStartPromise = null;
+  if (!proc) return;
+  try {
+    if (!proc.killed && proc.stdin?.writable) {
+      proc.stdin.write("{\"cmd\":\"quit\"}\n");
+    }
+  } catch {}
+  try {
+    if (!proc.killed) proc.kill();
+  } catch {}
+}
+
 // ---------------------------------------------------------------------------
 // InputEngine (Tier 4 Input & Keyboard / Mouse Perception Core)
 // Simulates keystrokes, shortcuts, curved arc cursor motion, physical abort
@@ -132,10 +161,6 @@ export class InputEngine {
   private currentScrollDirection: "down" | "up" = "down";
   private currentScrollSpeedPercent: number = 100; // baseline 100%
   private uiaGuard = new UIAutomationEngine();
-
-  private resolvePointerHudPath(): string | null {
-    return resolveSharedPointerHudPath();
-  }
 
   public async warmupPointerHud(): Promise<boolean> {
     return ensurePointerHudDaemon();
@@ -190,8 +215,13 @@ export class InputEngine {
     });
   }
 
-  public async clipboardSet(text: string): Promise<{ ok: boolean; result: string }> {
-    const encoded = Buffer.from(text, "utf8").toString("base64");
+  public async clipboardSet(text: string): Promise<{ ok: boolean; result: string; error?: string }> {
+    const safeText = String(text ?? "");
+    if (!safeText) {
+      await this.runPowerShell(`Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue; [System.Windows.Forms.Clipboard]::Clear()`);
+      return { ok: true, result: "Cleared clipboard (empty text)." };
+    }
+    const encoded = Buffer.from(safeText, "utf8").toString("base64");
     const ps = `
       $ProgressPreference = 'SilentlyContinue';
       Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
@@ -199,8 +229,9 @@ export class InputEngine {
       $str = [System.Text.Encoding]::UTF8.GetString($bytes)
       [System.Windows.Forms.Clipboard]::SetText($str)
     `;
-    await this.runPowerShell(ps);
-    return { ok: true, result: `Copied ${text.length} characters to clipboard.` };
+    const res = await this.runPowerShell(ps);
+    if (!res.ok) return { ok: false, result: "Failed copying text to clipboard.", error: "Clipboard write failed." };
+    return { ok: true, result: `Copied ${safeText.length} characters to clipboard.` };
   }
 
   public async clipboardGet(): Promise<{ ok: boolean; text: string }> {
@@ -272,7 +303,20 @@ export class InputEngine {
 
       // Numpad Numbers
       "num0": 0x60, "num1": 0x61, "num2": 0x62, "num3": 0x63, "num4": 0x64,
-      "num5": 0x65, "num6": 0x66, "num7": 0x67, "num8": 0x68, "num9": 0x69
+      "num5": 0x65, "num6": 0x66, "num7": 0x67, "num8": 0x68, "num9": 0x69,
+
+      // OEM punctuation & symbols (US standard layout)
+      ";": 0xBA, "semicolon": 0xBA,
+      "=": 0xBB, "equal": 0xBB, "equals": 0xBB, "plus": 0xBB,
+      ",": 0xBC, "comma": 0xBC,
+      "-": 0xBD, "minus": 0xBD, "dash": 0xBD, "hyphen": 0xBD,
+      ".": 0xBE, "period": 0xBE, "dot": 0xBE,
+      "/": 0xBF, "slash": 0xBF,
+      "`": 0xC0, "backtick": 0xC0, "tilde": 0xC0, "grave": 0xC0,
+      "[": 0xDB, "lbracket": 0xDB,
+      "\\": 0xDC, "backslash": 0xDC,
+      "]": 0xDD, "rbracket": 0xDD,
+      "'": 0xDE, "quote": 0xDE, "apostrophe": 0xDE
     };
 
     const parts = raw.toLowerCase().replace(/\s+/g, "").split("+");
@@ -299,8 +343,9 @@ export class InputEngine {
       return { ok: true, result: `Sent keystroke '${raw}'.` };
     }
 
-    const downCalls = codes.map(c => `[WinKb]::keybd_event(${c}, 0, 0, [UIntPtr]::Zero)`).join("\r\n");
-    const upCalls = [...codes].reverse().map(c => `[WinKb]::keybd_event(${c}, 0, 2, [UIntPtr]::Zero)`).join("\r\n");
+    const extendedVks = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5]);
+    const downCalls = codes.map(c => `[WinKb]::keybd_event(${c}, 0, ${extendedVks.has(c) ? 1 : 0}, [UIntPtr]::Zero)`).join("\r\n");
+    const upCalls = [...codes].reverse().map(c => `[WinKb]::keybd_event(${c}, 0, ${extendedVks.has(c) ? 3 : 2}, [UIntPtr]::Zero)`).join("\r\n");
 
     const ps = `
       $ProgressPreference = 'SilentlyContinue';
@@ -323,12 +368,6 @@ export class InputEngine {
       ${upCalls}
 
       if ($hDesk -ne [IntPtr]::Zero) { [WinKb]::CloseDesktop($hDesk) | Out-Null }
-
-      # Fallback to WScript.Shell SendKeys if keybd_event target is a console or protected window
-      try {
-        $ws = New-Object -ComObject WScript.Shell
-        ${codes.includes(0x0D) ? '$ws.SendKeys("{ENTER}")' : ''}
-      } catch {}
     `;
 
     await this.runPowerShell(ps);
@@ -348,18 +387,20 @@ export class InputEngine {
     if (await this.uiaGuard.isFocusedElementPassword()) {
       return { ok: false, result: "Blocked for safety: refusing to type into a Windows password field." };
     }
-    // If text looks like a path, URL, command, or contains special/unicode characters, use clean clipboard paste
+    // If text looks like a path, URL, command, or contains special/non-ASCII/unicode characters, use clean clipboard paste
     if (
+      /[^\x20-\x7E]/.test(text) ||
       text.includes("\\") || text.includes("/") || text.includes(":") ||
       text.includes("\n") || text.includes("\r") || text.includes('"') ||
-      text.includes("'") || text.length > 20
+      text.includes("'") || text.includes("$") || text.includes("`") || text.length > 20
     ) {
       return this.pasteText(text);
     }
 
     const escaped = text.replace(/[{}[\]()+^%~]/g, "{$&}");
-    const ps = `Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue; [System.Windows.Forms.SendKeys]::SendWait("${escaped.replace(/"/g, '""')}")`;
-    await this.runPowerShell(ps);
+    const ps = `Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue; [System.Windows.Forms.SendKeys]::SendWait('${escaped.replace(/'/g, "''")}')`;
+    const res = await this.runPowerShell(ps);
+    if (!res.ok) return { ok: false, result: "Failed typing text." };
     return { ok: true, result: `Typed ${text.length} characters.` };
   }
 
@@ -813,10 +854,20 @@ export class InputEngine {
 
   public async getMousePosition(): Promise<{ ok: boolean; x: number; y: number; screen_width: number; screen_height: number }> {
     const ps = `
+      Add-Type @"
+      using System;
+      using System.Runtime.InteropServices;
+      public class WinDpiCursor {
+        [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+      }
+"@ -ErrorAction SilentlyContinue
+      [WinDpiCursor]::SetProcessDPIAware() | Out-Null
       Add-Type -AssemblyName System.Windows.Forms
       $p = [System.Windows.Forms.Cursor]::Position
-      $s = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-      "$($p.X)|$($p.Y)|$($s.Width)|$($s.Height)"
+      $w = [WinDpiCursor]::GetSystemMetrics(0)
+      $h = [WinDpiCursor]::GetSystemMetrics(1)
+      "$($p.X)|$($p.Y)|$w|$h"
     `;
     const res = await this.runPowerShell(ps);
     const [x, y, w, h] = (res.stdout || "0|0|1920|1080").split("|").map(Number);

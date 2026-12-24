@@ -16,7 +16,7 @@ await esbuild.build({
   platform: "node",
   target: "node20",
   format: "cjs",
-  external: ["vite", "express", "ws", "@google/genai", "dotenv", "sql.js", "pdf-parse", "mammoth", "puppeteer-core", "onnxruntime-node", "@huggingface/transformers", "sharp"],
+  external: ["express", "ws", "@google/genai", "dotenv", "sql.js", "pdf-parse", "mammoth", "puppeteer-core", "onnxruntime-node", "sharp"],
   banner: {
     js: "process.env.NODE_ENV = process.env.NODE_ENV || 'production';",
   },

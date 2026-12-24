@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { spawn, exec } from "child_process";
+import { fileURLToPath } from "url";
 
 // ---------------------------------------------------------------------------
 // Workspace Detection Helper
@@ -13,7 +14,7 @@ function getWorkspaceRoot(): string {
   if (fs.existsSync(path.join(process.cwd(), "package.json"))) {
     return process.cwd();
   }
-  let curr = __dirname;
+  let curr = typeof __dirname !== "undefined" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 5; i++) {
     if (fs.existsSync(path.join(curr, "package.json"))) {
       return curr;
@@ -117,10 +118,13 @@ export class ScriptEngine {
           if (output.includes(marker)) {
             const cleanOutput = output.replace(marker, "").trim();
             try { fs.unlinkSync(wrapperFile); } catch {}
+            try { fs.unlinkSync(outputFile); } catch {}
             resolve({ ok: true, stderr: "", result: cleanOutput || "Visible PowerShell script completed.", output: cleanOutput, pid: child.pid });
             return;
           }
           if (Date.now() - startedAt > 600000) {
+            try { fs.unlinkSync(wrapperFile); } catch {}
+            try { fs.unlinkSync(outputFile); } catch {}
             resolve({ ok: false, stderr: "Visible PowerShell script did not finish within 600 seconds.", result: "Timed out waiting for visible PowerShell output.", pid: child.pid });
             return;
           }
@@ -134,15 +138,20 @@ export class ScriptEngine {
     });
   }
 
-  public runCommand(command: string, timeoutSeconds: number = 15): Promise<{ ok: boolean; stdout: string; stderr: string; returncode: number; result: string }> {
+  public runCommand(command: string, timeoutSeconds: number = 15, cwdOverride?: string): Promise<{ ok: boolean; stdout: string; stderr: string; returncode: number; result: string }> {
     const safetyErr = this.checkSafety(command);
     if (safetyErr) {
       return Promise.resolve({ ok: false, stdout: "", stderr: safetyErr, returncode: -1, result: safetyErr });
     }
+    const effectiveCwd = cwdOverride && fs.existsSync(cwdOverride) ? cwdOverride : this.workingDirectory;
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    delete cleanEnv.VSCODE_DEV;
 
     return new Promise((resolve) => {
-      exec(command, { timeout: timeoutSeconds * 1000, cwd: this.workingDirectory }, (err, stdout, stderr) => {
-        if (!err) this.rememberDirectoryChange(command);
+      exec(command, { timeout: timeoutSeconds * 1000, cwd: effectiveCwd, env: cleanEnv }, (err, stdout, stderr) => {
+        if (!err && !cwdOverride) this.rememberDirectoryChange(command);
         const out = (stdout || "").trim();
         const errOut = (stderr || "").trim();
         resolve({
@@ -156,27 +165,55 @@ export class ScriptEngine {
     });
   }
 
-  public runPowerShell(script: string, timeoutSeconds: number = 60): Promise<{ ok: boolean; stdout: string; stderr: string; returncode: number; result: string; running_time_ms?: number }> {
+  public runPowerShell(script: string, timeoutSeconds: number = 60, cwdOverride?: string): Promise<{ ok: boolean; stdout: string; stderr: string; returncode: number; result: string; running_time_ms?: number }> {
     const safetyErr = this.checkSafety(script);
     if (safetyErr) {
       return Promise.resolve({ ok: false, stdout: "", stderr: safetyErr, returncode: -1, result: safetyErr });
     }
+    const effectiveCwd = cwdOverride && fs.existsSync(cwdOverride) ? cwdOverride : this.workingDirectory;
 
     return new Promise((resolve) => {
       const startTime = Date.now();
       // Prepend ProgressPreference silencing to avoid CLIXML progress noise in stderr
       const cleanScript = `$ProgressPreference = 'SilentlyContinue';\r\n` + script;
-      const encoded = Buffer.from(cleanScript, "utf16le").toString("base64");
-      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
+      const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+      delete cleanEnv.ELECTRON_RUN_AS_NODE;
+      delete cleanEnv.VSCODE_DEV;
+
+      // Avoid Windows CreateProcessW 32k ENAMETOOLONG on large PowerShell scripts by using a temp -File when >3500 chars
+      let tempScriptPath = "";
+      let psArgs: string[];
+      if (cleanScript.length > 3500) {
+        tempScriptPath = path.join(os.tmpdir(), `meera_ps_${Date.now()}_${Math.random().toString(36).slice(2, 7)}.ps1`);
+        fs.writeFileSync(tempScriptPath, cleanScript, "utf8");
+        psArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", tempScriptPath];
+      } else {
+        const encoded = Buffer.from(cleanScript, "utf16le").toString("base64");
+        psArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded];
+      }
+
+      const cleanupTempScript = () => {
+        if (tempScriptPath) {
+          try { fs.unlinkSync(tempScriptPath); } catch {}
+          tempScriptPath = "";
+        }
+      };
+
+      const child = spawn("powershell.exe", psArgs, {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"],
-        cwd: this.workingDirectory
+        cwd: effectiveCwd,
+        env: cleanEnv
       });
 
       let stdout = "";
       let stderr = "";
+      let settled = false;
       const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
         try { child.kill("SIGKILL"); } catch {}
+        cleanupTempScript();
         const elapsed = Date.now() - startTime;
         resolve({
           ok: false,
@@ -192,7 +229,10 @@ export class ScriptEngine {
       child.stderr.on("data", d => { stderr += d.toString(); });
 
       child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        cleanupTempScript();
         const elapsed = Date.now() - startTime;
         const out = stdout.trim();
         const cleanErr = stderr.replace(/#<\s*CLIXML[\s\S]*?<\/Objs>/gi, "").trim();
@@ -215,7 +255,7 @@ export class ScriptEngine {
   }
 
   public async saveAutomation(name: string, code: string, language: string = "powershell", description: string = ""): Promise<{ ok: boolean; file: string; result: string }> {
-    const cleanName = name.trim().toLowerCase().replace(/[\s\-]/g, "_");
+    const cleanName = name.trim().toLowerCase().replace(/[^a-z0-9_]+/g, "_").replace(/^_+|_+$/g, "") || "automation_script";
     const lang = language.toLowerCase().trim();
     const ext = lang === "cmd" || lang === "batch" ? ".bat" : ".ps1";
     const filePath = path.join(this.automationsDir, `${cleanName}${ext}`);
@@ -270,17 +310,19 @@ export class ScriptEngine {
 
     const ext = path.extname(targetFile).toLowerCase();
     if (ext === ".ps1") {
-      const res = await this.runPowerShell(`& "${targetFile.replace(/\\/g, "\\\\")}"`, timeoutSeconds);
+      const res = await this.runPowerShell(`& '${targetFile.replace(/'/g, "''")}'`, timeoutSeconds);
       return { ok: res.ok, stdout: res.stdout, stderr: res.stderr, returncode: res.returncode, result: res.result };
     }
 
     return new Promise((resolve) => {
       exec(`"${targetFile}"`, { timeout: timeoutSeconds * 1000, cwd: this.workspaceRoot }, (err, stdout, stderr) => {
+        const errOut = stderr?.trim() || "";
         resolve({
           ok: !err,
           stdout: stdout?.trim() || "",
+          stderr: errOut,
           returncode: typeof err?.code === "number" ? err.code : (err ? 1 : 0),
-          result: stdout?.trim() || stderr?.trim() || `Executed automation script '${name}'.`
+          result: stdout?.trim() || errOut || `Executed automation script '${name}'.`
         });
       });
     });

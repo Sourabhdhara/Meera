@@ -5,12 +5,14 @@ import desktopSchemasRaw from "../desktop_schemas.json";
 export { SystemEngine } from "./core/system";
 export { FileEngine } from "./core/files";
 export { WindowEngine } from "./core/window";
-export { InputEngine } from "./core/input";
+export { InputEngine, shutdownPointerHudDaemon } from "./core/input";
 export { ScreenEngine } from "./core/screen";
 export { ScriptEngine } from "./core/script";
 export { CompanionEngine } from "./core/companion";
 export { NetworkEngine } from "./core/network";
-export { UIAutomationEngine } from "./core/uia";
+export { UIAutomationEngine, type UIElement } from "./core/uia";
+export { BrowserEngine, getSharedBrowserEngine, shutdownBrowserEngine, type BrowserInteractiveElement, type BrowserTabInfo } from "./core/browser";
+export { filterClickableSomElements, resolveUiaThenOcrTarget, type UnifiedPerceptionMatch } from "./core/perception";
 export { BaseTool } from "./base";
 
 // Import all derived tools
@@ -108,7 +110,13 @@ import {
   SearchWebHeadlessTool,
   SearchGoogleTool,
   SearchYouTubeTool,
-  PlayYouTubeTool
+  PlayYouTubeTool,
+  BrowserOpenTool,
+  BrowserReadTool,
+  BrowserClickTool,
+  BrowserTypeTool,
+  BrowserActionTool,
+  BrowserSwitchTabTool
 } from "./tools/tools_web";
 
 // Instantiate all derived tools
@@ -191,6 +199,12 @@ const toolsList: BaseTool[] = [
   new SearchGoogleTool(),
   new SearchYouTubeTool(),
   new PlayYouTubeTool(),
+  new BrowserOpenTool(),
+  new BrowserReadTool(),
+  new BrowserClickTool(),
+  new BrowserTypeTool(),
+  new BrowserActionTool(),
+  new BrowserSwitchTabTool(),
   new GetCurrentTimeTool(),
   new InspectRuntimeLogsTool()
 ];
@@ -261,6 +275,13 @@ export async function executeDesktopTool(name: string, args: Record<string, unkn
   }
   try {
     const res = await tool.run(args || {});
+    if (res && typeof res === "object" && (res as any).ok === false) {
+      const explicitErr =
+        typeof (res as any).error === "string" && (res as any).error.trim()
+          ? (res as any).error
+          : (typeof (res as any).result === "string" && (res as any).result.trim() ? (res as any).result : `Tool '${name}' failed.`);
+      return { ...res, ok: false, error: explicitErr };
+    }
     return { ok: true, ...res };
   } catch (err: any) {
     const errMsg = err?.message || String(err);

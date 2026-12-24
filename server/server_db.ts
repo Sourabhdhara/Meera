@@ -1,6 +1,7 @@
 import initSqlJs, { Database } from "sql.js";
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "url";
 import { dataFile } from "./server_paths";
 import { Memory, MemoryCategory, MemoryEpisode } from "./src/lib/memoryTypes";
 import { GeminiKeyPool, resolveGeminiKeyPool } from "./key_vault";
@@ -60,26 +61,36 @@ export function flushToDiskSync(): void {
             try { fs.copyFileSync(backupPath, `${dbPath}.backup.1`); } catch {}
           }
           const bakTmp = `${backupPath}.tmp.${nowMs}`;
-          writeFileSynced(bakTmp, existing);
-          fs.renameSync(bakTmp, backupPath);
-          lastBackupRotateAtMs = nowMs;
+          try {
+            writeFileSynced(bakTmp, existing);
+            fs.renameSync(bakTmp, backupPath);
+            lastBackupRotateAtMs = nowMs;
+          } finally {
+            try { if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp); } catch {}
+          }
         }
       } catch (backupErr) {
         console.warn("[SQLite] Could not refresh database backup:", backupErr);
       }
     }
     const tmpPath = `${dbPath}.tmp.${nowMs}`;
-    writeFileSynced(tmpPath, buffer);
-    fs.renameSync(tmpPath, dbPath);
+    try {
+      writeFileSynced(tmpPath, buffer);
+      fs.renameSync(tmpPath, dbPath);
+    } finally {
+      try { if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath); } catch {}
+    }
     // Seed initial backup immediately on first-ever save when no backup exists yet.
     if (!fs.existsSync(backupPath)) {
+      const bakTmp = `${backupPath}.tmp.${nowMs}`;
       try {
-        const bakTmp = `${backupPath}.tmp.${nowMs}`;
         writeFileSynced(bakTmp, buffer);
         fs.renameSync(bakTmp, backupPath);
         lastBackupRotateAtMs = nowMs;
       } catch (backupErr) {
         console.warn("[SQLite] Could not seed initial database backup:", backupErr);
+      } finally {
+        try { if (fs.existsSync(bakTmp)) fs.unlinkSync(bakTmp); } catch {}
       }
     }
   } catch (err) {
@@ -103,6 +114,7 @@ export async function getDb(): Promise<Database> {
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
+    try {
     const SQL = await initSqlJs();
     let db: Database;
     const dbPath = getDbPath();
@@ -345,6 +357,10 @@ export async function getDb(): Promise<Database> {
     // Initial flush to ensure meera.db exists physically on disk
     flushToDiskSync();
     return db;
+    } catch (initErr) {
+      initPromise = null;
+      throw initErr;
+    }
   })();
 
   return initPromise;
@@ -754,6 +770,7 @@ export async function dbSetSettingsPatch(patch: Record<string, unknown>): Promis
   const stmt = db.prepare("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?);");
 
   for (const [key, val] of Object.entries(patch)) {
+    if (val === undefined) continue;
     stmt.run([key, JSON.stringify(val), now]);
   }
   stmt.free();
@@ -782,14 +799,17 @@ export async function dbRemoveObsoleteSettings(): Promise<void> {
 // Core Directives & Seed Management
 // ---------------------------------------------------------------------------
 
-function syncCoreDirectives(db: Database): void {
+let lastSyncedDirectivesKey = "";
+
+function syncCoreDirectives(db: Database, skipIfUnchanged: boolean = false): void {
   try {
     const root = process.env.MEERA_APP_ROOT || process.cwd();
+    const curDir = typeof __dirname !== "undefined" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
     const seedCandidates = [
       path.join(root, "server", "data", "default_directives.json"),
       path.join(root, "dist", "data", "default_directives.json"),
-      path.join(__dirname, "data", "default_directives.json"),
-      path.join(__dirname, "..", "server", "data", "default_directives.json"),
+      path.join(curDir, "data", "default_directives.json"),
+      path.join(curDir, "..", "server", "data", "default_directives.json"),
       path.join(process.cwd(), "server", "data", "default_directives.json")
     ];
     let seedFile = "";
@@ -801,6 +821,12 @@ function syncCoreDirectives(db: Database): void {
     }
     if (!seedFile) {
       console.warn("[Core Directives] default_directives.json not found on disk; skipping seed.");
+      return;
+    }
+
+    const st = fs.statSync(seedFile);
+    const cacheKey = `${seedFile}:${st.mtimeMs}:${st.size}`;
+    if (skipIfUnchanged && lastSyncedDirectivesKey === cacheKey) {
       return;
     }
 
@@ -850,6 +876,7 @@ function syncCoreDirectives(db: Database): void {
       }
     }
 
+    lastSyncedDirectivesKey = cacheKey;
     scheduleSave();
     console.log(`[Core Directives] Successfully synced ${directives.length} directives into SQLite.`);
   } catch (err: any) {
@@ -859,8 +886,8 @@ function syncCoreDirectives(db: Database): void {
 
 export async function dbGetCoreDirectives(maxPriority: number = 2): Promise<string[]> {
   const db = await getDb();
-  // Always ensure fresh sync from default_directives.json if updated
-  syncCoreDirectives(db);
+  // Sync only when default_directives.json changed on disk.
+  syncCoreDirectives(db, true);
   const stmt = db.prepare("SELECT directive FROM core_directives WHERE priority <= ? ORDER BY priority ASC, id ASC;");
   stmt.bind([maxPriority]);
   const directives: string[] = [];

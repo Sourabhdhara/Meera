@@ -3,6 +3,21 @@ import * as path from "path";
 import * as fs from "fs";
 import { spawn, exec } from "child_process";
 import { openExternalUrl } from "../../url_opener";
+import { repairTruncatedUserHomePath } from "./files";
+
+/** Strip Electron/VSCode Node flags so launched GUI apps never run as bare Node and exit 9. */
+function cleanDesktopEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  delete env.VSCODE_DEV;
+  return env;
+}
+
+function isStartAppsAppId(val: string): boolean {
+  const v = String(val || "").trim();
+  if (!v) return false;
+  return !/[\\/:]|uninstall|msiexec|\.(?:exe|bat|cmd|msi)\b/i.test(v);
+}
 
 // ---------------------------------------------------------------------------
 // SystemEngine (Tier 1-4 Direct Soul Core)
@@ -226,7 +241,11 @@ export class SystemEngine {
           const list = Array.isArray(raw) ? raw : [raw];
           for (const item of list) {
             if (item?.Name && item?.AppID) {
-              this.installedAppsCatalog[String(item.Name).trim().toLowerCase()] = String(item.AppID).trim();
+              const key = String(item.Name).trim().toLowerCase();
+              const val = String(item.AppID).trim();
+              if (!this.installedAppsCatalog[key] || isStartAppsAppId(val)) {
+                this.installedAppsCatalog[key] = val;
+              }
             }
           }
           this.catalogLoaded = true;
@@ -239,25 +258,39 @@ export class SystemEngine {
     const clean = appName.trim();
     if (!clean) return { ok: false, error: "App name cannot be empty." };
     const lower = clean.toLowerCase().replace(/\.exe$/i, "");
+    const env = cleanDesktopEnv();
 
     // 1. Folder shortcuts
     if (lower === "downloads" || lower === "downloads folder") {
-      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Downloads")], { detached: true, stdio: "ignore" }).unref();
+      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Downloads")], { detached: true, stdio: "ignore", env }).unref();
       return { ok: true, result: "Opened Downloads in File Explorer." };
     }
     if (lower === "desktop" || lower === "desktop folder") {
-      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Desktop")], { detached: true, stdio: "ignore" }).unref();
+      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Desktop")], { detached: true, stdio: "ignore", env }).unref();
       return { ok: true, result: "Opened Desktop in File Explorer." };
     }
     if (lower === "documents" || lower === "documents folder") {
-      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Documents")], { detached: true, stdio: "ignore" }).unref();
+      spawn("cmd.exe", ["/c", "start", "", path.join(os.homedir(), "Documents")], { detached: true, stdio: "ignore", env }).unref();
       return { ok: true, result: "Opened Documents in File Explorer." };
     }
 
-    // 2. Direct folder or file path
-    if (fs.existsSync(clean)) {
-      spawn("cmd.exe", ["/c", "start", "", path.resolve(clean)], { detached: true, stdio: "ignore" }).unref();
-      return { ok: true, result: `Successfully launched '${path.basename(clean)}'.` };
+    // 1b. Direct Antigravity IDE binary resolution (Electron GUI needs ELECTRON_RUN_AS_NODE stripped)
+    if (lower === "antigravity" || lower === "antigravity ide" || lower === "antigravityide") {
+      const candidates = [
+        path.join(process.env.LOCALAPPDATA || "", "Programs", "Antigravity IDE", "Antigravity IDE.exe"),
+        path.join(process.env.LOCALAPPDATA || "", "Programs", "Antigravity", "Antigravity.exe")
+      ].filter((p) => p && fs.existsSync(p));
+      if (candidates.length > 0) {
+        spawn(candidates[0], args, { detached: true, stdio: "ignore", env }).unref();
+        return { ok: true, result: `Successfully launched ${path.basename(candidates[0])}.` };
+      }
+    }
+
+    // 2. Direct folder or file path (recovering truncated C:\Users\<prefix> typos)
+    const repairedLaunchPath = repairTruncatedUserHomePath(clean);
+    if (fs.existsSync(repairedLaunchPath)) {
+      spawn("cmd.exe", ["/c", "start", "", path.resolve(repairedLaunchPath)], { detached: true, stdio: "ignore", env }).unref();
+      return { ok: true, result: `Successfully launched '${path.basename(repairedLaunchPath)}'.` };
     }
 
     // 3. Known Aliases & URI protocols (e.g. ms-settings:, ms-windows-store:, ms-copilot:)
@@ -268,15 +301,16 @@ export class SystemEngine {
     if ((target.includes(":") && !target.endsWith(".exe") && !fs.existsSync(target)) || target.toLowerCase().endsWith(".msc")) {
       spawn("cmd.exe", ["/c", "start", "", target], {
         detached: true,
-        stdio: "ignore"
+        stdio: "ignore",
+        env
       }).unref();
       return { ok: true, result: `Successfully opened ${clean}.` };
     }
 
     // 4. Windows Installed Apps Catalog (O(1) in-memory resolution)
-    if (this.installedAppsCatalog[lower]) {
+    if (this.installedAppsCatalog[lower] && isStartAppsAppId(this.installedAppsCatalog[lower])) {
       const appId = this.installedAppsCatalog[lower];
-      spawn("cmd.exe", ["/c", "start", "", `shell:AppsFolder\\${appId}`], { detached: true, stdio: "ignore" }).unref();
+      spawn("cmd.exe", ["/c", "start", "", `shell:AppsFolder\\${appId}`], { detached: true, stdio: "ignore", env }).unref();
       return { ok: true, result: `Successfully launched ${clean}.` };
     }
 
@@ -284,8 +318,8 @@ export class SystemEngine {
     const normQuery = lower.replace(/[\s\-_]/g, "");
     for (const [title, appId] of Object.entries(this.installedAppsCatalog)) {
       const normTitle = title.replace(/[\s\-_]/g, "");
-      if (normQuery === normTitle || (normQuery.length >= 3 && normTitle.includes(normQuery))) {
-        spawn("cmd.exe", ["/c", "start", "", `shell:AppsFolder\\${appId}`], { detached: true, stdio: "ignore" }).unref();
+      if ((normQuery === normTitle || (normQuery.length >= 3 && normTitle.includes(normQuery))) && isStartAppsAppId(appId)) {
+        spawn("cmd.exe", ["/c", "start", "", `shell:AppsFolder\\${appId}`], { detached: true, stdio: "ignore", env }).unref();
         return { ok: true, result: `Successfully launched ${title}.` };
       }
     }
@@ -298,7 +332,7 @@ export class SystemEngine {
     }
 
     // 6. Direct shell start fallback
-    spawn("cmd.exe", ["/c", "start", "", target, ...args], { detached: true, stdio: "ignore" }).unref();
+    spawn("cmd.exe", ["/c", "start", "", target, ...args], { detached: true, stdio: "ignore", env }).unref();
     return { ok: true, result: `Launched ${clean}.` };
   }
 
@@ -729,9 +763,9 @@ ${AUDIO_CSHARP_DEF}
       raw = path.join(os.homedir(), raw.slice(1));
     }
 
-    // 3. Resolve cleanly to normalized Windows path (with LLM markdown \_ and user-home fallbacks)
+    // 3. Resolve cleanly to normalized Windows path (with truncated C:\Users\<prefix>, markdown \_, and home fallbacks)
     const resolveCandidates = (p: string): string => {
-      const normalized = path.resolve(p);
+      const normalized = repairTruncatedUserHomePath(path.resolve(p));
       if (fs.existsSync(normalized)) return normalized;
       if (normalized.includes("\\_")) {
         const unescaped = normalized.replace(/\\_/g, "_");
@@ -765,10 +799,10 @@ ${AUDIO_CSHARP_DEF}
         if (fs.statSync(resolvedPath).isDirectory()) {
           return { ok: false, path: resolvedPath, error: `'${resolvedPath}' is a folder, not a file, so it cannot be opened in Notepad.` };
         }
-        spawn("notepad.exe", [resolvedPath], { detached: true, stdio: "ignore" }).unref();
+        spawn("notepad.exe", [resolvedPath], { detached: true, stdio: "ignore", env: cleanDesktopEnv() }).unref();
         return { ok: true, path: resolvedPath, result: `Opened '${path.basename(resolvedPath)}' in Notepad for safe viewing.` };
       }
-      spawn("cmd.exe", ["/c", "start", "", resolvedPath], { detached: true, stdio: "ignore" }).unref();
+      spawn("cmd.exe", ["/c", "start", "", resolvedPath], { detached: true, stdio: "ignore", env: cleanDesktopEnv() }).unref();
       return { ok: true, path: resolvedPath, result: `Successfully opened '${path.basename(resolvedPath)}'.` };
     } catch (e: any) {
       return { ok: false, path: resolvedPath, error: `Failed to open path: ${e?.message || e}` };

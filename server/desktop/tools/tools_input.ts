@@ -1,4 +1,5 @@
 import { BaseTool } from "../base";
+import { resolveUiaThenOcrTarget } from "../core/perception";
 
 export class CopyClipboardTool extends BaseTool {
   name = "copy_to_clipboard";
@@ -36,6 +37,7 @@ export class TypeTextTool extends BaseTool {
 
   async run(args: { text: string }) {
     const res = await this.input.typeText(args.text);
+    if (!res.ok) this.fail(res.result || "Typing blocked or failed");
     return { result: res.result };
   }
 }
@@ -49,10 +51,12 @@ export class PasteTextTool extends BaseTool {
       this.fail("Text to paste cannot be empty.");
     }
     if (args.window_title) {
-      await this.window.focus(args.window_title);
+      const f = await this.window.focus(args.window_title);
+      if (!f.ok) this.fail(f.error || `Window '${args.window_title}' not found`);
       await new Promise(r => setTimeout(r, 250));
     }
     const res = await this.input.pasteText(args.text);
+    if (!res.ok) this.fail(res.result || "Paste blocked or failed");
     return { result: res.result };
   }
 }
@@ -87,8 +91,19 @@ export class ClickMouseTool extends BaseTool {
   name = "click_mouse";
   description = "Clicks the mouse button at specified (x, y) coordinates or at current position (supports single, double, right click).";
 
-  async run(args: { x?: number; y?: number; button?: string; clicks?: number }) {
-    const res = await this.input.click(args.x, args.y, args.button, args.clicks);
+  async run(args: { x?: number | string; y?: number | string; button?: string; clicks?: number }) {
+    let px: number | undefined;
+    let py: number | undefined;
+    if (args?.x !== undefined && args?.x !== null && String(args.x).trim() !== "") {
+      px = Number(args.x);
+      if (!Number.isFinite(px)) this.fail(`Invalid click_mouse x coordinate: '${args.x}'`);
+    }
+    if (args?.y !== undefined && args?.y !== null && String(args.y).trim() !== "") {
+      py = Number(args.y);
+      if (!Number.isFinite(py)) this.fail(`Invalid click_mouse y coordinate: '${args.y}'`);
+    }
+    const res = await this.input.click(px, py, args.button, args.clicks);
+    if (!res.ok) this.fail(res.result || "Click failed or aborted");
     return { result: res.result, x: res.x, y: res.y };
   }
 }
@@ -126,66 +141,16 @@ export class ClickScreenElementTool extends BaseTool {
     const action = args?.action || "click";
     const ordinal = args?.ordinal;
 
-    let targetCx: number | undefined;
-    let targetCy: number | undefined;
-    let targetBounds: { x: number; y: number; width: number; height: number } | undefined;
-    let targetLabel: string = target || ordinal || "item";
-    let perceptionMethod = "none";
-    let bestScore = -1;
-    let uiaCount = 0;
-    let ocrCount = 0;
-
-    // -------------------------------------------------------------
-    // Tier 1: Windows UI Automation against Active Foreground Window
-    // -------------------------------------------------------------
-    try {
-      const uiaScan = await this.uia.getForegroundElements();
-      if (uiaScan.ok && uiaScan.elements.length > 0) {
-        uiaCount = uiaScan.elements.length;
-        const uiaMatch = this.uia.resolveTarget(uiaScan.elements, target, ordinal);
-        if (uiaMatch.found && uiaMatch.cx !== undefined && uiaMatch.cy !== undefined) {
-          targetCx = uiaMatch.cx;
-          targetCy = uiaMatch.cy;
-          targetBounds = uiaMatch.element?.bounds;
-          targetLabel = `${uiaMatch.element?.name || target} [${uiaMatch.element?.type || "Control"}]`;
-          perceptionMethod = `Windows UI Automation (${uiaMatch.strategy || "direct"})`;
-          bestScore = uiaMatch.score ?? 0.9;
-        }
-      }
-    } catch {}
-
-    // -------------------------------------------------------------
-    // Tier 2: Check Windows Native OCR too (unless UIA already found a near-exact match)
-    // and pick whichever has higher bilingual/phonetic similarity!
-    // -------------------------------------------------------------
-    if (bestScore < 0.92) {
-      const ocrScan = await this.screen.getScreenElements();
-      if (ocrScan.ok && ocrScan.elements.length > 0) {
-        ocrCount = ocrScan.elements.length;
-        const ocrMatch = this.screen.resolveTarget(ocrScan.elements, target, ordinal);
-        const ocrScore = ocrMatch.score ?? 0.85;
-        if (ocrMatch.found && ocrMatch.cx !== undefined && ocrMatch.cy !== undefined && ocrScore > bestScore) {
-          targetCx = ocrMatch.cx;
-          targetCy = ocrMatch.cy;
-          if (ocrMatch.element) {
-            const b: any = ocrMatch.element.bounds || ocrMatch.element;
-            if (b && b.width && b.height) {
-              targetBounds = { x: Number(b.x || 0), y: Number(b.y || 0), width: Number(b.width || 0), height: Number(b.height || 0) };
-            }
-          }
-          targetLabel = `${ocrMatch.element?.name || target} [OCR]`;
-          perceptionMethod = `Windows Native OCR (${ocrMatch.strategy || "direct"})`;
-          bestScore = ocrScore;
-        }
-      }
+    const match = await resolveUiaThenOcrTarget(this.uia, this.screen, target, ordinal);
+    if (!match.found || match.cx === undefined || match.cy === undefined) {
+      this.fail(`Target element '${target || ordinal || "item"}' not found on screen. Checked ${match.uiaCount} UI Automation controls in foreground window and ${match.ocrCount} Native OCR elements across the screen. [NEXT: If this is a YouTube/Chrome video or unlabeled icon (or Hindi text whose screen title is Roman English), call 'click_by_vision' immediately.]`);
     }
 
-    if (targetCx === undefined || targetCy === undefined) {
-      this.fail(`Target element '${target || ordinal || "item"}' not found on screen. Checked ${uiaCount} UI Automation controls in foreground window and ${ocrCount} Native OCR elements across the screen. [NEXT: If this is a YouTube/Chrome video or unlabeled icon (or Hindi text whose screen title is Roman English), call 'click_by_vision' immediately.]`);
-    }
-
-    const cx = targetCx;
-    const cy = targetCy;
+    const cx = match.cx;
+    const cy = match.cy;
+    const targetBounds = match.bounds;
+    const targetLabel = match.label;
+    const perceptionMethod = match.method;
 
     if (action === "hover") {
       const hoverRes = await this.input.smoothMoveMouse(cx, cy, 12, {
@@ -289,18 +254,48 @@ export class SelectDropdownItemTool extends BaseTool {
 
 export class ScrollCalibratedTool extends BaseTool {
   name = "scroll_page";
-  description = "Scrolls the page with calibrated speed control and reverse direction support. Supports explicit speed percentages (e.g. '20% speed'), relative adjustments ('slower' decreases by 50%, 'faster' increases), and direction flipping ('reverse', 'down', 'up').";
+  description = "Scrolls the page (or a specific list/dropdown/sidebar when 'over' is passed) with calibrated speed control and reverse direction support.";
 
   async run(args?: {
     direction?: "down" | "up" | "reverse";
     speed_percent?: number;
     modifier?: "slower" | "faster" | "default";
+    over?: string;
   }) {
+    const overTarget = String(args?.over || "").trim();
+    if (overTarget) {
+      let cx: number | undefined;
+      let cy: number | undefined;
+      try {
+        const uiaScan = await this.uia.getForegroundElements();
+        if (uiaScan.ok) {
+          const m = this.uia.resolveTarget(uiaScan.elements, overTarget);
+          if (m.found && m.cx !== undefined && m.cy !== undefined) {
+            cx = m.cx;
+            cy = m.cy;
+          }
+        }
+      } catch {}
+      if (cx === undefined) {
+        const ocrScan = await this.screen.getScreenElements();
+        if (ocrScan.ok) {
+          const m = this.screen.resolveTarget(ocrScan.elements, overTarget);
+          if (m.found && m.cx !== undefined && m.cy !== undefined) {
+            cx = m.cx;
+            cy = m.cy;
+          }
+        }
+      }
+      if (cx !== undefined && cy !== undefined) {
+        await this.input.moveMouse(cx, cy, { label: `Scroll over ${overTarget}`, state: "moving" });
+      }
+    }
     const res = await this.input.scrollCalibrated(args);
     return {
       result: res.result,
       direction: res.direction,
-      speed_percent: res.speed_percent
+      speed_percent: res.speed_percent,
+      ...(overTarget ? { over: overTarget } : {})
     };
   }
 }

@@ -38,7 +38,10 @@ export class WhatsAppIsolatedWorker {
   private currentTurnOutputText = "";
   private pendingSyncNotes: string[] = [];
   private activeSessionKey = "";
-  private lastClosedQuotaRetry = false;
+  private lastClosedRetryReason: "" | "quota" | "transient" = "";
+  private turnSawComplete = false;
+  private turnEpoch = 0;
+  private sessionEpoch = 0;
   private queue: Promise<any> = Promise.resolve();
 
   constructor(deps: WhatsAppWorkerDeps) {
@@ -67,7 +70,7 @@ export class WhatsAppIsolatedWorker {
    */
   enqueueContextSync(syncText: string): Promise<void> {
     const clean = String(syncText || "").trim();
-    if (this.disposed || !clean || !this.session || this.goAwayPending) {
+    if (this.disposed || !clean) {
       return Promise.resolve();
     }
     this.pendingSyncNotes.push(clean);
@@ -77,11 +80,18 @@ export class WhatsAppIsolatedWorker {
   }
 
   resetSession(): void {
+    this.sessionEpoch++;
+    this.turnEpoch++;
     const old = this.session;
     this.session = null;
     this.activeSessionKey = "";
     this.goAwayPending = false;
-    this.pendingSyncNotes = [];
+    this.activeToolCount = 0;
+    this.turnSawComplete = false;
+    if (this.activeTurnPostToolTimer) {
+      clearTimeout(this.activeTurnPostToolTimer);
+      this.activeTurnPostToolTimer = null;
+    }
     keyMultiplexer.releaseHold("brain2:qwen");
     if (old) {
       try { old.close(); } catch { }
@@ -90,6 +100,7 @@ export class WhatsAppIsolatedWorker {
 
   dispose(): void {
     this.disposed = true;
+    this.pendingSyncNotes = [];
     if (this.activeTurnPostToolTimer) {
       clearTimeout(this.activeTurnPostToolTimer);
       this.activeTurnPostToolTimer = null;
@@ -111,6 +122,7 @@ export class WhatsAppIsolatedWorker {
     if (this.connectPromise) return this.connectPromise;
 
     this.connectPromise = (async () => {
+      const connectEpoch = this.sessionEpoch;
       let active = this.deps.getWorkerClient?.()
         || (this.deps.ai ? { key: this.deps.getWorkerApiKey?.() || "", ai: this.deps.ai } : null);
       if ((!active?.ai || (active.key && keyMultiplexer.isInCooldown(active.key, "gemini-3.1-flash-live-preview"))) && this.deps.rotateWorkerKey) {
@@ -170,10 +182,14 @@ export class WhatsAppIsolatedWorker {
             // Discard spoken audio — WhatsApp worker stays silent on speakers.
             const calls = message.toolCall?.functionCalls || [];
             if (calls.length > 0 && this.session) {
+              const callTurnEpoch = this.turnEpoch;
               this.turnToolCallsCount += calls.length;
               if (this.activeTurnPostToolTimer) {
                 clearTimeout(this.activeTurnPostToolTimer);
                 this.activeTurnPostToolTimer = null;
+              }
+              if (message.serverContent?.turnComplete) {
+                this.turnSawComplete = true;
               }
               this.activeToolCount += calls.length;
               const responses: Array<{ id?: string; name?: string; response: any }> = [];
@@ -198,9 +214,12 @@ export class WhatsAppIsolatedWorker {
                     response: { ok: false, error: err?.message || String(err) }
                   });
                 } finally {
-                  this.activeToolCount = Math.max(0, this.activeToolCount - 1);
+                  if (callTurnEpoch === this.turnEpoch) {
+                    this.activeToolCount = Math.max(0, this.activeToolCount - 1);
+                  }
                 }
               }
+              if (callTurnEpoch !== this.turnEpoch) return;
               try {
                 if (this.session) {
                   this.session.sendToolResponse({ functionResponses: responses });
@@ -208,10 +227,14 @@ export class WhatsAppIsolatedWorker {
               } catch (sendErr: any) {
                 this.deps.logError(`WA_WORKER toolResponse send failed: ${sendErr?.message || sendErr}`);
               }
-              if (performedTerminalAction && this.activeToolCount === 0 && this.activeTurnFinish) {
+              if (
+                (performedTerminalAction || this.turnSawComplete) &&
+                this.activeToolCount === 0 &&
+                this.activeTurnFinish
+              ) {
                 if (this.activeTurnPostToolTimer) clearTimeout(this.activeTurnPostToolTimer);
                 this.activeTurnPostToolTimer = setTimeout(() => {
-                  if (this.activeToolCount === 0 && this.activeTurnFinish) {
+                  if (callTurnEpoch === this.turnEpoch && this.activeToolCount === 0 && this.activeTurnFinish) {
                     const done = this.activeTurnFinish;
                     this.activeTurnFinish = null;
                     done();
@@ -220,6 +243,9 @@ export class WhatsAppIsolatedWorker {
               }
             }
 
+            if (message.serverContent?.turnComplete) {
+              this.turnSawComplete = true;
+            }
             if (message.serverContent?.turnComplete && this.activeToolCount === 0 && this.activeTurnFinish) {
               if (this.turnToolCallsCount === 0) {
                 this.deps.logTrace("WA_WORKER_NO_TOOL", { promptPreview: this.currentPromptText.slice(0, 80) });
@@ -262,8 +288,10 @@ export class WhatsAppIsolatedWorker {
               return;
             }
             if (this.activeTurnFinish && isCurrentSession) {
-              const canRetryTurn = isQuotaOrAuth && rotated && this.turnToolCallsCount === 0 && !this.currentTurnOutputText.trim();
-              this.lastClosedQuotaRetry = canRetryTurn;
+              const noProgressYet = this.turnToolCallsCount === 0 && !this.currentTurnOutputText.trim();
+              this.lastClosedRetryReason = noProgressYet
+                ? (isQuotaOrAuth && rotated ? "quota" : !isQuotaOrAuth ? "transient" : "")
+                : "";
               const done = this.activeTurnFinish;
               this.activeTurnFinish = null;
               done();
@@ -287,9 +315,9 @@ export class WhatsAppIsolatedWorker {
       }
       sessionReady = true;
 
-      if (closedBeforeReady || this.disposed) {
+      if (closedBeforeReady || this.disposed || connectEpoch !== this.sessionEpoch) {
         try { sess.close(); } catch { }
-        throw new Error("WhatsApp worker session closed before ready.");
+        throw new Error("WhatsApp worker session closed/reset before ready.");
       }
 
       this.session = sess;
@@ -317,8 +345,9 @@ export class WhatsAppIsolatedWorker {
     this.currentTurnOutputText = "";
     try {
       const maxAttempts = 12;
+      let transientRetries = 0;
       for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        this.lastClosedQuotaRetry = false;
+        this.lastClosedRetryReason = "";
         let sess: any;
         try {
           sess = await this.ensureSession();
@@ -341,6 +370,8 @@ export class WhatsAppIsolatedWorker {
         }
 
         this.currentTurnOutputText = "";
+        this.turnEpoch++;
+        this.activeToolCount = 0;
         const ok = await new Promise<boolean>((resolve) => {
           let settled = false;
           const finish = (success = true) => {
@@ -354,8 +385,10 @@ export class WhatsAppIsolatedWorker {
             if (this.activeTurnFinish === onDone) this.activeTurnFinish = null;
             resolve(success);
           };
-          const onDone = () => finish(!this.lastClosedQuotaRetry);
+          const onDone = () => finish(!this.lastClosedRetryReason);
           const turnTimeout = setTimeout(() => {
+            this.turnEpoch++;
+            this.activeToolCount = 0;
             this.deps.logTrace("WA_WORKER_TURN_TIMEOUT", { promptPreview: promptText.slice(0, 80) });
             finish(true);
           }, MAX_TURN_WAIT_MS);
@@ -363,6 +396,7 @@ export class WhatsAppIsolatedWorker {
 
           try {
             this.turnToolCallsCount = 0;
+            this.turnSawComplete = false;
             sess.sendClientContent({
               turns: [{ role: "user", parts: [{ text: composedPrompt }] }],
               turnComplete: true
@@ -381,7 +415,13 @@ export class WhatsAppIsolatedWorker {
           }
           return captured;
         }
-        if (!this.lastClosedQuotaRetry && attempt >= 1) return "";
+        const closeReason = this.lastClosedRetryReason as ("" | "quota" | "transient");
+        if (closeReason === "quota") continue;
+        if (closeReason === "transient" && transientRetries < 1) {
+          transientRetries++;
+          continue;
+        }
+        if (!closeReason && attempt >= 1) return "";
       }
       return "";
     } finally {

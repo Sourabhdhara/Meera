@@ -1,4 +1,8 @@
 import { spawn } from "child_process";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import crypto from "crypto";
 import { normalizeText as normalize, phoneticKey, bilingualSimilarityScore } from "./text_match";
 
 // ---------------------------------------------------------------------------
@@ -24,6 +28,7 @@ export interface UIElement {
   };
   cx: number;
   cy: number;
+  is_taskbar?: boolean;
 }
 
 export interface ForegroundUIAData {
@@ -32,6 +37,7 @@ export interface ForegroundUIAData {
   title: string;
   class_name: string;
   elements: UIElement[];
+  texts?: string[];
   result?: string;
   error?: string;
 }
@@ -62,10 +68,21 @@ public class WinUiaCore {
     [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
     [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    private static bool IsSelfOrShellWindow(IntPtr hWnd, string winTitle, string winCls) {
+        if (string.IsNullOrWhiteSpace(winTitle)) return true;
+        if (winCls == "Progman" || winCls == "WorkerW" || winCls == "Shell_TrayWnd" || winCls == "Default IME" || winCls == "MSCTFIME UI") return true;
+        if ((GetWindowLong(hWnd, -20) & 0x80) != 0) return true; // WS_EX_TOOLWINDOW (overlays / HUD)
+        string tl = winTitle.Trim().ToLowerInvariant();
+        if (tl == "meera" || tl.StartsWith("meera companion") || tl.StartsWith("meera -")) return true;
+        return false;
+    }
 
     public static IntPtr DetectForegroundWindow(out string title, out string className, out uint pid) {
         SetProcessDPIAware();
@@ -79,15 +96,17 @@ public class WinUiaCore {
             if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
 
             IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero && IsWindowVisible(fg)) {
+            if (fg != IntPtr.Zero && IsWindowVisible(fg) && !IsIconic(fg)) {
                 var sb = new StringBuilder(256);
                 GetWindowText(fg, sb, 256);
-                if (sb.Length > 0) {
+                string fgTitle = sb.ToString().Trim();
+                var csb = new StringBuilder(128);
+                GetClassName(fg, csb, 128);
+                string fgCls = csb.ToString();
+                if (!IsSelfOrShellWindow(fg, fgTitle, fgCls)) {
                     result = fg;
-                    t = sb.ToString();
-                    var csb = new StringBuilder(128);
-                    GetClassName(fg, csb, 128);
-                    c = csb.ToString();
+                    t = fgTitle;
+                    c = fgCls;
                     GetWindowThreadProcessId(fg, out p);
                     if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
                     return;
@@ -96,18 +115,14 @@ public class WinUiaCore {
 
             if (hDesk != IntPtr.Zero) {
                 EnumDesktopWindows(hDesk, (hWnd, lParam) => {
-                    if (!IsWindowVisible(hWnd)) return true;
+                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
                     var sb = new StringBuilder(256);
                     GetWindowText(hWnd, sb, 256);
                     string winTitle = sb.ToString().Trim();
-                    if (string.IsNullOrEmpty(winTitle)) return true;
-
                     var csb = new StringBuilder(128);
                     GetClassName(hWnd, csb, 128);
                     string winCls = csb.ToString();
-                    if (winCls == "Progman" || winCls == "WorkerW" || winCls == "Shell_TrayWnd" || winCls == "Default IME" || winCls == "MSCTFIME UI") {
-                        return true;
-                    }
+                    if (IsSelfOrShellWindow(hWnd, winTitle, winCls)) return true;
 
                     result = hWnd;
                     t = winTitle;
@@ -167,19 +182,19 @@ $rawElements = $null
 try {
     $rawElements = $root.FindAll($scope, $cond)
 } catch {
-    $cleanT = ($title -replace '[\x00-\x1F\\"]', ' ').Trim()
-    $hid = $hwnd.ToInt64()
-    Write-Output ('{"hwnd":' + $hid + ',"title":"' + $cleanT + '","elements":[]}')
+    [PSCustomObject]@{ hwnd = $hwnd.ToInt64(); title = [string]$title; elements = @() } | ConvertTo-Json -Compress
     exit 0
 }
 
 $interactiveTypes = @(
     "Button", "Edit", "ComboBox", "CheckBox", "RadioButton", 
     "MenuItem", "Menu", "Hyperlink", "TabItem", "ListItem", 
-    "Document", "SplitButton", "ToolBar", "Slider", "TreeItem"
+    "SplitButton", "ToolBar", "Slider", "TreeItem"
 )
 
 $outItems = @()
+$outTexts = @()
+$isBrowser = ($cls -eq "Chrome_WidgetWin_1")
 $idx = 1
 
 foreach ($el in $rawElements) {
@@ -192,9 +207,18 @@ foreach ($el in $rawElements) {
         if ($w -le 0 -or $h -le 0) { continue }
 
         $type = $c.ControlType.ProgrammaticName -replace "ControlType.", ""
-        $name = ($c.Name -replace '[\x00-\x1F]', ' ').Trim()
-        $autoId = ($c.AutomationId -replace '[\x00-\x1F]', ' ').Trim()
-        $clsName = ($c.ClassName -replace '[\x00-\x1F]', ' ').Trim()
+        $name = [string]($c.Name -replace '[\\x00-\\x1F]', ' ')
+        $name = $name.Trim()
+        $autoId = [string]($c.AutomationId -replace '[\\x00-\\x1F]', ' ')
+        $autoId = $autoId.Trim()
+        $clsName = [string]($c.ClassName -replace '[\\x00-\\x1F]', ' ')
+        $clsName = $clsName.Trim()
+
+        if (-not $isBrowser -and $type -eq "Text" -and $name -and $name.Length -le 120 -and ($name -match '[A-Za-z0-9]') -and ($outTexts -notcontains $name) -and $outTexts.Count -lt 15) {
+            $outTexts += $name
+        }
+
+        if ($type -eq "Document" -and $isBrowser) { continue }
 
         if ($name -or $autoId -or ($type -in $interactiveTypes)) {
             $x = [int]$c.BoundingRectangle.X
@@ -210,6 +234,7 @@ foreach ($el in $rawElements) {
                 class_name = $clsName
                 is_enabled = [bool]$c.IsEnabled
                 is_password = [bool]$c.IsPassword
+                is_taskbar = $false
                 x = $x
                 y = $y
                 w = $w
@@ -222,26 +247,147 @@ foreach ($el in $rawElements) {
     } catch {}
 }
 
-$cleanTitle = ($title -replace '[\x00-\x1F\\"]', ' ').Trim()
+# Also scan Windows Taskbar + System Tray (Shell_TrayWnd via MSAA Accessibility)
+# so taskbar apps and tiny tray icons (Volume/Speaker, Wi-Fi/Network, Action Center, Clock)
+# always have exact pixel coordinates even when another app is in foreground!
+try {
+    Add-Type -ReferencedAssemblies "Accessibility" @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using Accessibility;
+
+public class MsaaTrayReader {
+    [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string n);
+    [DllImport("user32.dll")] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string c, string n);
+    [DllImport("oleacc.dll")] public static extern int AccessibleObjectFromWindow(IntPtr hwnd, uint id, ref Guid iid, [MarshalAs(UnmanagedType.IUnknown)] out object ppv);
+    [DllImport("oleacc.dll")] public static extern int AccessibleChildren(IAccessible paccContainer, int iChildStart, int cChildren, [Out] object[] rgvarChildren, out int pcObtained);
+
+    public struct TrayEntry {
+        public string name;
+        public string kind;
+        public int x, y, w, h, cx, cy;
+    }
+
+    private static void ReadAccessible(IntPtr hwnd, string kind, List<TrayEntry> list) {
+        if (hwnd == IntPtr.Zero) return;
+        Guid iid = new Guid("618736E0-3C3D-11CF-810C-00AA00389B71");
+        object obj;
+        if (AccessibleObjectFromWindow(hwnd, 0xFFFFFFFC, ref iid, out obj) != 0 || obj == null) return;
+        IAccessible acc = (IAccessible)obj;
+        int count = acc.accChildCount;
+        if (count <= 0) return;
+        object[] children = new object[count];
+        int got = 0;
+        AccessibleChildren(acc, 0, count, children, out got);
+        for (int i = 0; i < got; i++) {
+            try {
+                string nm = "";
+                int l = 0, t = 0, w = 0, h = 0;
+                if (children[i] is int) {
+                    int cid = (int)children[i];
+                    nm = acc.get_accName(cid) ?? "";
+                    acc.accLocation(out l, out t, out w, out h, cid);
+                } else if (children[i] is IAccessible) {
+                    IAccessible ca = (IAccessible)children[i];
+                    nm = ca.get_accName(0) ?? "";
+                    ca.accLocation(out l, out t, out w, out h, 0);
+                }
+                nm = (nm ?? "").Replace((char)13, ' ').Replace((char)10, ' ').Trim();
+                if (!string.IsNullOrEmpty(nm) && w > 2 && h > 2 && w < 500) {
+                    list.Add(new TrayEntry {
+                        name = nm,
+                        kind = kind,
+                        x = l, y = t, w = w, h = h,
+                        cx = l + (w / 2),
+                        cy = t + (h / 2)
+                    });
+                }
+            } catch {}
+        }
+    }
+
+    public static List<TrayEntry> Scan() {
+        var list = new List<TrayEntry>();
+        IntPtr tray = FindWindow("Shell_TrayWnd", null);
+        if (tray == IntPtr.Zero) return list;
+        IntPtr startBtn = FindWindowEx(tray, IntPtr.Zero, "Start", null);
+        if (startBtn != IntPtr.Zero) ReadAccessible(startBtn, "TaskbarButton", list);
+        IntPtr rebar = FindWindowEx(tray, IntPtr.Zero, "ReBarWindow32", null);
+        IntPtr taskSw = FindWindowEx(rebar, IntPtr.Zero, "MSTaskSwWClass", null);
+        IntPtr taskList = FindWindowEx(taskSw, IntPtr.Zero, "MSTaskListWClass", null);
+        ReadAccessible(taskList, "TaskbarButton", list);
+
+        IntPtr notify = FindWindowEx(tray, IntPtr.Zero, "TrayNotifyWnd", null);
+        IntPtr pager = FindWindowEx(notify, IntPtr.Zero, "SysPager", null);
+        IntPtr tb = FindWindowEx(pager, IntPtr.Zero, "ToolbarWindow32", null);
+        ReadAccessible(tb, "TrayButton", list);
+        ReadAccessible(notify, "TrayButton", list);
+        return list;
+    }
+}
+"@ -ErrorAction SilentlyContinue
+
+    $trayEntries = [MsaaTrayReader]::Scan()
+    foreach ($te in $trayEntries) {
+        $cleanTeName = $te.name.Trim()
+        if (-not $cleanTeName) { continue }
+        # Skip pure container summaries if already broken down into smaller icons
+        if ($cleanTeName -match '^User Promoted Notification Area$|^Running applications$') { continue }
+        $outItems += [PSCustomObject]@{
+            id = $idx
+            name = $cleanTeName
+            type = $te.kind
+            auto_id = ("tray_" + $idx)
+            class_name = "Shell_TrayWnd"
+            is_enabled = $true
+            is_password = $false
+            is_taskbar = $true
+            x = [int]$te.x
+            y = [int]$te.y
+            w = [int]$te.w
+            h = [int]$te.h
+            cx = [int]$te.cx
+            cy = [int]$te.cy
+        }
+        $idx++
+    }
+} catch {}
+
+$cleanTitle = ($title -replace '[\\x00-\\x1F"]', ' ').Trim()
 $payload = [PSCustomObject]@{
     hwnd = $hwnd.ToInt64()
     title = $cleanTitle
     class_name = $cls
+    texts = $outTexts
     elements = $outItems
 }
 
 $payload | ConvertTo-Json -Compress -Depth 4
 `;
 
+let cachedUiaPsFile: string | null = null;
+function getUiaScriptPath(): string {
+  if (cachedUiaPsFile && fs.existsSync(cachedUiaPsFile)) return cachedUiaPsFile;
+  const trimmed = UIA_FOREGROUND_PS.trim();
+  const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 10);
+  const filePath = path.join(os.tmpdir(), `meera_uia_fg_${hash}.ps1`);
+  if (!fs.existsSync(filePath)) {
+    fs.writeFileSync(filePath, trimmed, "utf8");
+  }
+  cachedUiaPsFile = filePath;
+  return filePath;
+}
+
 export class UIAutomationEngine {
   public async getForegroundElements(): Promise<ForegroundUIAData> {
     return new Promise((resolve) => {
-      const encoded = Buffer.from(UIA_FOREGROUND_PS.trim(), "utf16le").toString("base64");
+      const psFile = getUiaScriptPath();
       const child = spawn("powershell.exe", [
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy", "Bypass",
-        "-EncodedCommand", encoded
+        "-File", psFile
       ], {
         windowsHide: true,
         stdio: ["ignore", "pipe", "pipe"]
@@ -270,6 +416,7 @@ export class UIAutomationEngine {
             class_name: el.class_name ? String(el.class_name) : undefined,
             is_enabled: el.is_enabled !== false,
             is_password: Boolean(el.is_password),
+            is_taskbar: Boolean(el.is_taskbar),
             bounds: {
               x: Math.round(Number(el.x || 0)),
               y: Math.round(Number(el.y || 0)),
@@ -280,12 +427,14 @@ export class UIAutomationEngine {
             cy: Math.round(Number(el.cy || 0))
           }));
 
+          const texts = Array.isArray(parsed.texts) ? parsed.texts.map((t: any) => String(t)) : [];
           resolve({
             ok: true,
             hwnd: Number(parsed.hwnd || 0),
             title: String(parsed.title || ""),
             class_name: String(parsed.class_name || ""),
             elements,
+            texts,
             result: `Discovered ${elements.length} interactive UI elements in foreground window '${parsed.title || "Window"}'.`
           });
         } catch (err: any) {
@@ -373,6 +522,26 @@ export class UIAutomationEngine {
     if (!normTgt) return { found: false };
     const tgtTokens = normTgt.split(" ").filter(w => w.length > 1);
     const phonTokens = tgtTokens.map(phoneticKey).filter(Boolean);
+
+    // Semantic Windows 10/11 Taskbar & System Tray alias expansion
+    const taskbarAliases: Array<{ queryRx: RegExp; matchRx: RegExp }> = [
+      { queryRx: /\b(?:quick\s*settings?|action\s*center|control\s*center|notification\s*center)\b/i, matchRx: /action\s*center|quick\s*settings/i },
+      { queryRx: /\b(?:volume|sound|speaker|audio|headphone|headset)\b/i, matchRx: /speakers|headset|headphones|volume|audio|sound/i },
+      { queryRx: /\b(?:wi-?fi|wifi|internet|network)\b/i, matchRx: /internet\s*access|wi-?fi|wifi|network|ethernet/i },
+      { queryRx: /\b(?:hidden\s*icons?|tray\s*arrow|overflow|chevron)\b/i, matchRx: /notification\s*chevron|show\s*hidden\s*icons/i },
+      { queryRx: /\b(?:clock|time\s*and\s*date|date\s*and\s*time|calendar\s*tray)\b/i, matchRx: /system\s*clock/i }
+    ];
+    const taskbarEls = elements.filter((el) => el.is_taskbar || el.class_name === "Shell_TrayWnd");
+    if (taskbarEls.length > 0) {
+      for (const alias of taskbarAliases) {
+        if (alias.queryRx.test(rawTgt)) {
+          const hit = taskbarEls.find((el) => alias.matchRx.test(el.name));
+          if (hit) {
+            return { found: true, element: hit, cx: hit.cx, cy: hit.cy, strategy: "uia_taskbar_msaa_alias", score: 0.94 };
+          }
+        }
+      }
+    }
 
     // Identify requested control type hint (e.g. "search input", "save button", "view menu")
     let typeHint: string | undefined;
@@ -477,14 +646,11 @@ export class UIAutomationEngine {
       if (matchingTypes.length === 1) {
         return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_sole_control_type", score: 0.65 };
       }
-      if (matchingTypes.length > 1) {
-        if (cleanTgt) {
-          const matched = matchingTypes.find(el => normalize(el.name).includes(cleanTgt));
-          if (matched) {
-            return { found: true, element: matched, cx: matched.cx, cy: matched.cy, strategy: "uia_type_and_substring", score: 0.80 };
-          }
+      if (matchingTypes.length > 1 && cleanTgt) {
+        const matched = matchingTypes.find(el => normalize(el.name).includes(cleanTgt));
+        if (matched) {
+          return { found: true, element: matched, cx: matched.cx, cy: matched.cy, strategy: "uia_type_and_substring", score: 0.80 };
         }
-        return { found: true, element: matchingTypes[0], cx: matchingTypes[0].cx, cy: matchingTypes[0].cy, strategy: "uia_primary_control_type", score: 0.60 };
       }
     }
 

@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import whatsappPkg from "../node_modules/whatsapp-web.js/index.js";
 import qrcode from "qrcode-terminal";
-import { TOOL_DEFINITIONS, executeWhatsAppTool, saveWhatsAppMediaToTemp } from "./whatsapp-tools.mjs";
+import { TOOL_DEFINITIONS, executeWhatsAppTool, saveWhatsAppMediaToTemp, extractMessageBodyText, resolveMessageBodyText } from "./whatsapp-tools.mjs";
 
 const { Client, LocalAuth } = whatsappPkg;
 const appDir = path.dirname(fileURLToPath(import.meta.url));
@@ -20,6 +20,7 @@ let lastQr = false;
 let qrText = "";
 let client;
 let recoverPromise = null;
+let startInFlightPromise = null;
 let activePollStoppers = [];
 const seenIncomingIds = new Set();
 const statusFile = path.join(storageDir, ".mcp-status.json");
@@ -93,7 +94,15 @@ if (!acquireLock()) {
   process.exit(11);
 }
 writeStatus();
-const cleanup = () => { try { fsSync.unlinkSync(lockFile); } catch {} writeStatus(); };
+const statusHeartbeatTimer = setInterval(() => {
+  if (state !== "stopped" && state !== "unlinked") writeStatus();
+}, 10000);
+if (typeof statusHeartbeatTimer.unref === "function") statusHeartbeatTimer.unref();
+const cleanup = () => {
+  clearInterval(statusHeartbeatTimer);
+  try { fsSync.unlinkSync(lockFile); } catch {}
+  writeStatus();
+};
 process.once("exit", cleanup);
 process.once("SIGTERM", () => { cleanup(); process.exit(0); });
 process.once("SIGINT", () => { cleanup(); process.exit(0); });
@@ -114,6 +123,8 @@ function stopActivePolls() {
 }
 
 async function startWhatsApp() {
+  if (startInFlightPromise) return startInFlightPromise;
+  const curBoot = (async () => {
   stopActivePolls();
   cleanupOwnedBrowser();
   if (relinkRequired) {
@@ -164,29 +175,42 @@ async function startWhatsApp() {
       if (!msg || msg.fromMe || msg.from === "status@broadcast" || msg.id?.remote === "status@broadcast") return;
       if (msg.timestamp && Number(msg.timestamp) < readyAtEpochSec - 5) return;
       if (["revoked", "e2e_notification", "notification_template", "gp2", "ciphertext"].includes(String(msg.type || ""))) return;
-      const bodyText = String(msg.body || (msg.hasMedia ? `[${msg.type || "media"}]` : "")).trim();
+      let targetMsg = msg;
+      let bodyText = (await resolveMessageBodyText(targetMsg)) || (targetMsg.hasMedia ? `[${targetMsg.type || "media"}]` : "");
+      if (!bodyText && (targetMsg.type === "rich_response" || targetMsg._data?.type === "rich_response")) {
+        // Meta AI rich_response messages stream over ~1.5-2s; briefly wait & re-fetch before dropping.
+        await new Promise((r) => setTimeout(r, 1800));
+        if (targetMsg.id?._serialized && client) {
+          const refreshed = await Promise.race([
+            client.getMessageById(targetMsg.id._serialized),
+            new Promise((r) => setTimeout(() => r(null), 1500))
+          ]).catch(() => null);
+          if (refreshed) targetMsg = refreshed;
+        }
+        bodyText = (await resolveMessageBodyText(targetMsg)) || extractMessageBodyText(targetMsg);
+      }
       if (!bodyText) return;
-      const msgKey = msg.id?._serialized || `${msg.from || msg.id?.remote || ""}_${msg.timestamp || 0}_${bodyText.slice(0, 40)}`;
+      const msgKey = targetMsg.id?._serialized || `${targetMsg.from || targetMsg.id?.remote || ""}_${targetMsg.timestamp || 0}_${bodyText.slice(0, 40)}`;
       if (seenIncomingIds.has(msgKey)) return;
       rememberSeenId(msgKey);
 
-      const c = knownChat || await Promise.race([msg.getChat(), new Promise((r) => setTimeout(() => r(null), 1500))]).catch(() => null);
-      const sender = await Promise.race([msg.getContact(), new Promise((r) => setTimeout(() => r(null), 1500))]).catch(() => null);
+      const c = knownChat || await Promise.race([targetMsg.getChat(), new Promise((r) => setTimeout(() => r(null), 1500))]).catch(() => null);
+      const sender = await Promise.race([targetMsg.getContact(), new Promise((r) => setTimeout(() => r(null), 1500))]).catch(() => null);
       let voiceInfo = null;
-      if (msg.type === "ptt" || msg.type === "audio" || /^audio\//i.test(String(msg?._data?.mimetype || ""))) {
+      if (targetMsg.type === "ptt" || targetMsg.type === "audio" || /^audio\//i.test(String(targetMsg?._data?.mimetype || ""))) {
         try {
-          voiceInfo = await saveWhatsAppMediaToTemp(msg, "wa_in");
+          voiceInfo = await saveWhatsAppMediaToTemp(targetMsg, "wa_in");
         } catch (voiceErr) {
           process.stderr.write(`[WhatsApp MCP] Voice download notice: ${voiceErr?.message || voiceErr}\n`);
         }
       }
       const payload = {
-        chat_id: c?.id?._serialized || msg.id?.remote || msg.from,
-        chat_name: c?.name || sender?.pushname || sender?.name || msg.from,
+        chat_id: c?.id?._serialized || targetMsg.id?.remote || targetMsg.from,
+        chat_name: c?.name || sender?.pushname || sender?.name || targetMsg.from,
         is_group: Boolean(c?.isGroup),
-        sender: sender?.pushname || sender?.name || msg.author || msg.from,
-        body: bodyText.slice(0, 500),
-        message_id: msg.id?._serialized || undefined,
+        sender: sender?.pushname || sender?.name || targetMsg.author || targetMsg.from,
+        body: bodyText.slice(0, 800),
+        message_id: targetMsg.id?._serialized || undefined,
         ...(voiceInfo ? { is_voice_note: true, voice_audio_path: voiceInfo.filePath, voice_mime_type: voiceInfo.mimeType } : {})
       };
       process.stderr.write(`__MEERA_WA_MSG__:${JSON.stringify(payload)}\n`);
@@ -369,6 +393,7 @@ async function startWhatsApp() {
           connectedSinceMs = 0;
           if (Date.now() - started > 90000) {
             state = `authenticated_waiting_for_ready:${connectionState || "unknown"}`; writeStatus(); clearInterval(readyPoll);
+            void triggerRecover("ready_timeout");
           }
         }
       } catch {}
@@ -425,12 +450,31 @@ async function startWhatsApp() {
     }
   });
   await client.initialize();
+  })().finally(() => {
+    if (startInFlightPromise === curBoot) startInFlightPromise = null;
+  });
+  startInFlightPromise = curBoot;
+  return curBoot;
 }
 
 async function triggerRecover(reason = "browser tab disconnected") {
   if (recoverPromise) return recoverPromise;
   recoverPromise = (async () => {
     try {
+      if (startInFlightPromise) {
+        let settledInTime = false;
+        try {
+          await Promise.race([
+            startInFlightPromise.then(() => { settledInTime = true; }),
+            new Promise((r) => setTimeout(r, 4000))
+          ]);
+        } catch {
+          settledInTime = true;
+        }
+        if (!settledInTime) {
+          startInFlightPromise = null;
+        }
+      }
       process.stderr.write(`[WhatsApp MCP] Auto-recovering browser (${reason})...\n`);
       stopActivePolls();
       state = "reconnecting";
@@ -452,7 +496,7 @@ async function triggerRecover(reason = "browser tab disconnected") {
 async function callTool(name, args = {}) {
   try {
     if (TOOL_DEFINITIONS.some((tool) => tool.name === name)) {
-      const response = await executeWhatsAppTool(name, args, client, state, { triggerRecover });
+      const response = await executeWhatsAppTool(name, args, client, state, { triggerRecover, stopActivePolls });
       if (name === "whatsapp_delink") { state = "unlinked"; lastQr = true; writeStatus(); }
       return response;
     }
@@ -463,34 +507,15 @@ async function callTool(name, args = {}) {
     }
     throw toolErr;
   }
-  if (name === "whatsapp_status") return result(JSON.stringify({ state, qr_required: lastQr }));
-  if (name === "whatsapp_delink") {
-    try { await client?.logout(); } catch {}
-    try { await fs.rm(authSessionDir, { recursive: true, force: true }); } catch {}
-    try { await fs.rm(path.resolve(".wwebjs_auth"), { recursive: true, force: true }); } catch {}
-    state = "unlinked";
-    lastQr = true;
-    writeStatus();
-    return result("WhatsApp was delinked. Start the server again to generate a new QR code.");
-  }
-  if (state !== "ready") return result(`WhatsApp is not ready. Current state: ${state}`);
-  if (name === "whatsapp_send_message") {
-    const chatId = String(args.chat_id || "").trim();
-    const message = String(args.message || "").trim();
-    if (!chatId || !message) return result("chat_id and message are required.");
-    const normalized = chatId.includes("@") ? chatId : `${chatId.replace(/\D/g, "")}@c.us`;
-    await client.sendMessage(normalized, message);
-    return result(`Message sent to ${normalized}.`);
-  }
-  if (name === "whatsapp_list_chats") {
-    const chats = await client.getChats();
-    const list = chats.slice(0, 100).map((chat) => ({ id: chat.id._serialized, name: chat.name, is_group: chat.isGroup }));
-    return result(JSON.stringify(list), { chats: list });
-  }
   return result(`Unknown tool: ${name}`);
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.once("close", () => {
+  cleanup();
+  cleanupOwnedBrowser();
+  process.exit(0);
+});
 rl.on("line", async (line) => {
   let requestId = null;
   let isToolsCall = false;

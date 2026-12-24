@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { GoogleGenAI, Type } from "@google/genai";
 import puppeteer from "puppeteer-core";
 import { executeDesktopTool, getDesktopToolSchemas } from "./desktop/index";
-import { callExtLlmGeminiCompat, isExtLlmConfigured } from "./ext_llm";
+import { callBenNvidiaCompat, callExtLlmGeminiCompat, isBenLlmConfigured, isBenLlmPrimary, isExtLlmConfigured } from "./ext_llm";
 import {
   AgentJobDbRecord,
   AgentProposalRecord,
@@ -171,8 +171,24 @@ export async function callBenGeminiWithFailover(params: {
   systemInstruction?: string;
   tools?: any[];
 }): Promise<{ res: any; modelUsed: string; keySlotUsed: number }> {
+  let triedBenNvidia = false;
+  if (!params.ctx.generateFn && isBenLlmPrimary()) {
+    triedBenNvidia = true;
+    const nvidiaPrimary = await callBenNvidiaCompat({
+      contents: params.contents,
+      systemInstruction: params.systemInstruction,
+      tools: params.tools
+    });
+    if (nvidiaPrimary) {
+      params.ctx.logTrace?.("SLOT3_NVIDIA_PRIMARY", { model: nvidiaPrimary.modelUsed });
+      return { res: nvidiaPrimary.res, modelUsed: nvidiaPrimary.modelUsed, keySlotUsed: 0 };
+    }
+  }
+
   const keys = Array.from(new Set((params.ctx.apiKeys || []).map((k) => String(k || "").trim()).filter(Boolean)));
-  if (keys.length === 0) throw new Error("No Gemini API key available for Ben.");
+  if (keys.length === 0 && (params.ctx.generateFn || (!isBenLlmConfigured() && !isExtLlmConfigured()))) {
+    throw new Error("No Gemini API key available for Ben.");
+  }
 
   const baseSlot = Number(params.ctx.baseSlotNumber) || 3;
   let lastErr: any = null;
@@ -231,6 +247,7 @@ export async function callBenGeminiWithFailover(params: {
   };
 
   const tryLoop = async (respectCooldowns: boolean) => {
+    if (keys.length === 0) return null;
     const activeModels = getPreferredModels(respectCooldowns && !params.ctx.generateFn);
     const max429PerModelTier = keys.length > 3 ? Math.max(3, Math.ceil(keys.length * 0.6)) : keys.length;
 
@@ -330,6 +347,20 @@ export async function callBenGeminiWithFailover(params: {
 
   const firstAttempt = await tryLoop(true);
   if (firstAttempt) return firstAttempt;
+
+  // Fallback to Ben's dedicated NVIDIA Nemotron API if configured as backup, then Groq ext_llm.
+  if (!params.ctx.generateFn && !triedBenNvidia && isBenLlmConfigured()) {
+    const nvidiaOut = await callBenNvidiaCompat({
+      contents: params.contents,
+      systemInstruction: params.systemInstruction,
+      tools: params.tools
+    });
+    if (nvidiaOut) {
+      params.ctx.logTrace?.("SLOT3_NVIDIA_FALLBACK", { model: nvidiaOut.modelUsed });
+      console.log(`[Ben Failover] Gemini Slot 3+ unavailable; continued on Ben's NVIDIA ${nvidiaOut.modelUsed}.`);
+      return { res: nvidiaOut.res, modelUsed: nvidiaOut.modelUsed, keySlotUsed: 0 };
+    }
+  }
 
   // Fallback to Groq (both RPM & RPD exhaustion) so Ben never stalls when all Gemini Slot 3+ keys are in cooldown.
   if (!params.ctx.generateFn && isExtLlmConfigured()) {
@@ -930,10 +961,20 @@ function killProcessTreeSync(pid: number) {
   } catch {}
 }
 
-function isDirectShellWriteToMeeraSource(commandOrScript: string): boolean {
-  return /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?(?:[^'"]*[\\/])?(server|renderer|electron|WhatsApp_MCP_New)[\\/]/i.test(
-    String(commandOrScript || "")
-  );
+function isDirectShellWriteToMeeraSource(commandOrScript: string, appRoot?: string, cwd?: string): boolean {
+  const text = String(commandOrScript || "");
+  if (appRoot && cwd && isPathInsideRoot(cwd, appRoot)) {
+    return true;
+  }
+  if (!appRoot) return false;
+  const escapedRoot = path.resolve(appRoot).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const mentionsAppRoot = new RegExp(escapedRoot, "i").test(text);
+  const inAppRootCwd = !cwd || isPathInsideRoot(cwd, appRoot);
+  const hasMeeraSourceTarget = inAppRootCwd && /(?:>|Set-Content|Add-Content|Out-File)\s+['"]?(?:[^'"]*[\\/])?(server|renderer|electron|WhatsApp_MCP_New|dist|scripts)[\\/]/i.test(text);
+  if (hasMeeraSourceTarget) return true;
+  if (!mentionsAppRoot) return false;
+  const hasMutatingOp = /(?:>|>>|Set-Content|Add-Content|Out-File|New-Item|Remove-Item|Copy-Item|Move-Item|-OutFile\b|\b(?:del|erase|rmdir|rd|rm|mv|cp|dotnet\s+new|npm\s+init|git\s+(?:checkout|reset|clean|restore))\b)/i.test(text);
+  return hasMutatingOp;
 }
 
 async function manageBackgroundProcess(
@@ -997,7 +1038,11 @@ async function manageBackgroundProcess(
     }
     const rawInput = String(params.input ?? "");
     const payload = params.append_newline === false ? rawInput : `${rawInput}\n`;
-    entry.child.stdin.write(payload);
+    try {
+      entry.child.stdin.write(payload);
+    } catch (stdinErr: any) {
+      return { ok: false, error: `Failed writing to stdin (${entry.procId}): ${stdinErr?.message || stdinErr}` };
+    }
     const waitMs = Math.min(Math.max(Number(params.wait_ms) || 800, 150), 5000);
     await new Promise((r) => setTimeout(r, waitMs));
     return {
@@ -1033,7 +1078,10 @@ async function manageBackgroundProcess(
   if (action === "start") {
     const cmdText = String(params.command || "").trim();
     if (!cmdText) return { ok: false, error: "command is required for action='start'." };
-    if (isDirectShellWriteToMeeraSource(cmdText)) {
+    const defaultSafeCwd = getExternalSafeWorkspaceRoot();
+    fs.mkdirSync(defaultSafeCwd, { recursive: true });
+    const workDir = params.cwd ? resolvePathAgainstRoot(params.cwd, defaultSafeCwd) : defaultSafeCwd;
+    if (isDirectShellWriteToMeeraSource(cmdText, appRoot, workDir)) {
       return { ok: false, blocked: true, error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead." };
     }
     const activeCount = Array.from(bgProcesses.values()).filter((p) => p.alive).length;
@@ -1049,12 +1097,14 @@ async function manageBackgroundProcess(
       }
     }
 
-    const workDir = params.cwd ? resolvePathAgainstRoot(params.cwd, appRoot) : appRoot;
     if (!fs.existsSync(workDir)) {
       return { ok: false, error: `Working directory does not exist: ${workDir}` };
     }
     const procId = `bg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
-    const child = spawn(cmdText, [], { cwd: workDir, shell: true, windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+    const childEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete childEnv.ELECTRON_RUN_AS_NODE;
+    delete childEnv.VSCODE_DEV;
+    const child = spawn(cmdText, [], { cwd: workDir, shell: true, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: childEnv });
 
     const entry: BgProcessEntry = {
       procId,
@@ -1072,6 +1122,9 @@ async function manageBackgroundProcess(
       entry.output += String(chunk || "");
       if (entry.output.length > 12000) entry.output = entry.output.slice(-10000);
     };
+    child.stdin?.on("error", (err) => {
+      appendChunk(`\n[stdin error] ${err?.message || err}`);
+    });
     child.stdout?.on("data", appendChunk);
     child.stderr?.on("data", appendChunk);
     child.on("exit", (code) => {
@@ -1192,7 +1245,13 @@ async function recoverRecycleBinAction(
   if (process.platform !== "win32") {
     return { ok: false, error: "Windows Recycle Bin recovery is supported on Windows hosts only." };
   }
-  const action = String(params.action || "list").trim().toLowerCase();
+  const rawAction = String(params.action || "list").trim().toLowerCase();
+  const action =
+    rawAction === "restore" || (rawAction === "recover" && Boolean(params.recycle_id || params.query))
+      ? "restore"
+      : (!rawAction || rawAction === "list" || rawAction === "recover_recycle_bin" || rawAction === "search" || rawAction === "find" || rawAction === "check")
+        ? "list"
+        : rawAction;
 
   if (action === "list") {
     const cap = Math.min(Math.max(1, Number(params.limit) || 20), 50);
@@ -1454,7 +1513,8 @@ export interface Slot3JobRecord {
 
 const slot3Jobs: Slot3JobRecord[] = [];
 const cancelledJobIds = new Set<string>();
-let slot3Queue: Promise<void> = Promise.resolve();
+let slot3QueueDeep: Promise<void> = Promise.resolve();
+let slot3QueueFast: Promise<void> = Promise.resolve();
 
 function jobRecordToDb(job: Slot3JobRecord): AgentJobDbRecord {
   return {
@@ -1514,6 +1574,11 @@ export async function initSlot3JobsOnStartup(): Promise<{ interruptedCount: numb
   for (const row of rows.reverse()) {
     slot3Jobs.push(dbToJobRecord(row));
   }
+  for (const job of slot3Jobs) {
+    if ((job.status === "completed" || job.status === "awaiting_approval") && job.parentJobId) {
+      await completeSupersededParentChain(job);
+    }
+  }
   return { interruptedCount, hydratedCount: slot3Jobs.length };
 }
 
@@ -1530,13 +1595,94 @@ function resolvePathAgainstRoot(rawPath: string, appRoot: string): string {
   return path.isAbsolute(clean) ? path.resolve(clean) : path.resolve(appRoot, clean);
 }
 
-export function isProtectedMeeraSourcePath(rawPath: string, appRoot: string): boolean {
-  const absTarget = resolvePathAgainstRoot(rawPath, appRoot);
-  const absRoot = path.resolve(appRoot);
+const MEERA_CODEBASE_GOAL_RE =
+  /\b(?:meera|slot\s*3|propose_meera_update|whatsapp_mcp_new|qwen|ben|local_rag|voice[_\s-]*id|wake[_\s-]*word|pointer_hud|server\.ts|slot3_engineer|default_directives|meera\.db|live_trace\.log|errors\.log|startup\.log)\b|(?:^|[\s"'`])(?:server|renderer|electron|WhatsApp_MCP_New)[\\/]/i;
+
+function getExternalSafeWorkspaceRoot(): string {
+  return path.join(os.homedir(), "Documents", "MEERA_Workspace");
+}
+
+function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
+  const absTarget = path.resolve(candidatePath);
+  const absRoot = path.resolve(rootDir);
   const rel = path.relative(absRoot, absTarget);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return false;
-  const firstSegment = rel.split(/[\\/]/)[0]?.toLowerCase() || "";
-  return PROTECTED_MEERA_ROOT_ITEMS.has(firstSegment);
+  return rel === "" || (Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function makeWorkspaceFolderSlug(goal: string, jobId: string): string {
+  const words = String(goal || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter((w) => w.length >= 2 && !["the", "and", "for", "with", "create", "make", "build", "continue", "fix", "to", "in", "on", "of"].includes(w))
+    .slice(0, 4);
+  const slug = words.length > 0 ? words.join("_").slice(0, 32) : "task";
+  const suffix = String(jobId || "").split("_").pop() || Date.now().toString(36).slice(-4);
+  return `${slug}_${suffix}`;
+}
+
+function resolveBenTaskWorkspace(params: {
+  goal: string;
+  appRoot: string;
+  targetDir?: string;
+  priorWorkingDir?: string;
+  jobId: string;
+}): { taskScope: "meera_codebase" | "external"; workingDir: string } {
+  const taskScope: "meera_codebase" | "external" = MEERA_CODEBASE_GOAL_RE.test(params.goal)
+    ? "meera_codebase"
+    : "external";
+
+  const candidateTarget = params.targetDir
+    ? resolvePathAgainstRoot(params.targetDir, params.appRoot)
+    : "";
+  if (candidateTarget && !isPathInsideRoot(candidateTarget, params.appRoot)) {
+    fs.mkdirSync(candidateTarget, { recursive: true });
+    return { taskScope, workingDir: candidateTarget };
+  }
+
+  const candidatePrior = params.priorWorkingDir ? path.resolve(params.priorWorkingDir) : "";
+  if (candidatePrior && !isPathInsideRoot(candidatePrior, params.appRoot)) {
+    fs.mkdirSync(candidatePrior, { recursive: true });
+    return { taskScope, workingDir: candidatePrior };
+  }
+
+  const extDir = path.join(
+    getExternalSafeWorkspaceRoot(),
+    makeWorkspaceFolderSlug(params.goal, params.jobId)
+  );
+  fs.mkdirSync(extDir, { recursive: true });
+  return { taskScope, workingDir: extDir };
+}
+
+function looksLikeMeeraRelativePath(rawPath: string): boolean {
+  const normalized = String(rawPath || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normalized || path.isAbsolute(rawPath)) return false;
+  const firstSegment = normalized.split("/")[0]?.toLowerCase() || "";
+  return PROTECTED_MEERA_ROOT_ITEMS.has(firstSegment) || normalized.toLowerCase() === "infra_status.md";
+}
+
+function resolveBenReadPath(rawPath: string, workingDir: string, appRoot: string, taskScope: "meera_codebase" | "external"): string {
+  const clean = String(rawPath || "").trim();
+  if (!clean) return taskScope === "meera_codebase" ? appRoot : workingDir;
+  if (clean === "." || clean === "./" || clean === ".\\") {
+    return taskScope === "meera_codebase" ? appRoot : workingDir;
+  }
+  if (path.isAbsolute(clean) || clean === "~" || clean.startsWith("~/") || clean.startsWith("~\\") || /^%[^%]+%/.test(clean)) {
+    return resolvePathAgainstRoot(clean, workingDir);
+  }
+  if (taskScope === "meera_codebase") {
+    const appCandidate = resolvePathAgainstRoot(clean, appRoot);
+    if (fs.existsSync(appCandidate)) return appCandidate;
+  }
+  return resolvePathAgainstRoot(clean, workingDir);
+}
+
+export function isProtectedMeeraSourcePath(rawPath: string, appRoot: string, baseDir?: string): boolean {
+  const effectiveBase = baseDir || appRoot;
+  if (isPathInsideRoot(effectiveBase, appRoot) && looksLikeMeeraRelativePath(rawPath)) return true;
+  const absTarget = resolvePathAgainstRoot(rawPath, effectiveBase);
+  return isPathInsideRoot(absTarget, appRoot);
 }
 
 function resolveEditTargetInFile(
@@ -1823,6 +1969,279 @@ function buildSlot3ToolDeclarations() {
   return [...desktopDecls, ...customDecls];
 }
 
+export interface BenToolkitCatalogItem {
+  name: string;
+  category: "MEDIA_VISION" | "BROWSER_AUTOMATION" | "WEB_FETCH" | "PROCESS_CLI" | "RECOVERY" | "SELF_LEARNING" | "MEERA_SANDBOX_UPDATE";
+  when_to_use: string;
+  params: string;
+}
+
+export const BEN_TOOLKIT_CATALOG: BenToolkitCatalogItem[] = [
+  {
+    name: "inspect_media",
+    category: "MEDIA_VISION",
+    when_to_use: "When read_document fails on scanned PDFs/images, or to visually inspect screenshots/diagrams or listen to audio files.",
+    params: '{"path":"<file_path>","question":"<what to check>"}'
+  },
+  {
+    name: "inspect_web_ui",
+    category: "BROWSER_AUTOMATION",
+    when_to_use: "When web UI interactions/DOM/visuals need headless/visible Puppeteer Chrome control or testing.",
+    params: '{"action":"one_shot|open|step|list|close","url":"<url>","actions_json":"[...]","question":"<check>"}'
+  },
+  {
+    name: "fetch_web_page",
+    category: "WEB_FETCH",
+    when_to_use: "When search_web_headless isn't enough and you need exact plain text from a webpage, GitHub raw file, or API doc URL.",
+    params: '{"url":"https://...","max_chars":10000}'
+  },
+  {
+    name: "manage_background_process",
+    category: "PROCESS_CLI",
+    when_to_use: "When a dev server, script, or interactive CLI needs persistent background start/stdin/logs/stop instead of short run_command.",
+    params: '{"action":"start|send_input|list|logs|status|stop","command":"...","cwd":"...","proc_id":"...","input":"..."}'
+  },
+  {
+    name: "discover_pc_tools",
+    category: "PROCESS_CLI",
+    when_to_use: "When you need to check which developer/diagnostic CLI binaries (git, python, rg, ffmpeg, etc.) exist on PC.",
+    params: '{"extra_query":"<optional tool>"}'
+  },
+  {
+    name: "recover_recycle_bin",
+    category: "RECOVERY",
+    when_to_use: "When a user asks to check or restore deleted files/folders from the Windows Recycle Bin.",
+    params: '{"action":"list|restore","query":"<name>","recycle_id":"<id>","restore_to":"<optional path>"}'
+  },
+  {
+    name: "recall_learnings",
+    category: "SELF_LEARNING",
+    when_to_use: "When debugging a recurring issue — search past root causes & verified fix patterns in SQLite.",
+    params: '{"query":"<topic or error>"}'
+  },
+  {
+    name: "save_learning",
+    category: "SELF_LEARNING",
+    when_to_use: "After resolving a tricky bug/error pattern so future turns avoid repeating the mistake.",
+    params: '{"topic":"...","problem":"...","root_cause":"...","solution_pattern":"...","verified_cmd":"..."}'
+  },
+  {
+    name: "propose_meera_update",
+    category: "MEERA_SANDBOX_UPDATE",
+    when_to_use: "ONLY for staging a sandbox-verified fix/proposal for MEERA's own codebase when user confirms.",
+    params: '{"title":"...","why":"...","plan":"...","edits_json":"[...]","test_command":"..."}'
+  },
+  {
+    name: "rollback_meera_update",
+    category: "MEERA_SANDBOX_UPDATE",
+    when_to_use: "Reverts an applied MEERA update proposal if post-apply regression occurs.",
+    params: '{"proposal_id":"<prop_...>","reason":"<issue>"}'
+  }
+];
+
+export function listBenToolkitForMeera(query?: string, category?: string) {
+  const q = String(query || "").trim().toLowerCase();
+  const rawCat = String(category || "").trim().toUpperCase();
+  const cat = rawCat === "ALL" ? "" : rawCat;
+  const items = BEN_TOOLKIT_CATALOG.filter((item) => {
+    if (cat && item.category !== cat) return false;
+    if (!q) return true;
+    return `${item.name} ${item.category} ${item.when_to_use}`.toLowerCase().includes(q);
+  });
+  return {
+    ok: true,
+    note: "Classified fallback/escalation tools (use ONLY when direct tools hit a problem or cannot solve the task).",
+    categories: ["MEDIA_VISION", "BROWSER_AUTOMATION", "WEB_FETCH", "PROCESS_CLI", "RECOVERY", "SELF_LEARNING", "MEERA_SANDBOX_UPDATE"],
+    tools: items
+  };
+}
+
+/** Shared toolkit dispatcher used identically by both Meera's invoke_ben_toolkit and Ben's worker loop. */
+async function dispatchSharedBenToolkitTool(
+  toolName: string,
+  tArgs: Record<string, any>,
+  ctx: {
+    appRoot: string;
+    workingDir: string;
+    failoverCtx: BenFailoverContext;
+    models: string[];
+    keyPoolList: string[];
+    rollbackReason?: string;
+    appliedProposalId?: string;
+    onProposalRolledBack?: (propId: string, revertCommitHash: string | undefined, reason: string) => void;
+  }
+): Promise<{ handled: true; output: any } | { handled: false }> {
+  switch (toolName) {
+    case "discover_pc_tools": {
+      const discovered = await discoverInstalledPcTools();
+      let extraCheck: any = undefined;
+      const extra = String(tArgs.extra_query || "").trim();
+      if (extra && /^[a-z0-9_.\-]+$/i.test(extra)) {
+        const cmdRes = await runCommandChecked(process.platform === "win32" ? "where.exe" : "which", [extra], ctx.appRoot, 2500);
+        extraCheck = { query: extra, found: cmdRes.ok, path: cmdRes.ok ? cmdRes.out.split(/\r?\n/)[0] : "" };
+      }
+      return {
+        handled: true,
+        output: {
+          ok: true,
+          installed: discovered.installed,
+          not_installed: discovered.missing,
+          ...(extraCheck ? { extra_check: extraCheck } : {})
+        }
+      };
+    }
+    case "fetch_web_page":
+      return {
+        handled: true,
+        output: await fetchPublicWebPage(String(tArgs.url || ""), Number(tArgs.max_chars || 10000))
+      };
+    case "recall_learnings": {
+      const items = await searchAgentLearningsSemantic(String(tArgs.query || ""), ctx.keyPoolList[0], 8);
+      return { handled: true, output: { ok: true, learnings: items } };
+    }
+    case "save_learning": {
+      const saved = await saveAgentLearningSemantic({
+        topic: String(tArgs.topic || "general"),
+        problem: String(tArgs.problem || ""),
+        root_cause: String(tArgs.root_cause || ""),
+        solution_pattern: String(tArgs.solution_pattern || ""),
+        verified_cmd: String(tArgs.verified_cmd || ""),
+        files_touched: String(tArgs.files_touched || "")
+      }, ctx.keyPoolList[0]);
+      return { handled: true, output: { ok: true, id: saved.id } };
+    }
+    case "inspect_media": {
+      const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), ctx.workingDir);
+      return {
+        handled: true,
+        output: await inspectMediaWithGemini(ctx.failoverCtx, ctx.models, mediaPath, String(tArgs.question || ""))
+      };
+    }
+    case "inspect_web_ui":
+      return {
+        handled: true,
+        output: await inspectWebUiWithPuppeteer(ctx.failoverCtx, ctx.models, {
+          action: typeof tArgs.action === "string" ? tArgs.action : "one_shot",
+          sessionId: typeof tArgs.session_id === "string" ? tArgs.session_id : undefined,
+          url: typeof tArgs.url === "string" ? tArgs.url : undefined,
+          appRoot: ctx.workingDir,
+          actionsJson: typeof tArgs.actions_json === "string" ? tArgs.actions_json : undefined,
+          question: typeof tArgs.question === "string" ? tArgs.question : undefined,
+          visualCheck: tArgs.visual_check !== false,
+          headless: tArgs.headless !== false,
+          useProfile: Boolean(tArgs.use_profile),
+          viewportWidth: tArgs.viewport_width ? Number(tArgs.viewport_width) : undefined,
+          viewportHeight: tArgs.viewport_height ? Number(tArgs.viewport_height) : undefined
+        })
+      };
+    case "manage_background_process":
+      return {
+        handled: true,
+        output: await manageBackgroundProcess({
+          action: String(tArgs.action || "list"),
+          command: typeof tArgs.command === "string" ? tArgs.command : undefined,
+          cwd: typeof tArgs.cwd === "string" ? tArgs.cwd : undefined,
+          label: typeof tArgs.label === "string" ? tArgs.label : undefined,
+          proc_id: typeof tArgs.proc_id === "string" ? tArgs.proc_id : undefined,
+          input: typeof tArgs.input === "string" ? tArgs.input : undefined,
+          append_newline: tArgs.append_newline !== false,
+          wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
+        }, ctx.appRoot)
+      };
+    case "recover_recycle_bin":
+      return {
+        handled: true,
+        output: await recoverRecycleBinAction({
+          action: String(tArgs.action || "list"),
+          query: typeof tArgs.query === "string" ? tArgs.query : undefined,
+          recycle_id: typeof tArgs.recycle_id === "string" ? tArgs.recycle_id : undefined,
+          restore_to: typeof tArgs.restore_to === "string" ? tArgs.restore_to : undefined,
+          limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
+        }, ctx.workingDir)
+      };
+    case "rollback_meera_update": {
+      const propId = String(tArgs.proposal_id || ctx.appliedProposalId || "").trim();
+      const reason = String(tArgs.reason || ctx.rollbackReason || "Rollback requested.").trim();
+      const rbRes = await rollbackMeeraProposal(propId, ctx.appRoot, reason);
+      if (rbRes.ok && ctx.onProposalRolledBack) {
+        ctx.onProposalRolledBack(propId, rbRes.revertCommitHash, reason);
+      }
+      return { handled: true, output: rbRes };
+    }
+    default:
+      return { handled: false };
+  }
+}
+
+export async function executeBenToolkitDirect(
+  toolName: string,
+  tArgs: Record<string, any> = {},
+  opts: {
+    appRoot?: string;
+    apiKeys?: string[];
+    baseSlotNumber?: number;
+    logTrace?: (event: string, data?: Record<string, any>) => void;
+  } = {}
+): Promise<any> {
+  const appRoot = opts.appRoot || process.env.MEERA_APP_ROOT || process.cwd();
+  const workingDir = getExternalSafeWorkspaceRoot();
+  fs.mkdirSync(workingDir, { recursive: true });
+  const keyPoolList = Array.from(new Set((opts.apiKeys || []).map((k) => String(k || "").trim()).filter(Boolean)));
+  const failoverCtx: BenFailoverContext = {
+    apiKeys: keyPoolList,
+    baseSlotNumber: opts.baseSlotNumber || 3,
+    logTrace: opts.logTrace
+  };
+  const models = SLOT3_MODELS_FAST;
+
+  const shared = await dispatchSharedBenToolkitTool(toolName, tArgs, {
+    appRoot,
+    workingDir,
+    failoverCtx,
+    models,
+    keyPoolList,
+    rollbackReason: "Meera triggered direct rollback."
+  });
+  if (shared.handled) return shared.output;
+
+  if (toolName === "propose_meera_update") {
+    const parsedEdits: Slot3StagedEdit[] = typeof tArgs.edits_json === "string" ? JSON.parse(tArgs.edits_json) : tArgs.edits_json;
+    const validation = validateStagedEdits(parsedEdits, appRoot);
+    if (!validation.ok) return { ok: false, error: (validation as { ok: false; error: string }).error };
+    const propId = `prop_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const testCmd = typeof tArgs.test_command === "string" ? tArgs.test_command.trim() : "";
+    const sandboxRes = await runPreApplySandboxVerify(propId, validation.normalized, appRoot, testCmd);
+    if (!sandboxRes.ok) {
+      return { ok: false, sandbox_verified: false, error: sandboxRes.error || "Pre-apply sandbox verification failed." };
+    }
+    const now = new Date().toISOString();
+    const proposal: AgentProposalRecord = {
+      id: propId,
+      job_id: "meera_direct",
+      title: String(tArgs.title || "MEERA Update").slice(0, 140),
+      why: String(tArgs.why || "").slice(0, 800),
+      plan: String(tArgs.plan || "").slice(0, 1000),
+      edits_json: JSON.stringify(validation.normalized),
+      status: "pending_approval",
+      verify_summary: sandboxRes.verifySummary || "Sandbox syntax + build passed",
+      created_at: now,
+      updated_at: now
+    };
+    await dbUpsertAgentProposal(proposal);
+    return {
+      ok: true,
+      sandbox_verified: true,
+      proposal_id: proposal.id,
+      status: "pending_approval",
+      note: "Staged & verified in sandbox. Ask Sourabh before calling review_meera_update(approve)."
+    };
+  }
+  return {
+    ok: false,
+    error: `Unknown Ben toolkit tool '${toolName}'. Call invoke_ben_toolkit(action='list') first to view available tools.`
+  };
+}
+
 async function generateSlot3StepWithFallback(
   ctx: BenFailoverContext,
   models: string[],
@@ -1932,10 +2351,10 @@ export async function runPreApplySandboxVerify(
   testCommand?: string
 ): Promise<{ ok: boolean; verifySummary?: string; error?: string }> {
   const cleanTestCmd = String(testCommand || "").trim();
-  if (cleanTestCmd && isDirectShellWriteToMeeraSource(cleanTestCmd)) {
+  const sandboxDir = path.join(DATA_DIR, "agent_sandbox", sandboxId);
+  if (cleanTestCmd && isDirectShellWriteToMeeraSource(cleanTestCmd, appRoot, sandboxDir)) {
     return { ok: false, error: "Sandbox test_command cannot write into real MEERA source paths." };
   }
-  const sandboxDir = path.join(DATA_DIR, "agent_sandbox", sandboxId);
   const nmLink = path.join(sandboxDir, "node_modules");
   try {
     fs.rmSync(sandboxDir, { recursive: true, force: true });
@@ -1989,7 +2408,12 @@ export async function runPreApplySandboxVerify(
     return { ok: false, error: err?.message || String(err) };
   } finally {
     // Unlink node_modules junction BEFORE recursive rmSync so real node_modules is never walked/deleted!
-    try { if (fs.existsSync(nmLink)) fs.rmSync(nmLink, { recursive: false }); } catch {}
+    try {
+      if (fs.existsSync(nmLink)) {
+        if (process.platform === "win32") fs.rmdirSync(nmLink);
+        else fs.rmSync(nmLink, { recursive: false });
+      }
+    } catch {}
     try { fs.rmSync(sandboxDir, { recursive: true, force: true }); } catch {}
   }
 }
@@ -2125,6 +2549,8 @@ export async function approveAndApplyMeeraProposal(
       verified_cmd: "npm run build",
       files_touched: relPaths.join(", "),
       commit_hash: commitHash
+    }).catch((memErr) => {
+      console.warn("[Ben] Failed saving semantic learning after apply:", memErr?.message || memErr);
     });
 
     return { ok: true, proposal, commitHash };
@@ -2304,7 +2730,14 @@ export async function resolveAndReviewMeeraProposal(
   if (decision === "approve") {
     const ap = await approveAndApplyMeeraProposal(resolvedId, appRoot);
     if (ap.ok && ap.proposal?.job_id) {
-      const parentJob = getSlot3Job(ap.proposal.job_id);
+      let parentJob = getSlot3Job(ap.proposal.job_id);
+      if (!parentJob) {
+        const dbRow = await dbGetAgentJob(ap.proposal.job_id).catch(() => null);
+        if (dbRow) {
+          parentJob = dbToJobRecord(dbRow);
+          slot3Jobs.push(parentJob);
+        }
+      }
       if (parentJob && parentJob.status === "awaiting_approval") {
         parentJob.appliedProposalId = ap.proposal.id;
         parentJob.proposalId = undefined;
@@ -2317,7 +2750,14 @@ export async function resolveAndReviewMeeraProposal(
   }
   const rj = await rejectMeeraProposal(resolvedId);
   if (rj.ok && rj.proposal?.job_id) {
-    const parentJob = getSlot3Job(rj.proposal.job_id);
+    let parentJob = getSlot3Job(rj.proposal.job_id);
+    if (!parentJob) {
+      const dbRow = await dbGetAgentJob(rj.proposal.job_id).catch(() => null);
+      if (dbRow) {
+        parentJob = dbToJobRecord(dbRow);
+        slot3Jobs.push(parentJob);
+      }
+    }
     if (parentJob && parentJob.status === "awaiting_approval") {
       parentJob.proposalId = undefined;
       parentJob.status = "completed";
@@ -2415,6 +2855,32 @@ export function getBenLiveStatusSnapshot(limit = 8) {
   };
 }
 
+async function completeSupersededParentChain(finishedJob: Slot3JobRecord) {
+  const visited = new Set<string>([finishedJob.jobId]);
+  let curParentId = finishedJob.parentJobId;
+  while (curParentId && !visited.has(curParentId)) {
+    visited.add(curParentId);
+    let parent = getSlot3Job(curParentId);
+    if (!parent) {
+      const dbRow = await dbGetAgentJob(curParentId).catch(() => null);
+      if (dbRow) {
+        parent = dbToJobRecord(dbRow);
+        slot3Jobs.push(parent);
+      }
+    }
+    if (!parent) break;
+    if (parent.status === "paused_checkpoint" || parent.status === "interrupted" || parent.status === "awaiting_approval") {
+      parent.status = "completed";
+      parent.finishedAt = parent.finishedAt || finishedJob.finishedAt || new Date().toISOString();
+      if (!String(parent.summary || "").includes(finishedJob.jobId)) {
+        parent.summary = `${parent.summary ? parent.summary + "\n" : ""}[Continued & completed in Phase ${finishedJob.phase || 2}: ${finishedJob.jobId}]`.slice(0, 1500);
+      }
+      await persistSlot3Job(parent);
+    }
+    curParentId = parent.parentJobId;
+  }
+}
+
 async function discardParentChain(startJob: Slot3JobRecord) {
   const visited = new Set<string>([startJob.jobId]);
   let curParentId = startJob.parentJobId;
@@ -2467,6 +2933,17 @@ export async function cancelOrDiscardSlot3Job(
 
   if (target.status === "running") {
     cancelledJobIds.add(target.jobId);
+    if (!cleanId) {
+      for (const j of slot3Jobs) {
+        if (j.jobId !== target.jobId && (j.status === "running" || j.status === "paused_checkpoint" || j.status === "interrupted")) {
+          cancelledJobIds.add(j.jobId);
+          j.status = "cancelled";
+          j.finishedAt = j.finishedAt || new Date().toISOString();
+          j.summary = j.summary || "Cancelled alongside active task cancellation.";
+          void persistSlot3Job(j);
+        }
+      }
+    }
     const cleaned = await cleanupActiveBenResources();
     target.status = "cancelled";
     target.finishedAt = new Date().toISOString();
@@ -2561,10 +3038,15 @@ export function enqueueSlot3EngineerJob(params: {
     }
   }
   if (!explicitContinueId && !priorJob && requestedMode !== "fast" && !params.freshStart) {
+    const goalClean = String(params.goal || "").trim();
+    const isExplicitContinue = /\b(?:continue|resume|aage|wahi|paused|awaiting|approved)\b/i.test(goalClean);
     const autoResumable = getBenLiveStatusSnapshot(25).resumable_unfinished_job;
     if (autoResumable && !cancelledJobIds.has(autoResumable.jobId)) {
-      priorJob = autoResumable;
-    } else if (/\b(?:continue|resume|aage|wahi|paused|awaiting|approved)\b/i.test(String(params.goal || ""))) {
+      const sameTopic = findMatchingSlot3JobFromText(goalClean)?.jobId === autoResumable.jobId;
+      if (isExplicitContinue || sameTopic) {
+        priorJob = autoResumable;
+      }
+    } else if (isExplicitContinue) {
       const recentAwaiting = [...slot3Jobs]
         .reverse()
         .find(
@@ -2595,28 +3077,38 @@ export function enqueueSlot3EngineerJob(params: {
   if (slot3Jobs.length > 25) slot3Jobs.shift();
   void persistSlot3Job(job);
 
-  slot3Queue = slot3Queue
-    .then(() => runSlot3JobInternal(job, params, priorJob))
-    .catch(async (err: any) => {
-      if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
-        job.status = "cancelled";
-        job.finishedAt = job.finishedAt || new Date().toISOString();
-        await persistSlot3Job(job);
-        params.onFinished(job);
-        return;
-      }
-      const errStr = err?.message || String(err);
-      const isQuotaInterruption = /429|RESOURCE_EXHAUSTED|quota/i.test(errStr) && job.steps.length > 0 && Boolean(job.checkpoint);
-      job.status = isQuotaInterruption ? "interrupted" : "failed";
-      job.error = errStr;
-      if (isQuotaInterruption && !job.summary) {
-        job.summary = `Temporarily paused after ${job.steps.length} step(s) due to Gemini rate limit; checkpoint saved cleanly for instant resume.`;
-      }
-      job.finishedAt = new Date().toISOString();
+  const runQueued = () => runSlot3JobInternal(job, params, priorJob).catch(async (err: any) => {
+    if (cancelledJobIds.has(job.jobId) || (job.status as string) === "cancelled") {
+      job.status = "cancelled";
+      job.finishedAt = job.finishedAt || new Date().toISOString();
       await persistSlot3Job(job);
-      params.logError(`SLOT3 job ${isQuotaInterruption ? "interrupted (quota)" : "failed"} (${job.jobId}): ${job.error}`);
       params.onFinished(job);
-    });
+      return;
+    }
+    if (job.proposalId && job.status === "awaiting_approval") {
+      job.finishedAt = job.finishedAt || new Date().toISOString();
+      await persistSlot3Job(job);
+      params.onFinished(job);
+      return;
+    }
+    const errStr = err?.message || String(err);
+    const isQuotaInterruption = /429|RESOURCE_EXHAUSTED|quota/i.test(errStr) && job.steps.length > 0 && Boolean(job.checkpoint);
+    job.status = isQuotaInterruption ? "interrupted" : "failed";
+    job.error = errStr;
+    if (isQuotaInterruption && !job.summary) {
+      job.summary = `Temporarily paused after ${job.steps.length} step(s) due to Gemini rate limit; checkpoint saved cleanly for instant resume.`;
+    }
+    job.finishedAt = new Date().toISOString();
+    await persistSlot3Job(job);
+    params.logError(`SLOT3 job ${isQuotaInterruption ? "interrupted (quota)" : "failed"} (${job.jobId}): ${job.error}`);
+    params.onFinished(job);
+  });
+
+  if (requestedMode === "fast") {
+    slot3QueueFast = slot3QueueFast.then(runQueued);
+  } else {
+    slot3QueueDeep = slot3QueueDeep.then(runQueued);
+  }
 
   return job;
 }
@@ -2680,30 +3172,35 @@ async function runSlot3JobInternal(
         .join("\n")
     : "(No prior learnings recorded yet.)";
 
-  const workingDir = params.targetDir
-    ? resolvePathAgainstRoot(params.targetDir, params.appRoot)
-    : (priorJob?.checkpoint?.workingDir || params.appRoot);
+  const { taskScope, workingDir } = resolveBenTaskWorkspace({
+    goal: job.goal,
+    appRoot: params.appRoot,
+    targetDir: params.targetDir,
+    priorWorkingDir: priorJob?.checkpoint?.workingDir,
+    jobId: job.jobId
+  });
   const systemInstruction = [
     "You are Ben, MEERA's On-Demand Autonomous Engineering, Forensics & Self-Learning Agent (Slot 3).",
-    `MEERA Project Root: ${params.appRoot}`,
-    `Default Working Directory: ${workingDir}`,
+    `Task Scope: ${taskScope}`,
+    `Safe External Working Directory (ALL new/scratch/standalone files & shell commands run here): ${workingDir}`,
+    `MEERA Project Root (STRICTLY READ-ONLY for direct tools — edit ONLY via staged propose_meera_update sandbox): ${params.appRoot}`,
     `MEERA Data/Logs Dir: ${DATA_DIR}`,
     "",
     "CORE WORKFLOW RULES (FAST, HIGH-QUALITY & QUOTA-WISE):",
     "1. LOCATE BEFORE READING: Use search_codebase / list_folder / search_files / trace_git_changes FIRST. Read files in tight line ranges (start_line, end_line <= 150 lines) instead of dumping whole files.",
     "2. BATCH INDEPENDENT CALLS IN 1 TURN: Emit 3-6 independent read_file, search_codebase, or write_file calls together in ONE turn (e.g. write index.html + styles.css + app.js together in 1 turn!) — DO NOT waste 15+ single-search rounds when inspecting a module; independent calls execute in parallel, keeping quality high and RPM/TPM low.",
-    "3. GIT, LOG TIMESTAMPS & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git log -n 10 --format=\"%h %cI %s\"`) FIRST. Always compare `errors.log` timestamps against recent git commits and inspect existing global handlers (`server/server.ts`, `slot3_engineer.ts`) BEFORE proposing fixes — if an error timestamp is OLDER than a commit that already fixed it (and hasn't recurred afterward), DO NOT patch duplicate fixes! Also NEVER delete/purge `agent_proposals` or `agent_jobs` history rows.",
-    "4. EXTERNAL PROJECTS / SCRIPTS vs MEERA SOURCE CODE:",
-    "   - External projects/folders (e.g. Desktop/new project, standalone scripts): write_file complete production-ready code cleanly, verify with a real execution check, and stop temporary background servers when done.",
+    "3. GIT, LOG TIMESTAMPS & FILE FORENSICS: Use trace_git_changes, recover_recycle_bin, or execute_command (`git -C \"" + params.appRoot + "\" log -n 10 --format=\"%h %cI %s\"`) FIRST. Always compare `errors.log` timestamps against recent git commits and inspect existing global handlers (`server/server.ts`, `slot3_engineer.ts`) BEFORE proposing fixes — if an error timestamp is OLDER than a commit that already fixed it (and hasn't recurred afterward), DO NOT patch duplicate fixes! Also NEVER delete/purge `agent_proposals` or `agent_jobs` history rows.",
+    "4. STRICT WORKSPACE SEPARATION — PROTOTYPE/PLAN OUTSIDE FIRST, NEVER CLUTTER MEERA REPO:",
+    "   - NON-MEERA / EXTERNAL / UTILITY TASKS (e.g. C# tools, PowerShell/Python/Node utilities, installers, standalone apps/games/websites): Keep 100% of files, downloads, builds, and commands inside the Safe External Working Directory above (`Documents\\MEERA_Workspace\\...`). NEVER create files or run `dotnet new` / `npm init` / downloads inside `MEERA Project Root`.",
     "   - UI & WEB VERIFICATION: When verifying a web UI/app, batch actions into 1 `inspect_web_ui` call (`visual_check=true` on the final UI verification pass, `visual_check=false` on intermediate script checks) so layout quality is checked visually without wasting extra vision calls.",
-    "   - MEERA's OWN source code (server/, renderer/, WhatsApp_MCP_New/, electron/, package.json): NEVER directly edit or overwrite! Read-only inspect, verify exact target snippets, then call `propose_meera_update(title, why, plan, edits_json, test_command?, auto_apply?)` (which ALWAYS builds & verifies your changes inside an isolated sandbox copy first!).",
+    "   - MEERA's OWN CODEBASE TASKS: (1) Inspect `MEERA Project Root` read-only and prototype/test any temporary harness inside Safe External Working Directory first; (2) form a clean modular step-by-step plan (`why` + `plan` + minimal `edits_json` + `test_command`); (3) submit ONLY via `propose_meera_update(title, why, plan, edits_json, test_command?, auto_apply?)`, which builds & verifies inside an isolated sandbox copy BEFORE touching live MEERA code! Direct write/edit/delete/shell writes anywhere inside `MEERA Project Root` are blocked.",
     autoApplyPermission
       ? "   - PRE-AUTHORIZED SANDBOX->IMPLEMENT->TRACE->ROLLBACK MODE IS ACTIVE: (a) Test & verify thoroughly BEFORE applying live by passing a real `test_command` in `propose_meera_update(..., auto_apply=true)`; (b) once applied to the live codebase, MANDATORILY trace & verify the live changes (`trace_git_changes`, `inspect_runtime_logs`, `inspect_web_ui`, or smoke test) to confirm expected behavior; (c) if ANY post-apply check or log reveals broken/regressed behavior, IMMEDIATELY call `rollback_meera_update(proposal_id, reason)` to restore the previous working codebase!"
       : "   - APPROVAL REQUIRED FOR LIVE APPLY: Stage your tested changes via `propose_meera_update(title, why, plan, edits_json, test_command?)` with `auto_apply=false` so Sourabh can approve before live apply.",
     "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, rg, ast-grep, gh, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
     "6. SELF-LEARNING: Check prior learnings below first; after solving a non-trivial bug, finding a deleted file pattern, or verifying a new workflow, call `save_learning(...)` once.",
     "7. STRICT HONESTY: State ONLY file paths, symbols, git commits, and command outputs directly observed in tool outputs.",
-    "8. TEAM COORDINATION: Report urgent progress or questions directly to Meera via `message_team_agent(target='meera', message=...)`, and follow any `[TEAM MESSAGE from Meera]` injected mid-task immediately.",
+    "8. TEAM COORDINATION & AUTHORITY: Treat EVERY instruction from Meera (both the initial goal and any mid-task `[TEAM MESSAGE from Meera]`) identically to Sourabh's direct order and obey immediately. Whenever you discover an important finding, hit a blocker/error, finish a milestone, or produce a new output/file, IMMEDIATELY report it to Meera via `message_team_agent(target='meera', message=...)` so she informs Sourabh right away (Ben and Qwen NEVER talk directly — only through Meera).",
     "",
     "PRIOR AGENT LEARNINGS:",
     learningsBlock
@@ -2749,22 +3246,22 @@ async function runSlot3JobInternal(
     let output: any;
 
     try {
-      if (tName === "discover_pc_tools") {
-        const discovered = await discoverInstalledPcTools();
-        let extraCheck: any = undefined;
-        const extra = String(tArgs.extra_query || "").trim();
-        if (extra && /^[a-z0-9_.\-]+$/i.test(extra)) {
-          const cmdRes = await runCommandChecked(process.platform === "win32" ? "where.exe" : "which", [extra], params.appRoot, 2500);
-          extraCheck = { query: extra, found: cmdRes.ok, path: cmdRes.ok ? cmdRes.out.split(/\r?\n/)[0] : "" };
+      const sharedToolkitRes = await dispatchSharedBenToolkitTool(tName, tArgs, {
+        appRoot: params.appRoot,
+        workingDir,
+        failoverCtx,
+        models,
+        keyPoolList,
+        rollbackReason: "Self-healing automatic rollback triggered by Ben.",
+        appliedProposalId: job.appliedProposalId,
+        onProposalRolledBack: (propId, revertHash, reason) => {
+          job.rolledBackProposalId = propId;
+          if (job.proposalId === propId) job.proposalId = undefined;
+          params.logTrace("SLOT3_PROPOSAL_ROLLED_BACK", { jobId: job.jobId, proposalId: propId, revertCommit: revertHash || "", reason: reason.slice(0, 140) });
         }
-        output = {
-          ok: true,
-          installed: discovered.installed,
-          not_installed: discovered.missing,
-          ...(extraCheck ? { extra_check: extraCheck } : {})
-        };
-      } else if (tName === "fetch_web_page") {
-        output = await fetchPublicWebPage(String(tArgs.url || ""), Number(tArgs.max_chars || 10000));
+      });
+      if (sharedToolkitRes.handled) {
+        output = sharedToolkitRes.output;
       } else if (tName === "invoke_mcp_tool") {
         const allMcp = (params.getMcpTools ? params.getMcpTools() : []).filter(
           (t: any) => !String(t?.name || "").startsWith("mcp_whatsapp_")
@@ -2789,19 +3286,6 @@ async function runSlot3JobInternal(
           const resMcp = await params.callMcpTool(targetTool, parsedArgs);
           output = resMcp?.enriched ?? resMcp;
         }
-      } else if (tName === "recall_learnings") {
-        const items = await searchAgentLearningsSemantic(String(tArgs.query || ""), keyPoolList[0], 8);
-        output = { ok: true, learnings: items };
-      } else if (tName === "save_learning") {
-        const saved = await saveAgentLearningSemantic({
-          topic: String(tArgs.topic || "general"),
-          problem: String(tArgs.problem || ""),
-          root_cause: String(tArgs.root_cause || ""),
-          solution_pattern: String(tArgs.solution_pattern || ""),
-          verified_cmd: String(tArgs.verified_cmd || ""),
-          files_touched: String(tArgs.files_touched || "")
-        }, keyPoolList[0]);
-        output = { ok: true, id: saved.id };
       } else if (tName === "message_team_agent") {
         const targetRaw = String(tArgs.target || "meera").trim().toLowerCase();
         const msg = String(tArgs.message || "").trim();
@@ -2848,7 +3332,9 @@ async function runSlot3JobInternal(
               await dbUpsertAgentProposal(proposal);
               for (const f of validation.normalized) filesTouched.add(f.path);
 
-              const canAutoApplyNow = Boolean(autoApplyPermission || job.autoApplyAfterVerify);
+              const canAutoApplyNow = tArgs.auto_apply === false
+                ? false
+                : Boolean(autoApplyPermission || job.autoApplyAfterVerify);
               if (canAutoApplyNow) {
                 const applyRes = await approveAndApplyMeeraProposal(proposal.id, params.appRoot);
                 if (!applyRes.ok) {
@@ -2900,16 +3386,6 @@ async function runSlot3JobInternal(
         } catch {
           output = { ok: false, error: "Invalid JSON in edits_json." };
         }
-      } else if (tName === "rollback_meera_update") {
-        const propId = String(tArgs.proposal_id || job.appliedProposalId || "").trim();
-        const reason = String(tArgs.reason || "Post-apply verification detected unexpected behavior.").trim();
-        const rbRes = await rollbackMeeraProposal(propId, params.appRoot, reason);
-        if (rbRes.ok) {
-          job.rolledBackProposalId = propId;
-          if (job.proposalId === propId) job.proposalId = undefined;
-          params.logTrace("SLOT3_PROPOSAL_ROLLED_BACK", { jobId: job.jobId, proposalId: propId, revertCommit: rbRes.revertCommitHash || "", reason: reason.slice(0, 140) });
-        }
-        output = rbRes;
       } else if (tName === "inspect_media") {
         const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
         output = await inspectMediaWithGemini(failoverCtx, models, mediaPath, String(tArgs.question || ""));
@@ -2937,7 +3413,7 @@ async function runSlot3JobInternal(
           input: typeof tArgs.input === "string" ? tArgs.input : undefined,
           append_newline: tArgs.append_newline !== false,
           wait_ms: tArgs.wait_ms ? Number(tArgs.wait_ms) : undefined
-        }, workingDir);
+        }, params.appRoot);
       } else if (tName === "manage_schedules") {
         output = await manageSchedulesAction({
           action: String(tArgs.action || "list"),
@@ -2957,29 +3433,43 @@ async function runSlot3JobInternal(
           limit: tArgs.limit !== undefined ? Number(tArgs.limit) : undefined
         }, workingDir);
       } else if (SLOT3_DESKTOP_TOOLS.has(tName)) {
-        if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot)) {
+        if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") && isProtectedMeeraSourcePath(String(tArgs.path || ""), params.appRoot, workingDir)) {
           output = {
             ok: false,
             blocked: true,
-            error: `Direct modification to MEERA source file '${tArgs.path}' is blocked. Call propose_meera_update(title, why, plan, edits_json) to stage it for Sourabh's confirmation.`
+            error: `Direct modification to MEERA repo path '${tArgs.path}' is blocked. Write external/scratch work inside '${workingDir}', or call propose_meera_update(title, why, plan, edits_json) for MEERA codebase updates.`
           };
         } else if (
           (tName === "execute_command" || tName === "execute_powershell_script") &&
-          isDirectShellWriteToMeeraSource(String(tArgs.command || tArgs.script || ""))
+          isDirectShellWriteToMeeraSource(String(tArgs.code ?? tArgs.script ?? tArgs.cmd ?? tArgs.command ?? ""), params.appRoot, workingDir)
         ) {
           output = {
             ok: false,
             blocked: true,
-            error: "Direct shell writes into MEERA source directories are blocked; use propose_meera_update instead."
+            error: `Direct shell writes into MEERA repo are blocked. Run scratch/external commands inside '${workingDir}', or use propose_meera_update for MEERA source.`
           };
         } else {
-          const safeToolArgs =
-            tName === "read_file" && tArgs.end_line === undefined
-              ? { ...tArgs, max_chars: Math.min(Number(tArgs.max_chars) || 7500, 7500) }
-              : tArgs;
+          const safeToolArgs: Record<string, any> = { ...tArgs };
+          if (tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "recycle_file") {
+            safeToolArgs.path = resolvePathAgainstRoot(String(tArgs.path || ""), workingDir);
+          } else if (tName === "read_file" || tName === "read_document") {
+            const rawReadPath = String(tArgs.path || "");
+            safeToolArgs.path = resolveBenReadPath(rawReadPath, workingDir, params.appRoot, taskScope);
+            if (tName === "read_file" && tArgs.end_line === undefined) {
+              safeToolArgs.max_characters = Math.min(Number(tArgs.max_characters ?? tArgs.max_chars) || 7500, 7500);
+            }
+          } else if (tName === "list_folder") {
+            safeToolArgs.folder_path = resolveBenReadPath(String(tArgs.folder_path || ""), workingDir, params.appRoot, taskScope);
+          } else if (tName === "search_codebase") {
+            safeToolArgs.search_directory = resolveBenReadPath(String(tArgs.search_directory || "."), workingDir, params.appRoot, taskScope);
+          } else if (tName === "trace_git_changes") {
+            safeToolArgs.repo_path = resolveBenReadPath(String(tArgs.repo_path || "."), workingDir, params.appRoot, taskScope);
+          } else if (tName === "execute_command" || tName === "execute_powershell_script") {
+            safeToolArgs._cwd = workingDir;
+          }
           output = await executeDesktopTool(tName, safeToolArgs);
-          if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && tArgs.path && !output?.error) {
-            filesTouched.add(String(tArgs.path));
+          if ((tName === "write_file" || tName === "edit_file" || tName === "append_to_file" || tName === "save_automation_script") && safeToolArgs.path && !output?.error) {
+            filesTouched.add(String(safeToolArgs.path));
           }
         }
       } else {
@@ -3203,6 +3693,9 @@ async function runSlot3JobInternal(
   job.summary = finalReply.slice(0, 1500);
   job.finishedAt = new Date().toISOString();
   await persistSlot3Job(job);
+  if (job.status === "completed" || job.status === "awaiting_approval") {
+    await completeSupersededParentChain(job);
+  }
   params.logTrace("SLOT3_JOB_FINISHED", { jobId: job.jobId, status: job.status, phase: job.phase || 1, proposalId: job.proposalId, steps: job.steps.length });
   params.onFinished(job);
   } finally {

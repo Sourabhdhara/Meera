@@ -3,13 +3,57 @@ import * as path from "path";
 import * as os from "os";
 import * as zlib from "zlib";
 import { spawn } from "child_process";
+import { createRequire } from "module";
+
+const safeRequire = typeof require !== "undefined"
+  ? require
+  : createRequire(import.meta.url);
 
 // ---------------------------------------------------------------------------
 // FileEngine (Tier 1 Direct V8 File I/O Core)
 // Provides safe, high-speed file operations, listing, search, and Recycle Bin.
 // ---------------------------------------------------------------------------
 
+/**
+ * Recovers from truncated user-profile paths produced by voice/LLM typos
+ * (e.g. 'C:\Users\Soura\OneDrive\Desktop' -> 'C:\Users\Sourabh Dhara\OneDrive\Desktop')
+ * strictly when the literal 'C:\Users\<segment>' folder does not exist on disk.
+ */
+export function repairTruncatedUserHomePath(resolved: string): string {
+  const m = String(resolved || "").match(/^([a-z]:\\Users\\)([^\\]+)(\\.*|$)/i);
+  if (!m) return resolved;
+  const usersRoot = m[1];
+  const segment = m[2];
+  const rest = m[3] || "";
+  const homeDir = os.homedir();
+  const homeBase = path.basename(homeDir);
+  if (
+    segment.length >= 3 &&
+    segment.toLowerCase() !== homeBase.toLowerCase() &&
+    (homeBase.toLowerCase().startsWith(segment.toLowerCase()) ||
+      homeBase.toLowerCase().split(/\s+/)[0] === segment.toLowerCase()) &&
+    !fs.existsSync(path.join(usersRoot, segment))
+  ) {
+    return path.join(homeDir, rest.replace(/^\\+/, ""));
+  }
+  return resolved;
+}
+
 export class FileEngine {
+  private static readonly USER_FOLDER_ALIASES: Record<string, string> = {
+    desktop: "Desktop",
+    downloads: "Downloads",
+    download: "Downloads",
+    documents: "Documents",
+    document: "Documents",
+    docs: "Documents",
+    videos: "Videos",
+    pictures: "Pictures",
+    photos: "Pictures",
+    music: "Music",
+    onedrive: "OneDrive"
+  };
+
   public resolvePath(inputPath: string): string {
     let p = inputPath.trim();
     if (p === "~" || p.startsWith("~/") || p.startsWith("~\\")) {
@@ -17,11 +61,35 @@ export class FileEngine {
     } else if (p.startsWith("%") && p.includes("%", 1)) {
       const match = p.match(/^%([^%]+)%(.*)$/);
       if (match) {
-        const envVal = process.env[match[1]] || "";
-        p = path.join(envVal, match[2]);
+        const envVal = process.env[match[1]];
+        if (envVal) {
+          const rest = match[2].replace(/^[\\/]+/, "");
+          p = rest ? path.join(envVal, rest) : envVal;
+        }
+      }
+    } else if (!path.isAbsolute(p)) {
+      const norm = p.replace(/\\/g, "/").replace(/^\.\//, "");
+      const slashIdx = norm.indexOf("/");
+      const head = (slashIdx >= 0 ? norm.slice(0, slashIdx) : norm).toLowerCase();
+      const rest = slashIdx >= 0 ? norm.slice(slashIdx + 1) : "";
+      const mappedFolder = FileEngine.USER_FOLDER_ALIASES[head];
+      if (mappedFolder) {
+        const homeTarget = rest
+          ? path.join(os.homedir(), mappedFolder, rest)
+          : path.join(os.homedir(), mappedFolder);
+        const oneDriveTarget = rest
+          ? path.join(os.homedir(), "OneDrive", mappedFolder, rest)
+          : path.join(os.homedir(), "OneDrive", mappedFolder);
+        if (fs.existsSync(homeTarget)) {
+          p = homeTarget;
+        } else if (fs.existsSync(oneDriveTarget)) {
+          p = oneDriveTarget;
+        } else {
+          p = homeTarget;
+        }
       }
     }
-    const resolved = path.resolve(p);
+    let resolved = repairTruncatedUserHomePath(path.resolve(p));
     // Recover from LLM markdown-escaped underscores (e.g. 'rtu\_result.pdf') if literal path does not exist.
     if (!fs.existsSync(resolved) && resolved.includes("\\_")) {
       const unescaped = resolved.replace(/\\_/g, "_");
@@ -304,7 +372,18 @@ export class FileEngine {
         enqueue(resolvedRoot, 0, 4);
       }
     } else {
-      enqueue(resolvedRoot, 0, 5);
+      const parts = rawDir.includes(",")
+        ? rawDir.split(",").map((s) => s.trim()).filter(Boolean)
+        : [rawDir];
+      for (const part of parts) {
+        const partResolved = this.resolvePath(part);
+        enqueue(partResolved, 0, 5);
+        const mapped = FileEngine.USER_FOLDER_ALIASES[part.toLowerCase()];
+        if (mapped) {
+          enqueue(path.join(home, mapped), 0, 5);
+          enqueue(path.join(home, "OneDrive", mapped), 0, 5);
+        }
+      }
     }
 
     const scored: Array<{ path: string; score: number }> = [];
@@ -365,22 +444,28 @@ export class FileEngine {
   public safeDelete(targetPath: string): Promise<{ ok: boolean; result?: string; error?: string }> {
     const p = this.resolvePath(targetPath);
     if (!fs.existsSync(p)) return Promise.resolve({ ok: false, error: `Path does not exist: '${p}'` });
+    const isDir = fs.statSync(p).isDirectory();
 
     return new Promise((resolve) => {
+      const escaped = p.replace(/'/g, "''");
       const ps = `
         Add-Type -AssemblyName Microsoft.VisualBasic
-        [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile("${p.replace(/\\/g, "\\\\")}", 'OnlyErrorDialogs', 'SendToRecycleBin')
+        ${isDir
+          ? `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')`
+          : `[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${escaped}', 'OnlyErrorDialogs', 'SendToRecycleBin')`}
       `;
       const encoded = Buffer.from(ps, "utf16le").toString("base64");
       const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", encoded], {
         windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"]
+        stdio: ["ignore", "ignore", "pipe"]
       });
+      let stderr = "";
+      child.stderr?.on("data", (d) => { stderr += d.toString(); });
       child.on("close", (code) => {
         if (code === 0) {
           resolve({ ok: true, result: `Safely moved '${path.basename(p)}' to the Windows Recycle Bin.` });
         } else {
-          resolve({ ok: false, error: "Failed to move file to Recycle Bin." });
+          resolve({ ok: false, error: stderr.trim() || "Failed to move path to Recycle Bin." });
         }
       });
       child.on("error", (err) => resolve({ ok: false, error: err.message }));
@@ -401,6 +486,13 @@ export class FileEngine {
       return { ok: false, error: `Document file not found: '${p}'` };
     }
 
+    try {
+      const st = await fs.promises.stat(p);
+      if (st.size > 50 * 1024 * 1024) {
+        return { ok: false, error: `File '${path.basename(p)}' is too large (${Math.round(st.size / (1024 * 1024))} MB > 50 MB limit).` };
+      }
+    } catch {}
+
     const ext = path.extname(p).toLowerCase();
 
     try {
@@ -410,7 +502,7 @@ export class FileEngine {
         let pageCount = 1;
 
         try {
-          const pdfParse = require("pdf-parse");
+          const pdfParse = safeRequire("pdf-parse");
           const res = await pdfParse(dataBuffer);
           extractedText = res.text || "";
           pageCount = res.numpages || 1;

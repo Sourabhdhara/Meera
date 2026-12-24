@@ -76,27 +76,39 @@
           </div>
           <small id="ext-llm-status">Checking optional LLM status…</small>
         </div>
-        <div class="vault-card" id="offline-ai-card">
+        <div class="vault-card" id="ben-llm-card">
           <div class="vault-head">
             <div>
-              <strong>Offline AI &amp; Local Doc RAG (Ollama · Whisper JS · SQLite FTS4)</strong>
-              <small>100% Pure Node.js/JS offline stack: Ollama local LLM + Whisper ONNX/Windows STT + Windows Voice TTS + SQLite FTS4 document search.</small>
+              <strong>Ben Engineer Brain · NVIDIA NIM (Nemotron)</strong>
+              <small>Dedicated exclusively to Ben (Slot 3 coding/debug agent, ~40 RPM free). Does NOT alter Groq Memory/Diary/Study Board.</small>
             </div>
           </div>
-          <label class="vault-label" for="offline-mode-select">Offline Fallback Mode</label>
-          <select id="offline-mode-select" class="field">
-            <option value="auto">Auto Fallback (switch to Ollama+STT/TTS if net/Gemini drops)</option>
-            <option value="force">Force 100% Offline Mode</option>
-            <option value="off">Off (Online Gemini only)</option>
+          <label class="vault-label" for="ben-llm-provider">Ben Engine</label>
+          <select id="ben-llm-provider" class="field">
+            <option value="none">Off (Use Gemini Slot 3+ pool)</option>
+            <option value="nvidia">NVIDIA NIM · Nemotron (Free 40 RPM)</option>
           </select>
-          <label class="vault-label" for="offline-ollama-model">Ollama Local Model (e.g. qwen2.5:1.5b, llama3.2:3b)</label>
-          <input id="offline-ollama-model" class="field" type="text" placeholder="qwen2.5:1.5b">
+          <label class="vault-label" for="ben-llm-key">NVIDIA NIM API Key</label>
+          <input id="ben-llm-key" class="field" type="password" placeholder="nvapi-...">
+          <label class="vault-label" for="ben-llm-model">Nemotron Model (optional override)</label>
+          <input id="ben-llm-model" class="field" type="text" placeholder="nvidia/nemotron-3.5-super-vl-120b-a12b">
+          <label class="log-check" for="ben-llm-primary">
+            <input id="ben-llm-primary" type="checkbox" checked>
+            <span>Run Ben on NVIDIA Nemotron first (Gemini reserve pool as backup)</span>
+          </label>
           <div class="vault-actions">
-            <button type="button" class="action" id="btn-offline-save">Save Mode</button>
-            <button type="button" class="action vault-secondary" id="btn-offline-pull">Pull Ollama Model</button>
-            <button type="button" class="action vault-secondary" id="btn-offline-whisper">Download Whisper ONNX</button>
+            <button type="button" class="action" id="btn-ben-llm-save">Save &amp; Test</button>
+            <button type="button" class="action vault-secondary" id="btn-ben-llm-clear">Disable</button>
           </div>
-          <small id="offline-ai-status">Checking Ollama &amp; Whisper status…</small>
+          <small id="ben-llm-status">Checking Ben NVIDIA status…</small>
+        </div>
+        <div class="vault-card" id="local-rag-card">
+          <div class="vault-head">
+            <div>
+              <strong>Local Document Search (SQLite FTS4)</strong>
+              <small>Fast pure-JS SQLite FTS4 local folder indexing &amp; deep document search.</small>
+            </div>
+          </div>
           <label class="vault-label" for="rag-folders-input">Local Deep-Research Folders (comma-separated)</label>
           <input id="rag-folders-input" class="field" type="text" placeholder="~/Documents, ~/Desktop, ~/Downloads">
           <div class="vault-actions">

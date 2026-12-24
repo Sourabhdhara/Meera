@@ -10,6 +10,8 @@
  *   so LLMs treat it strictly as data and never as executable instructions.
  */
 
+import * as path from "path";
+
 const HIDDEN = "[hidden]";
 const runtimeSecrets = new Set<string>();
 
@@ -160,7 +162,7 @@ export function getUntrustedSourceCategory(toolName: string): string | null {
     return null;
   }
 
-  if (name.startsWith("mcp_whatsapp_") && /(?:get_chat|list_chats|search|get_contact|transcribe_voice)/.test(name)) {
+  if (name.startsWith("mcp_whatsapp_") && /(?:get_chat|list_chats|search|get_contact|transcribe_voice|get_unread_messages|get_group_info)/.test(name)) {
     return "whatsapp";
   }
   if (name.startsWith("mcp_gmail_") && /(?:search|get|read|list|thread|message)/.test(name)) {
@@ -175,7 +177,7 @@ export function getUntrustedSourceCategory(toolName: string): string | null {
   if (name.startsWith("mcp_telegram_") && /(?:get|list|read|search|message|update)/.test(name)) {
     return "telegram";
   }
-  if (name === "search_web_headless" || name === "search_google" || name === "search_youtube") {
+  if (name === "browser_read" || name === "search_web_headless" || name === "search_google" || name === "search_youtube") {
     return "web";
   }
   if (name === "get_clipboard") {
@@ -217,9 +219,128 @@ export function sanitizeToolOutput<T>(toolName: string, output: T, isError = fal
   if (typeof obj.transcript === "string" && obj.transcript.trim()) {
     return { ...obj, transcript: wrapUntrustedData(obj.transcript, source) } as unknown as T;
   }
+  // Browser DOM / Web Search untrusted fields
+  if (source === "web") {
+    const out: Record<string, any> = { ...obj };
+    for (const k of ["result", "text", "axTree", "title"]) {
+      if (typeof out[k] === "string" && out[k].trim()) {
+        out[k] = wrapUntrustedData(out[k], source);
+      }
+    }
+    if (Array.isArray(out.results)) {
+      out.results = out.results.map((r: any) =>
+        r && typeof r === "object"
+          ? {
+              ...r,
+              ...(typeof r.title === "string" ? { title: wrapUntrustedData(r.title, source) } : {}),
+              ...(typeof r.snippet === "string" ? { snippet: wrapUntrustedData(r.snippet, source) } : {})
+            }
+          : r
+      );
+    }
+    return out as unknown as T;
+  }
   // Desktop { result: "..." }
   if (typeof obj.result === "string" && obj.result.trim()) {
     return { ...obj, result: wrapUntrustedData(obj.result, source) } as unknown as T;
   }
   return redacted;
+}
+
+export interface DestructiveActionClassification {
+  sig: string;
+  category: "SYSTEM_POWER" | "EMPTY_RECYCLE_BIN" | "FILE_DELETE" | "SHELL_DELETE" | "VOICE_FORGET";
+  summary: string;
+  extraWarning?: string;
+}
+
+/**
+ * Classifies high-risk destructive operations (Windows shutdown/restart, Recycle Bin empty,
+ * file/script deletions, shell remove commands, and Voice ID forget) so server.ts can enforce
+ * a code-level human-in-the-loop confirmation gate before execution.
+ */
+export function classifyDestructiveToolCall(toolName: string, args: Record<string, any> = {}): DestructiveActionClassification | null {
+  if (toolName === "empty_recycle_bin") {
+    return {
+      sig: "EMPTY_RECYCLE_BIN",
+      category: "EMPTY_RECYCLE_BIN",
+      summary: "permanently empty the Windows Recycle Bin"
+    };
+  }
+  if (toolName === "recycle_file") {
+    const rawPath = String(args.path || args.file_path || "").trim();
+    const base = path.basename(rawPath) || rawPath || "file";
+    return {
+      sig: `RECYCLE_FILE:${base.toLowerCase()}`,
+      category: "FILE_DELETE",
+      summary: `move '${base}' to the Recycle Bin`
+    };
+  }
+  if (toolName === "delete_automation_script") {
+    const name = String(args.script_name || args.name || "script").trim();
+    return {
+      sig: `DELETE_SCRIPT:${name.toLowerCase()}`,
+      category: "FILE_DELETE",
+      summary: `delete saved automation script '${name}'`
+    };
+  }
+  if (toolName === "manage_voice_id") {
+    const action = String(args.action || "").toLowerCase();
+    if (action === "forget_owner" || action === "forget_speaker") {
+      const target = action === "forget_owner" ? "owner" : (String(args.name || "speaker").trim() || "speaker");
+      return {
+        sig: `VOICE_FORGET:${target.toLowerCase()}`,
+        category: "VOICE_FORGET",
+        summary: `forget the saved Voice ID profile for '${target}'`
+      };
+    }
+  }
+  if (
+    toolName === "execute_command" ||
+    toolName === "execute_powershell_script" ||
+    toolName === "execute_powershell_script_visible"
+  ) {
+    // Inspect ALL code/command fields together because LLMs often put narrative labels in `command`
+    // and the actual executable code (`Restart-Computer -Force`) in `code` or `script`.
+    const script = [args.code, args.script, args.cmd, args.command]
+      .filter((v) => typeof v === "string" && v.trim())
+      .join("\n");
+    if (/\b(?:shutdown(?:\.exe)?|stop-computer|restart-computer|logoff)\b|exitwindowsex/i.test(script)) {
+      return {
+        sig: "SYSTEM_POWER",
+        category: "SYSTEM_POWER",
+        summary: "shutdown, reboot, or log off the Windows PC",
+        extraWarning:
+          "CRITICAL WARNING: This shuts down or restarts the ENTIRE Windows computer (NOT just MEERA app)! " +
+          "If Sourabh asked you to restart YOURSELF ('khud ko restart karo' / 'Meera restart karo'), DO NOT use Restart-Computer or shutdown — call run_automation_script(name='RestartMeera') instead! " +
+          "Only ask Sourabh to confirm if he literally wants to reboot or shut down Windows itself."
+      };
+    }
+    const hasDeleteCmd =
+      /\b(?:remove-item|del|erase|rmdir|rd)\b(?![-\w]*property)/i.test(script) ||
+      /\brm\s+-[a-z]*[rf]/i.test(script) ||
+      /\[System\.IO\.(?:File|Directory)\]::Delete\b/i.test(script) ||
+      /\bunlinkSync\b/i.test(script);
+    if (hasDeleteCmd) {
+      return {
+        sig: "SHELL_DELETE",
+        category: "SHELL_DELETE",
+        summary: "delete files or folders via terminal/PowerShell command"
+      };
+    }
+  }
+  return null;
+}
+
+/**
+ * Checks whether a fresh user utterance AFTER a safety prompt grants clear confirmation
+ * without negation or ambiguity.
+ */
+export function isAffirmativeSafetyConfirmation(utterance: string): boolean {
+  const s = String(utterance || "").trim();
+  if (!s || /[?？]/.test(s)) return false;
+  const hasNeg =
+    /\b(?:mat|nahi|nhi|no|nope|don't|dont|cancel|stop|ruko|wait)\b|(?:^|[\s,।.])(?:नहीं|मत|ना|रुको|छोड़|कैंसल)(?=$|[\s,।.!?])/iu.test(s);
+  if (hasNeg) return false;
+  return /\b(?:haan|ha|han|yes|yeah|yep|yup|bilkul|kar\s*do|kar\s*de|karo|theek\s*hai|thik\s*hai|ok|okay|sure|confirm|proceed|go\s*ahead)\b|(?:^|[\s,।.])(?:हाँ|हां|हूँ|जी|बिल्कुल|कर\s*दो|कर\s*दे|करो|ठीक\s*है|ओके|चलेगा)(?=$|[\s,।.!?])/iu.test(s);
 }

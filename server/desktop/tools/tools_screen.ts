@@ -1,3 +1,5 @@
+import * as os from "os";
+import * as path from "path";
 import { BaseTool } from "../base";
 
 export class TakeScreenshotTool extends BaseTool {
@@ -5,7 +7,12 @@ export class TakeScreenshotTool extends BaseTool {
   description = "Captures a full screenshot of the user's screen and saves it as a PNG file. By default saves directly to the user's Desktop for easy access.";
 
   async run(args: { filename?: string; save_to_desktop?: boolean }) {
-    const res = await this.screen.capture(args?.filename);
+    let targetPath = args?.filename;
+    if (args?.save_to_desktop === false) {
+      const base = path.basename(String(args?.filename || `Screenshot_${Date.now()}.png`)) || `Screenshot_${Date.now()}.png`;
+      targetPath = path.join(os.tmpdir(), base);
+    }
+    const res = await this.screen.capture(targetPath);
     if (!res.ok) this.fail(res.error || "Screenshot capture failed");
     return { result: res.result, path: res.path, width: res.width, height: res.height };
   }

@@ -1,6 +1,7 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "url";
 import { dataFile } from "../../server_paths";
 
 // ---------------------------------------------------------------------------
@@ -139,16 +140,17 @@ export class CompanionEngine {
 
   private ensurePopupScript(): void {
     try {
-      if (!fs.existsSync(this.popupScriptPath)) {
-        const localDist = path.join(__dirname, "popup.ps1");
-        const localSrc = path.resolve("server/desktop/core/popup.ps1");
-        if (fs.existsSync(localDist)) {
-          fs.copyFileSync(localDist, this.popupScriptPath);
-        } else if (fs.existsSync(localSrc)) {
-          fs.copyFileSync(localSrc, this.popupScriptPath);
-        } else {
-          fs.writeFileSync(this.popupScriptPath, POPUP_SCRIPT_CONTENT, { encoding: "utf8" });
-        }
+      const curDir = typeof __dirname !== "undefined" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+      const localDist = path.join(curDir, "popup.ps1");
+      const localSrc = path.resolve("server/desktop/core/popup.ps1");
+      const srcPath = fs.existsSync(localDist) ? localDist : (fs.existsSync(localSrc) ? localSrc : "");
+      const desiredContent = srcPath ? fs.readFileSync(srcPath, "utf8") : POPUP_SCRIPT_CONTENT;
+      let currentContent = "";
+      try {
+        if (fs.existsSync(this.popupScriptPath)) currentContent = fs.readFileSync(this.popupScriptPath, "utf8");
+      } catch {}
+      if (currentContent !== desiredContent) {
+        fs.writeFileSync(this.popupScriptPath, desiredContent, { encoding: "utf8" });
       }
     } catch (e) {
       console.error("[CompanionEngine] Failed ensuring popup.ps1 on disk:", e);
@@ -223,15 +225,22 @@ export class CompanionEngine {
       const hours = String(target.getHours()).padStart(2, "0");
       const mins = String(target.getMinutes()).padStart(2, "0");
       const timeStr = `${hours}:${mins}`;
+      const mm = String(target.getMonth() + 1).padStart(2, "0");
+      const dd = String(target.getDate()).padStart(2, "0");
+      const yyyy = String(target.getFullYear());
+      const dateStr = `${mm}/${dd}/${yyyy}`;
 
       const taskName = `MEERA_Reminder_${reminderId}`;
-      const action = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File \\"${this.popupScriptPath}\\" -Title \\"⏰ ${title.replace(/"/g, "")}\\" -Message \\"${message.replace(/"/g, "")}\\" -DurationSec 8`;
+      const safeTitle = title.replace(/["']/g, "");
+      const safeMsg = message.replace(/["']/g, "");
+      const action = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${this.popupScriptPath}" -Title "⏰ ${safeTitle}" -Message "${safeMsg}" -DurationSec 8`;
 
       const child = spawn("schtasks", [
         "/create",
         "/tn", taskName,
         "/tr", action,
         "/sc", "once",
+        "/sd", dateStr,
         "/st", timeStr,
         "/f"
       ], { windowsHide: true, stdio: "ignore" });
@@ -355,7 +364,11 @@ export class CompanionEngine {
   }
 
   public async setBrightness(level: number): Promise<{ ok: boolean; brightness_percent: number; result: string; error?: string }> {
-    const target = Math.max(0, Math.min(100, Math.round(level)));
+    const parsedLevel = Number(level);
+    if (!Number.isFinite(parsedLevel)) {
+      return { ok: false, brightness_percent: 100, result: "Invalid brightness percentage.", error: "Brightness level must be a valid number (0-100)." };
+    }
+    const target = Math.max(0, Math.min(100, Math.round(parsedLevel)));
     const ps = `
       $wmi = Get-CimInstance -Namespace root/wmi -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue
       if ($wmi) {
@@ -366,12 +379,12 @@ export class CompanionEngine {
       }
     `;
     const res = await this.runPowerShell(ps, 4000);
-    if (res.stdout.trim() === "NOT_SUPPORTED") {
+    if (!res.ok || res.stdout.trim() !== "OK") {
       return {
         ok: false,
         brightness_percent: target,
         result: "Hardware brightness control is not supported on this external monitor or desktop PC (WMI WmiMonitorBrightnessMethods is only available for built-in laptop displays).",
-        error: "External monitor does not expose WMI brightness controls (DDC/CI or physical monitor buttons required)."
+        error: "External monitor does not expose WMI brightness controls or command failed."
       };
     }
     return { ok: true, brightness_percent: target, result: `Display brightness set to ${target}%.` };

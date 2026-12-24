@@ -214,6 +214,7 @@ function resolveMemoryPoolKeys(fallbackKey?: string): string[] {
   const merged = new Set<string>((pool?.keys || []).map((k) => String(k || "").trim()).filter(isBackgroundAllowed));
   const cleanFallback = String(fallbackKey || "").trim();
   if (cleanFallback && isBackgroundAllowed(cleanFallback)) merged.add(cleanFallback);
+  if (merged.size === 0 && cleanFallback) merged.add(cleanFallback);
   return Array.from(merged);
 }
 
@@ -1109,15 +1110,18 @@ ${dialogueContext}
           await dbInsertMemory(newMemory);
         }
       } else if (trx.action === "UPDATE") {
-        const emb = await generateEmbedding(apiKey, trx.text);
         const existing = currentMemories.find(m => m.id === trx.id);
+        const emb = await generateEmbedding(apiKey, trx.text);
         const newMemory: Memory = {
           id: trx.id || Math.random().toString(36).substring(2, 11),
           category: trx.category,
           text: trx.text,
-          embedding: emb || undefined,
+          embedding: emb || existing?.embedding || undefined,
           importance: existing ? Math.max(existing.importance || 3, imp) : imp,
-          updatedAt: timestamp
+          createdAt: existing?.createdAt || timestamp,
+          updatedAt: timestamp,
+          accessCount: existing?.accessCount || 0,
+          lastAccessedAt: existing?.lastAccessedAt
         };
         await dbInsertMemory(newMemory);
       } else if (trx.action === "REMOVE" && trx.id) {

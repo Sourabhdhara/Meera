@@ -1,12 +1,13 @@
 /**
- * Optional zero-dependency Groq text LLM client.
- * Used as a free-tier offload for background text tasks (Memory Consolidation,
- * Session Diary, Study Board AI Planner) so Gemini keys stay dedicated to Live Voice, Qwen & Ben.
- * Strictly opt-in: returns null whenever disabled or unconfigured.
+ * Optional zero-dependency external LLM clients:
+ * 1) Groq (`ext_llm`): fast free text offload for Memory Consolidation, Session Diary & Study Board Planner (+ Ben fallback).
+ * 2) NVIDIA NIM Nemotron (`ben_llm`): dedicated free 40 RPM brain strictly for Ben Engineer (Slot 3).
+ * Both are opt-in and keep Gemini keys dedicated to Live Voice & Qwen.
  */
 import { registerSensitiveValues } from "./safety";
 
 export type ExtLlmProvider = "none" | "groq";
+export type BenLlmProvider = "none" | "nvidia";
 
 export interface ExtLlmConfig {
   provider: ExtLlmProvider;
@@ -14,9 +15,28 @@ export interface ExtLlmConfig {
   model: string;
 }
 
+export interface BenLlmConfig {
+  provider: BenLlmProvider;
+  apiKey: string;
+  model: string;
+  primary: boolean;
+}
+
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
 const GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b";
+const GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"];
+
+const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
+const NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models";
+const NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+const NVIDIA_FALLBACK_MODELS = [
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "nvidia/nemotron-3.5-lightning-30b-a3b",
+  "nvidia/nemotron-3-ultra-550b-a55b",
+  "nvidia/nemotron-3.5-bolt-e4b",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+];
 
 export function normalizeExtLlmProvider(raw: any): ExtLlmProvider {
   const s = String(raw || "").trim().toLowerCase();
@@ -24,11 +44,22 @@ export function normalizeExtLlmProvider(raw: any): ExtLlmProvider {
   return "none";
 }
 
+export function normalizeBenLlmProvider(raw: any): BenLlmProvider {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "nvidia" || s === "nim" || s === "nemotron") return "nvidia";
+  return "none";
+}
+
 export function getExtLlmDefaultModel(provider: ExtLlmProvider): string {
   return provider === "groq" ? GROQ_DEFAULT_MODEL : "";
 }
 
+export function getBenLlmDefaultModel(provider: BenLlmProvider): string {
+  return provider === "nvidia" ? NVIDIA_DEFAULT_MODEL : "";
+}
+
 let cachedExtLlmConfig: ExtLlmConfig = { provider: "none", apiKey: "", model: "" };
+let cachedBenLlmConfig: BenLlmConfig = { provider: "none", apiKey: "", model: "", primary: true };
 
 export function setCachedExtLlmConfig(cfg: Partial<ExtLlmConfig>): void {
   const provider = normalizeExtLlmProvider(cfg.provider);
@@ -50,6 +81,31 @@ export function isExtLlmConfigured(): boolean {
   return cachedExtLlmConfig.provider !== "none" && Boolean(cachedExtLlmConfig.apiKey);
 }
 
+export function setCachedBenLlmConfig(cfg: Partial<BenLlmConfig>): void {
+  const provider = normalizeBenLlmProvider(cfg.provider);
+  if (provider === "none") {
+    cachedBenLlmConfig = { provider: "none", apiKey: "", model: "", primary: true };
+    return;
+  }
+  const apiKey = String(cfg.apiKey || "").trim();
+  const model = String(cfg.model || "").trim() || getBenLlmDefaultModel(provider);
+  const primary = cfg.primary !== undefined ? Boolean(cfg.primary) : true;
+  if (apiKey) registerSensitiveValues([apiKey]);
+  cachedBenLlmConfig = { provider, apiKey, model, primary };
+}
+
+export function getCachedBenLlmConfig(): BenLlmConfig {
+  return { ...cachedBenLlmConfig };
+}
+
+export function isBenLlmConfigured(): boolean {
+  return cachedBenLlmConfig.provider !== "none" && Boolean(cachedBenLlmConfig.apiKey);
+}
+
+export function isBenLlmPrimary(): boolean {
+  return isBenLlmConfigured() && cachedBenLlmConfig.primary;
+}
+
 export interface ExtLlmCallOptions {
   system?: string;
   prompt: string;
@@ -59,12 +115,17 @@ export interface ExtLlmCallOptions {
   configOverride?: ExtLlmConfig;
 }
 
-export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | null> {
-  const cfg = opts.configOverride || cachedExtLlmConfig;
-  if (!cfg || cfg.provider === "none" || !cfg.apiKey) return null;
-
-  const primaryModel = cfg.model || GROQ_DEFAULT_MODEL;
-  const fallbackModels = Array.from(new Set([primaryModel, "openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"]));
+async function callOpenAiText(opts: {
+  chatUrl: string;
+  apiKey: string;
+  models: string[];
+  providerLabel: string;
+  system?: string;
+  prompt: string;
+  jsonMode?: boolean;
+  temperature?: number;
+  timeoutMs?: number;
+}): Promise<string | null> {
   const messages: Array<{ role: "system" | "user"; content: string }> = [];
   if (opts.system && opts.system.trim()) {
     messages.push({ role: "system", content: opts.system.trim() });
@@ -73,11 +134,11 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
 
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
-    "Authorization": `Bearer ${cfg.apiKey}`
+    "Authorization": `Bearer ${opts.apiKey}`
   };
 
   let lastErr: any = null;
-  for (const model of fallbackModels) {
+  for (const model of opts.models) {
     const body: Record<string, any> = {
       model,
       messages,
@@ -87,21 +148,29 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
       body.response_format = { type: "json_object" };
     }
     const controller = new AbortController();
-    const timeoutMs = Math.max(3000, Math.min(opts.timeoutMs || 20000, 45000));
+    const timeoutMs = Math.max(3000, Math.min(opts.timeoutMs || 25000, 45000));
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetch(GROQ_CHAT_URL, {
+      let res = await fetch(opts.chatUrl, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
         signal: controller.signal
       });
+      if (!res.ok && res.status === 400 && opts.jsonMode) {
+        delete body.response_format;
+        res = await fetch(opts.chatUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+      }
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");
-        const err = new Error(`ExtLLM(${cfg.provider}/${model}) HTTP ${res.status}: ${errBody.slice(0, 220)}`);
+        const err = new Error(`${opts.providerLabel}(${model}) HTTP ${res.status}: ${errBody.slice(0, 220)}`);
         lastErr = err;
-        // Retry next free model only on 404 (retired slug) or 429 (model-level rate limit).
-        if ((res.status === 404 || res.status === 429) && model !== fallbackModels[fallbackModels.length - 1]) {
+        if ((res.status === 404 || res.status === 410 || res.status === 429) && model !== opts.models[opts.models.length - 1]) {
           continue;
         }
         throw err;
@@ -118,19 +187,40 @@ export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | 
   return null;
 }
 
-async function discoverGroqChatModels(apiKey: string): Promise<string[]> {
+export async function callExtLlmText(opts: ExtLlmCallOptions): Promise<string | null> {
+  const cfg = opts.configOverride || cachedExtLlmConfig;
+  if (!cfg || cfg.provider !== "groq" || !cfg.apiKey) return null;
+  const primaryModel = cfg.model || GROQ_DEFAULT_MODEL;
+  const models = Array.from(new Set([primaryModel, ...GROQ_FALLBACK_MODELS]));
+  return callOpenAiText({
+    chatUrl: GROQ_CHAT_URL,
+    apiKey: cfg.apiKey,
+    models,
+    providerLabel: "ExtLLM(groq)",
+    system: opts.system,
+    prompt: opts.prompt,
+    jsonMode: opts.jsonMode,
+    temperature: opts.temperature,
+    timeoutMs: opts.timeoutMs
+  });
+}
+
+async function discoverChatModels(modelsUrl: string, apiKey: string, preferOrder: string[], filterRe?: RegExp): Promise<string[]> {
   try {
-    const res = await fetch(GROQ_MODELS_URL, {
+    const res = await fetch(modelsUrl, {
       headers: { "Authorization": `Bearer ${apiKey}` },
       signal: AbortSignal.timeout(8000)
     });
     if (!res.ok) return [];
     const json: any = await res.json();
-    const skipRe = /whisper|tts|orpheus|guard|safeguard|embed|prompt-guard|compound|playai|audio/i;
-    const ids: string[] = (Array.isArray(json?.data) ? json.data : [])
+    const skipRe = /whisper|tts|orpheus|guard|safety-guard|safeguard|embed|prompt-guard|compound|playai|audio|rerank|reward|decision-8b|parse|ocr|vision-only|kosmos|deplot|paligemma/i;
+    let ids: string[] = (Array.isArray(json?.data) ? json.data : [])
       .map((m: any) => String(m?.id || "").trim())
       .filter((id: string) => id && !skipRe.test(id));
-    const preferOrder = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"];
+    if (filterRe) {
+      const matched = ids.filter((id) => filterRe.test(id));
+      if (matched.length > 0) ids = matched;
+    }
     ids.sort((a, b) => {
       const ia = preferOrder.indexOf(a);
       const ib = preferOrder.indexOf(b);
@@ -139,7 +229,7 @@ async function discoverGroqChatModels(apiKey: string): Promise<string[]> {
       if (ib >= 0) return 1;
       return a.localeCompare(b);
     });
-    return ids.slice(0, 6);
+    return ids.slice(0, 8);
   } catch {
     return [];
   }
@@ -149,7 +239,7 @@ export async function validateExtLlmConfig(
   cfg: ExtLlmConfig
 ): Promise<{ ok: boolean; error?: string; sample?: string; resolvedModel?: string }> {
   const candidates = Array.from(
-    new Set([cfg.model || GROQ_DEFAULT_MODEL, ...(await discoverGroqChatModels(cfg.apiKey))])
+    new Set([cfg.model || GROQ_DEFAULT_MODEL, ...(await discoverChatModels(GROQ_MODELS_URL, cfg.apiKey, GROQ_FALLBACK_MODELS))])
   );
 
   let lastErr = "Provider returned an empty response.";
@@ -166,7 +256,40 @@ export async function validateExtLlmConfig(
       }
     } catch (err: any) {
       lastErr = err?.message || String(err);
-      if (!/HTTP 404|model_not_found|HTTP 429/i.test(lastErr)) {
+      if (!/HTTP 404|HTTP 410|model_not_found|end of life|not found|HTTP 429/i.test(lastErr)) {
+        return { ok: false, error: lastErr };
+      }
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
+export async function validateBenLlmConfig(
+  cfg: BenLlmConfig
+): Promise<{ ok: boolean; error?: string; sample?: string; resolvedModel?: string }> {
+  const discovered = await discoverChatModels(NVIDIA_MODELS_URL, cfg.apiKey, NVIDIA_FALLBACK_MODELS, /nemotron/i);
+  const candidates = Array.from(
+    new Set([cfg.model || NVIDIA_DEFAULT_MODEL, ...discovered, ...NVIDIA_FALLBACK_MODELS].filter(Boolean))
+  );
+
+  let lastErr = "NVIDIA NIM returned an empty response.";
+  for (const candidateModel of candidates) {
+    try {
+      const out = await callOpenAiText({
+        chatUrl: NVIDIA_CHAT_URL,
+        apiKey: cfg.apiKey,
+        models: [candidateModel],
+        providerLabel: "BenLLM(nvidia)",
+        prompt: "Reply with the single word OK.",
+        temperature: 0,
+        timeoutMs: 15000
+      });
+      if (out) {
+        return { ok: true, sample: out.slice(0, 40), resolvedModel: candidateModel };
+      }
+    } catch (err: any) {
+      lastErr = err?.message || String(err);
+      if (!/HTTP 404|HTTP 410|model_not_found|end of life|not found|HTTP 429/i.test(lastErr)) {
         return { ok: false, error: lastErr };
       }
     }
@@ -192,24 +315,22 @@ function normalizeSchemaTypes(node: any): any {
   return out;
 }
 
-/**
- * Gemini-compatible tool-calling adapter backed by Groq (used by Ben fallback on RPM/RPD).
- * Converts Gemini contents + functionDeclarations -> OpenAI chat/tools -> Gemini-shaped response.
- */
-export async function callExtLlmGeminiCompat(params: {
+async function callOpenAiGeminiCompat(params: {
+  chatUrl: string;
+  apiKey: string;
+  providerPrefix: string;
+  models: string[];
   contents: any[];
   systemInstruction?: string;
   tools?: any[];
   timeoutMs?: number;
 }): Promise<{ res: any; modelUsed: string } | null> {
-  const cfg = cachedExtLlmConfig;
-  if (!cfg || cfg.provider !== "groq" || !cfg.apiKey) return null;
-
   const messages: Array<Record<string, any>> = [];
   if (params.systemInstruction && params.systemInstruction.trim()) {
     messages.push({ role: "system", content: params.systemInstruction.trim() });
   }
 
+  const pendingCallIdsByName = new Map<string, string[]>();
   for (const item of params.contents || []) {
     const role = item?.role === "model" ? "assistant" : "user";
     const parts: any[] = Array.isArray(item?.parts) ? item.parts : [];
@@ -220,27 +341,46 @@ export async function callExtLlmGeminiCompat(params: {
     for (const p of parts) {
       if (typeof p?.text === "string" && p.text) textParts.push(p.text);
       else if (p?.functionCall) {
+        const name = String(p.functionCall.name || "");
+        const id = `call_${Math.random().toString(36).slice(2, 10)}`;
+        const q = pendingCallIdsByName.get(name) || [];
+        q.push(id);
+        pendingCallIdsByName.set(name, q);
         toolCalls.push({
-          id: `call_${Math.random().toString(36).slice(2, 10)}`,
+          id,
           type: "function",
           function: {
-            name: String(p.functionCall.name || ""),
+            name,
             arguments: JSON.stringify(p.functionCall.args || {})
           }
         });
       } else if (p?.functionResponse) {
+        const name = String(p.functionResponse.name || "tool");
+        const q = pendingCallIdsByName.get(name);
+        const callId = q && q.length > 0 ? q.shift()! : "";
         toolResponses.push({
-          name: String(p.functionResponse.name || "tool"),
+          callId,
+          name,
           response: p.functionResponse.response
         });
       }
     }
 
     if (toolResponses.length > 0) {
-      const compact = toolResponses
-        .map((tr) => `[TOOL_RESULT ${tr.name}]: ${JSON.stringify(tr.response ?? {}).slice(0, 6000)}`)
-        .join("\n");
-      messages.push({ role: "user", content: compact });
+      for (const tr of toolResponses) {
+        if (tr.callId) {
+          messages.push({
+            role: "tool",
+            tool_call_id: tr.callId,
+            content: JSON.stringify(tr.response ?? {}).slice(0, 6000)
+          });
+        } else {
+          messages.push({
+            role: "user",
+            content: `[TOOL_RESULT ${tr.name}]: ${JSON.stringify(tr.response ?? {}).slice(0, 6000)}`
+          });
+        }
+      }
     } else if (toolCalls.length > 0) {
       messages.push({
         role: "assistant",
@@ -261,11 +401,7 @@ export async function callExtLlmGeminiCompat(params: {
     }
   }));
 
-  const fallbackModels = Array.from(
-    new Set(["openai/gpt-oss-120b", cfg.model || GROQ_DEFAULT_MODEL, "openai/gpt-oss-20b"])
-  );
-
-  for (const model of fallbackModels) {
+  for (const model of params.models) {
     const body: Record<string, any> = {
       model,
       messages,
@@ -276,19 +412,19 @@ export async function callExtLlmGeminiCompat(params: {
       body.tool_choice = "auto";
     }
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), Math.max(8000, params.timeoutMs || 35000));
+    const timer = setTimeout(() => controller.abort(), Math.max(8000, params.timeoutMs || 45000));
     try {
-      const res = await fetch(GROQ_CHAT_URL, {
+      const res = await fetch(params.chatUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "Authorization": `Bearer ${cfg.apiKey}`
+          "Authorization": `Bearer ${params.apiKey}`
         },
         body: JSON.stringify(body),
         signal: controller.signal
       });
       if (!res.ok) {
-        if (res.status === 404 || res.status === 429 || res.status === 413) continue;
+        if (res.status === 404 || res.status === 410 || res.status === 429 || res.status === 413) continue;
         return null;
       }
       const json: any = await res.json();
@@ -311,8 +447,9 @@ export async function callExtLlmGeminiCompat(params: {
           outParts.push({ functionCall: { name: fnName, args: parsedArgs } });
         }
       }
+      const label = params.providerPrefix === "nvidia" && model.startsWith("nvidia/") ? model : `${params.providerPrefix}/${model}`;
       return {
-        modelUsed: `groq/${model}`,
+        modelUsed: label,
         res: {
           text: outText,
           functionCalls,
@@ -327,4 +464,52 @@ export async function callExtLlmGeminiCompat(params: {
     }
   }
   return null;
+}
+
+/**
+ * Gemini-compatible tool-calling adapter backed by Groq (Ben fallback on Gemini RPM/RPD exhaustion).
+ */
+export async function callExtLlmGeminiCompat(params: {
+  contents: any[];
+  systemInstruction?: string;
+  tools?: any[];
+  timeoutMs?: number;
+}): Promise<{ res: any; modelUsed: string } | null> {
+  const cfg = cachedExtLlmConfig;
+  if (!cfg || cfg.provider !== "groq" || !cfg.apiKey) return null;
+  const models = Array.from(new Set(["openai/gpt-oss-120b", cfg.model || GROQ_DEFAULT_MODEL, "openai/gpt-oss-20b"]));
+  return callOpenAiGeminiCompat({
+    chatUrl: GROQ_CHAT_URL,
+    apiKey: cfg.apiKey,
+    providerPrefix: "groq",
+    models,
+    contents: params.contents,
+    systemInstruction: params.systemInstruction,
+    tools: params.tools,
+    timeoutMs: params.timeoutMs
+  });
+}
+
+/**
+ * Gemini-compatible tool-calling adapter backed by NVIDIA NIM Nemotron (dedicated exclusively to Ben Engineer).
+ */
+export async function callBenNvidiaCompat(params: {
+  contents: any[];
+  systemInstruction?: string;
+  tools?: any[];
+  timeoutMs?: number;
+}): Promise<{ res: any; modelUsed: string } | null> {
+  const cfg = cachedBenLlmConfig;
+  if (!cfg || cfg.provider !== "nvidia" || !cfg.apiKey) return null;
+  const models = Array.from(new Set([cfg.model || NVIDIA_DEFAULT_MODEL, ...NVIDIA_FALLBACK_MODELS].filter(Boolean)));
+  return callOpenAiGeminiCompat({
+    chatUrl: NVIDIA_CHAT_URL,
+    apiKey: cfg.apiKey,
+    providerPrefix: "nvidia",
+    models,
+    contents: params.contents,
+    systemInstruction: params.systemInstruction,
+    tools: params.tools,
+    timeoutMs: params.timeoutMs || 70000
+  });
 }

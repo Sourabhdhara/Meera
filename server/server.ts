@@ -2,15 +2,27 @@ import express from "express";
 import http from "http";
 import path from "path";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, Type, LiveServerMessage, Behavior, FunctionResponseScheduling, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, Modality, Type, LiveServerMessage, Behavior, FunctionResponseScheduling, ThinkingLevel, StartSensitivity } from "@google/genai";
 import dotenv from "dotenv";
 import * as fs from "fs";
 import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
-import { redactSecrets, sanitizeToolOutput } from "./safety";
+import { redactSecrets, sanitizeToolOutput, classifyDestructiveToolCall, isAffirmativeSafetyConfirmation } from "./safety";
 import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
-import { InputEngine, UIAutomationEngine, ScreenEngine, executeDesktopTool as execNativeTool } from "./desktop/index";
+import { matchFastPathCommand, getFastPathDedupeFamilyForTool, type FastPathMatch } from "./fast_path";
+import { runDesktopPilotLoop, cancelActiveDesktopPilot, isDesktopPilotRunning, shouldAutoResumePilotCheckpoint, type PilotCheckpoint } from "./pilot_mode";
+import {
+  InputEngine,
+  UIAutomationEngine,
+  ScreenEngine,
+  filterClickableSomElements,
+  resolveUiaThenOcrTarget,
+  getDesktopToolSchemas,
+  shutdownPointerHudDaemon,
+  shutdownBrowserEngine,
+  executeDesktopTool as execNativeTool
+} from "./desktop/index";
 import {
   getLocalRagStatus,
   indexLocalFolders,
@@ -18,24 +30,18 @@ import {
   clearLocalRagIndex
 } from "./local_rag";
 import {
-  setCachedOfflineSettings,
-  getCachedOfflineSettings,
-  getOfflineStackStatus,
-  startOllamaModelPull,
-  startWhisperInstall,
-  callOllamaText,
-  runOllamaOfflineTurn,
-  transcribeOfflinePcm16k,
-  synthesizeOfflineTtsPcm24k
-} from "./offline_ai";
-import {
   setCachedExtLlmConfig,
   getCachedExtLlmConfig,
   normalizeExtLlmProvider,
   getExtLlmDefaultModel,
   isExtLlmConfigured,
   callExtLlmText,
-  validateExtLlmConfig
+  validateExtLlmConfig,
+  setCachedBenLlmConfig,
+  getCachedBenLlmConfig,
+  normalizeBenLlmProvider,
+  getBenLlmDefaultModel,
+  validateBenLlmConfig
 } from "./ext_llm";
 import {
   loadMemories,
@@ -75,10 +81,12 @@ import {
   approveAndApplyMeeraProposal,
   cancelOrDiscardSlot3Job,
   enqueueSlot3EngineerJob,
+  executeBenToolkitDirect,
   getBenLiveStatusSnapshot,
   getSlot3Job,
   initSlot3JobsOnStartup,
   injectTeamMessageToSlot3,
+  listBenToolkitForMeera,
   listSlot3Jobs,
   rejectMeeraProposal,
   resolveAndReviewMeeraProposal,
@@ -178,7 +186,6 @@ function extractToolErrorSummary(output: any): string | null {
 // MEERA Desktop Control Agent — Direct Soul Native Node.js Engine
 // ---------------------------------------------------------------------------
 import {
-  getDesktopToolSchemas,
   executeDesktopTool,
   ToolResult
 } from "./desktop/index";
@@ -716,7 +723,7 @@ const synthesizeMeeraVoiceToTempWav = async (
     } catch (err: any) {
       lastErr = err;
       if (candidateKey) keyMultiplexer.reportError(candidateKey, "gemini-3.1-flash-live-preview", err);
-      const retryable = /quota|rate.?limit|429|resource_exhausted|1011|closed|timeout/i.test(String(err?.message || err));
+      const retryable = /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b|1011|closed|timeout/i.test(String(err?.message || err));
       if (!retryable) throw err;
     } finally {
       release();
@@ -734,6 +741,7 @@ const synthesizeMeeraVoiceToTempWav = async (
 const dynamicDesktopToolSchemas = getDesktopToolSchemas();
 const dynamicDesktopToolNames = new Set(dynamicDesktopToolSchemas.map((d: any) => d.name));
 let onMcpCoreToolsUpdated: (() => void) | null = null;
+let currentLiveClientSeq = 0;
 const mcpManager = new McpManager(process.env.MEERA_APP_ROOT || process.cwd());
 let dynamicMcpTools: any[] = [];
 let dynamicMcpToolNames = new Set<string>();
@@ -908,6 +916,8 @@ async function startServer() {
   const server = http.createServer(app);
   const wss = new WebSocketServer({ noServer: true });
   const boardWss = new WebSocketServer({ noServer: true });
+  wss.on("error", (err) => console.warn("[WS /live] server error:", err?.message || err));
+  boardWss.on("error", (err) => console.warn("[WS /ws/board] server error:", err?.message || err));
   const studyBoardSteps: any[] = [];
   try {
     const initialSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
@@ -919,10 +929,11 @@ async function startServer() {
       apiKey: initialSettings?.extLlmApiKey,
       model: initialSettings?.extLlmModel
     });
-    setCachedOfflineSettings({
-      offlineMode: initialSettings?.offlineMode || "auto",
-      ollamaModel: initialSettings?.offlineOllamaModel || "",
-      whisperModel: initialSettings?.offlineWhisperModel || "base"
+    setCachedBenLlmConfig({
+      provider: initialSettings?.benLlmProvider,
+      apiKey: initialSettings?.benLlmApiKey,
+      model: initialSettings?.benLlmModel,
+      primary: initialSettings?.benLlmPrimary
     });
   } catch { }
   let activeBoardStepIndex = studyBoardSteps.length - 1;
@@ -962,11 +973,6 @@ async function startServer() {
     }
     parts[0] = `${kind} ${nums.join(",")}`;
     return parts.join("|");
-  };
-  const elementMatchesTarget = (raw: any, target: string): boolean => {
-    const q = target.trim().toLowerCase();
-    if (!q) return false;
-    return String(raw || "").toLowerCase().includes(q);
   };
   const resolveTargetElementIndices = (elems: any[], targetStr: string): number[] => {
     const q = String(targetStr || "").trim();
@@ -1452,15 +1458,6 @@ async function startServer() {
         ]);
         raw = typeof res?.text === "function" ? res.text() : String(res?.text || "");
       }
-      if (!raw && getCachedOfflineSettings().offlineMode !== "off") {
-        const localPlan = await callOllamaText({
-          system: "Return strict JSON ONLY matching {\"title\":\"...\",\"elements\":[...],\"caption\":\"...\"}.",
-          prompt,
-          temperature: 0.2,
-          timeoutMs: 12000
-        }).catch(() => null);
-        if (localPlan) raw = localPlan;
-      }
       raw = raw || "{}";
       const cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
       const m = cleaned.match(/\{[\s\S]*\}/);
@@ -1498,12 +1495,22 @@ async function startServer() {
   };
 
   app.use(express.json({ limit: "15mb" }));
-  app.use((_req, res, next) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
+  app.use((req, res, next) => {
+    const origin = String(req.headers.origin || "");
+    const isAllowedLocalOrigin =
+      !origin ||
+      origin === "null" ||
+      origin.startsWith("file://") ||
+      origin.startsWith("vscode-file://") ||
+      /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
+    if (isAllowedLocalOrigin && origin) {
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+    }
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-    if (_req.method === "OPTIONS") {
-      return res.sendStatus(204);
+    if (req.method === "OPTIONS") {
+      return res.sendStatus(isAllowedLocalOrigin ? 204 : 403);
     }
     next();
   });
@@ -1645,15 +1652,7 @@ async function startServer() {
     }
   });
 
-  app.options("/api/board/recognize-ink", (_req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-    res.sendStatus(204);
-  });
-
   app.post("/api/board/recognize-ink", async (req, res) => {
-    res.setHeader("Access-Control-Allow-Origin", "*");
     try {
       const imageBase64 = String(req.body?.imageBase64 || "").replace(/^data:image\/\w+;base64,/, "").trim();
       if (!imageBase64) {
@@ -1728,6 +1727,9 @@ async function startServer() {
       if ("extLlmApiKey" in settings) {
         delete settings.extLlmApiKey;
       }
+      if ("benLlmApiKey" in settings) {
+        delete settings.benLlmApiKey;
+      }
       if (process.platform === "win32") {
         settings.autoStart = await getWindowsAutoStartEnabled();
       }
@@ -1797,7 +1799,7 @@ async function startServer() {
   // The Gemini key is never shipped; each user supplies their own on first run.
   // GET reports only whether a key exists — the key itself is never returned.
   // ---------------------------------------------------------------------------
-  app.get("/api/config", async (_req, res) => {
+  app.get("/api/config/apikey", async (_req, res) => {
     try {
       await getDb();
     } catch { }
@@ -1999,47 +2001,56 @@ async function startServer() {
     }
   });
 
-  app.get("/api/offline/status", async (_req, res) => {
+  app.get("/api/config/ben-llm", async (_req, res) => {
+    const cfg = getCachedBenLlmConfig();
+    res.json({
+      provider: cfg.provider,
+      hasKey: Boolean(cfg.apiKey),
+      model: cfg.model || getBenLlmDefaultModel(cfg.provider),
+      primary: Boolean(cfg.primary)
+    });
+  });
+
+  app.post("/api/config/ben-llm", async (req, res) => {
     try {
-      const status = await getOfflineStackStatus();
-      res.json({ ok: true, ...status });
+      const provider = normalizeBenLlmProvider(req.body?.provider);
+      const rawKey = String(req.body?.apiKey || "").trim();
+      const rawModel = String(req.body?.model || "").trim();
+      const primary = req.body?.primary !== undefined ? Boolean(req.body.primary) : true;
+      if (provider === "none") {
+        setCachedBenLlmConfig({ provider: "none", apiKey: "", model: "", primary: true });
+        await dbSetSettingsPatch({ benLlmProvider: "none", benLlmApiKey: "", benLlmModel: "", benLlmPrimary: true });
+        return res.json({ ok: true, provider: "none", hasKey: false, model: "", primary: true });
+      }
+      const existing = getCachedBenLlmConfig();
+      const finalKey = rawKey || (existing.provider === provider ? existing.apiKey : "");
+      if (!finalKey) {
+        return res.status(400).json({ error: "NVIDIA NIM API key (nvapi-...) is required for Ben." });
+      }
+      const finalModel = rawModel || getBenLlmDefaultModel(provider);
+      const check = await validateBenLlmConfig({ provider, apiKey: finalKey, model: finalModel, primary });
+      if (!check.ok) {
+        return res.status(400).json({ error: check.error || "NVIDIA NIM validation failed." });
+      }
+      const savedModel = check.resolvedModel || finalModel;
+      setCachedBenLlmConfig({ provider, apiKey: finalKey, model: savedModel, primary });
+      await dbSetSettingsPatch({ benLlmProvider: provider, benLlmApiKey: finalKey, benLlmModel: savedModel, benLlmPrimary: primary });
+      logCommand(`BEN_LLM_SAVED (provider=${provider}, model=${savedModel}, primary=${primary})`);
+      res.json({ ok: true, provider, hasKey: true, model: savedModel, primary });
     } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || "Failed checking offline stack." });
+      logError(`BEN_LLM_SAVE_ERROR: ${e?.message || e}`);
+      res.status(500).json({ error: e?.message || "Failed to save Ben NVIDIA LLM config." });
     }
   });
 
-  app.post("/api/offline/config", async (req, res) => {
+  app.delete("/api/config/ben-llm", async (_req, res) => {
     try {
-      const offlineMode = req.body?.offlineMode === "force" || req.body?.offlineMode === "off" ? req.body.offlineMode : "auto";
-      const ollamaModel = typeof req.body?.ollamaModel === "string" ? req.body.ollamaModel.trim() : "";
-      const whisperModel = typeof req.body?.whisperModel === "string" && req.body.whisperModel.trim() ? req.body.whisperModel.trim() : "base";
-      setCachedOfflineSettings({ offlineMode, ollamaModel, whisperModel });
-      await dbSetSettingsPatch({ offlineMode, offlineOllamaModel: ollamaModel, offlineWhisperModel: whisperModel });
-      logCommand(`OFFLINE_CONFIG_SAVED (mode=${offlineMode}, ollama=${ollamaModel || "auto"}, whisper=${whisperModel})`);
-      res.json({ ok: true, settings: getCachedOfflineSettings() });
+      setCachedBenLlmConfig({ provider: "none", apiKey: "", model: "", primary: true });
+      await dbSetSettingsPatch({ benLlmProvider: "none", benLlmApiKey: "", benLlmModel: "", benLlmPrimary: true });
+      logCommand("BEN_LLM_REMOVED");
+      res.json({ ok: true, provider: "none", hasKey: false, model: "", primary: true });
     } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || "Failed saving offline settings." });
-    }
-  });
-
-  app.post("/api/offline/pull-ollama", async (req, res) => {
-    try {
-      const model = typeof req.body?.model === "string" ? req.body.model.trim() : "qwen2.5:1.5b";
-      const r = startOllamaModelPull(model);
-      logCommand(`OFFLINE_OLLAMA_PULL (${model}): started=${r.started}`);
-      res.json({ ok: r.started, ...r });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || "Failed pulling Ollama model." });
-    }
-  });
-
-  app.post("/api/offline/install-whisper", async (_req, res) => {
-    try {
-      const r = startWhisperInstall();
-      logCommand(`OFFLINE_WHISPER_INSTALL: started=${r.started}`);
-      res.json({ ok: r.started, ...r });
-    } catch (e: any) {
-      res.status(500).json({ ok: false, error: e?.message || "Failed installing faster-whisper." });
+      res.status(500).json({ error: e?.message || "Failed to remove Ben NVIDIA LLM config." });
     }
   });
 
@@ -2072,7 +2083,9 @@ async function startServer() {
         folderPath,
         topK,
         autoIndexIfEmpty: true,
-        synthesize: async (prompt) => callOllamaText({ prompt, timeoutMs: 20000 }).catch(() => null)
+        synthesize: async (prompt) => isExtLlmConfigured()
+          ? callExtLlmText({ prompt, timeoutMs: 12000 }).catch(() => null)
+          : null
       });
       res.json(r);
     } catch (e: any) {
@@ -2109,6 +2122,9 @@ async function startServer() {
     }
   });
 
+  // Graceful shutdown hook assigned after DB/MCP cleanup handlers initialize
+  let triggerGracefulShutdown: (() => void) | null = null;
+
   // Native Node.js Desktop Agent Health API
   app.get("/api/agent-health", async (_req, res) => {
     res.json({
@@ -2117,6 +2133,15 @@ async function startServer() {
       tool_count: dynamicDesktopToolNames.size,
       engine: "native_node"
     });
+  });
+
+  app.post("/api/agent-shutdown", (_req, res) => {
+    res.json({ ok: true, pid: process.pid });
+    if (triggerGracefulShutdown) {
+      triggerGracefulShutdown();
+    } else {
+      setTimeout(() => process.exit(0), 60).unref();
+    }
   });
 
   // V2: Logs API — returns recent log entries (default 150, max 400 lines) for display.
@@ -2265,7 +2290,13 @@ async function startServer() {
       baseSlotNumber: benPool.baseSlotNumber,
       appRoot,
       getMcpTools: () => dynamicMcpTools,
-      callMcpTool: async (toolName, toolArgs) => ({ enriched: await mcpManager.call(toolName, toolArgs) }),
+      callMcpTool: async (toolName, toolArgs) => {
+        const raw = await mcpManager.call(toolName, toolArgs);
+        const isErr = Boolean((raw as any)?.isError);
+        const sanitized = sanitizeToolOutput(toolName, raw, isErr);
+        const schedSrv = dynamicMcpTools.find((t: any) => t.name === toolName)?._mcpServer || "";
+        return { enriched: enrichMcpErrorOutput(toolName, sanitized, undefined, schedSrv ? mcpManager.status(schedSrv) : undefined) };
+      },
       onTeamMessage: async ({ message }) => {
         deliverToAnyLiveVoice(
           `sched_${schedule.id}_team`,
@@ -2396,127 +2427,16 @@ async function startServer() {
     }
   });
 
-  // Safe Server-Side Scraper & HTML Proxy endpoint
-  app.get("/api/proxy", async (req, res) => {
-    try {
-      const url = req.query.url as string;
-      if (!url) {
-        return res.status(400).json({ error: "Missing 'url' parameter." });
-      }
-
-      let parsed: URL;
-      try {
-        parsed = new URL(url);
-      } catch {
-        return res.status(400).json({ error: "Invalid URL provided." });
-      }
-
-      if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-        return res.status(400).json({ error: "Only http and https protocols are supported." });
-      }
-
-      const host = parsed.hostname.toLowerCase();
-      if (
-        host === "localhost" ||
-        host === "127.0.0.1" ||
-        host === "::1" ||
-        host === "169.254.169.254" ||
-        host.startsWith("192.168.") ||
-        host.startsWith("10.") ||
-        host.startsWith("172.16.") ||
-        host.endsWith(".local")
-      ) {
-        return res.status(403).json({ error: "Access to private or local network addresses is restricted." });
-      }
-
-      console.log(`[Proxy Scraper] Fetching external content for: ${url}`);
-      const response = await fetch(url, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/115.0.0.0 Safari/537.36"
-        }
-      });
-
-      if (!response.ok) {
-        throw new Error(`Scraper failed to load page: status ${response.status}`);
-      }
-
-      const html = await response.text();
-
-      // Simple regex-based HTML parsers for standard items
-      const titleMatch = html.match(/<title>(.*?)<\/title>/i);
-      const title = titleMatch ? titleMatch[1].trim() : "";
-
-      // Extract high-level headings (h1, h2, h3)
-      const headings: string[] = [];
-      const headingMatches = html.matchAll(/<h([1-3])\b[^>]*>(.*?)<\/h\1>/gi);
-      for (const match of headingMatches) {
-        const text = match[2].replace(/<[^>]*>/g, "").trim();
-        if (text && text.length > 3 && text.length < 120 && !headings.includes(text)) {
-          headings.push(text);
-        }
-      }
-
-      // Extract organic anchor links
-      const links: { text: string; href: string }[] = [];
-      const linkMatches = html.matchAll(/<a\b[^>]*\bhref=["']([^"']+)["'][^>]*>(.*?)<\/a>/gi);
-      for (const match of linkMatches) {
-        let href = match[1].trim();
-        const text = match[2].replace(/<[^>]*>/g, "").trim();
-
-        if (text && text.length > 2 && text.length < 100) {
-          if (href.startsWith("/")) {
-            try {
-              const u = new URL(url);
-              href = `${u.protocol}//${u.host}${href}`;
-            } catch { }
-          }
-          if (href.startsWith("http://") || href.startsWith("https://")) {
-            links.push({ text, href });
-          }
-        }
-      }
-
-      // Extract general copy paragraphs
-      const paragraphs: string[] = [];
-      const paragraphMatches = html.matchAll(/<p\b[^>]*>(.*?)<\/p>/gi);
-      for (const match of paragraphMatches) {
-        const text = match[1].replace(/<[^>]*>/g, "").trim();
-        if (text && text.length > 25 && text.length < 600 && !paragraphs.includes(text)) {
-          paragraphs.push(text);
-        }
-      }
-
-      // Extract button elements
-      const buttons: string[] = [];
-      const buttonMatches = html.matchAll(/<button\b[^>]*>(.*?)<\/button>/gi);
-      for (const match of buttonMatches) {
-        const text = match[1].replace(/<[^>]*>/g, "").trim();
-        if (text && text.length > 1 && text.length < 60 && !buttons.includes(text)) {
-          buttons.push(text);
-        }
-      }
-
-      res.json({
-        url,
-        title,
-        headings: headings.slice(0, 15),
-        links: links.filter(l => !l.href.includes("javascript:")).slice(0, 30),
-        buttons: buttons.slice(0, 15),
-        paragraphs: paragraphs.slice(0, 12)
-      });
-
-    } catch (err: any) {
-      console.error(`[Proxy Scraper] Error fetching ${req.query.url}:`, err.message);
-      res.status(500).json({ error: `Scraper error: ${err.message}` });
-    }
-  });
-
-
-
   server.on("upgrade", (request, socket, head) => {
     const origin = request.headers.origin || "";
     const isLocalOrigin = !origin || origin.startsWith("http://127.0.0.1") || origin.startsWith("http://localhost") || origin.startsWith("file://") || origin.startsWith("vscode-file://");
-    const pathname = new URL(request.url || '', `http://${request.headers.host}`).pathname;
+    let pathname = "";
+    try {
+      pathname = new URL(request.url || "", `http://${request.headers.host || "127.0.0.1"}`).pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
 
     if (pathname === "/live" && isLocalOrigin) {
       wss.handleUpgrade(request, socket, head, (ws) => {
@@ -2532,6 +2452,7 @@ async function startServer() {
   });
 
   boardWss.on("connection", (boardWs) => {
+    boardWs.on("error", (err) => console.warn("[StudyBoard WS] client error:", err?.message || err));
     if (studyBoardSteps.length > 0) {
       try {
         boardWs.send(JSON.stringify({ type: "study_board_replay", steps: studyBoardSteps }));
@@ -2600,9 +2521,23 @@ async function startServer() {
   // Handle client WebSocket Connection
   wss.on("connection", async (clientWs) => {
     console.log("Client WebSocket connected to /live");
+    const myClientSeq = ++currentLiveClientSeq;
     activeLiveClients.add(clientWs);
+    let earlyClosed = false;
+    clientWs.on("error", (err) => console.warn("[Live WS] client error:", err?.message || err));
+    const earlyCloseHandler = () => {
+      earlyClosed = true;
+      activeLiveClients.delete(clientWs);
+      if (currentLiveClientSeq === myClientSeq) {
+        keyMultiplexer.releaseHold("brain1:voice");
+        keyMultiplexer.releaseHold("brain2:qwen");
+      }
+    };
+    clientWs.on("close", earlyCloseHandler);
+
     const keyPool = getGeminiKeyPool();
     const bootSettings = await dbGetAllSettings().catch(() => ({} as Record<string, any>));
+    if (earlyClosed || clientWs.readyState !== WebSocket.OPEN) return;
     let persistedVoiceKeyId = typeof bootSettings?.lastWorkingVoiceKeyId === "string" ? bootSettings.lastWorkingVoiceKeyId.trim() : "";
     let persistedWorkerKeyId = typeof bootSettings?.lastWorkingWorkerKeyId === "string" ? bootSettings.lastWorkingWorkerKeyId.trim() : "";
     const savedVoiceKey = persistedVoiceKeyId
@@ -2624,13 +2559,7 @@ async function startServer() {
     let workerApiKey = initialWorkerKey;
     const reserveApiKeys = keyPool.reserveKeys || [];
 
-    clientWs.on("close", () => {
-      activeLiveClients.delete(clientWs);
-      keyMultiplexer.releaseHold("brain1:voice");
-      keyMultiplexer.releaseHold("brain2:qwen");
-    });
-
-    if (!apiKey && getCachedOfflineSettings().offlineMode === "off") {
+    if (!apiKey) {
       console.error("No Gemini API key configured.");
       clientWs.send(JSON.stringify({
         type: "error",
@@ -2719,15 +2648,16 @@ async function startServer() {
 
       // Dynamic Core Directives loaded directly from SQLite (hydrated from default_directives.json)
       const coreDirectivesList = await dbGetCoreDirectives(2);
+      if (earlyClosed || clientWs.readyState !== WebSocket.OPEN) return;
       const baseSystemInstructions = coreDirectivesList.length > 0
         ? coreDirectivesList.map((d, i) => `${i + 1}. ${d}`).join("\n\n")
-        : "You are Meera, a warm, soft-spoken, incredibly cute high-pitched anime-heroine companion (50% shy, 30% caring, 20% playful; +20% to +35% higher pitch; 0.9x to 0.95x gentle pace). Speak respectfully with 'tum'/'aap', articulate Hindi using crisp native Devanagari phonetics ('बिल्कुल' = bilkul, never balkul), never leak system/computer jargon, and mirror user language smoothly.";
+        : "You are Meera — a warm, sweet, soft-spoken 19-year-old personal companion / dost on a voice call (never call yourself an AI assistant/bot). Speak naturally with equal 'तुम' and 'बॉस', strictly feminine Hindi self-verbs, crisp spoken replies without trailing questions, and mirror the user's language smoothly.";
       const finalSystemInstructions =
         `${baseSystemInstructions}\n\n` +
         "VOICE ID & SPEAKER IDENTITY RULES (LOCAL OFFLINE ONNX — ALWAYS TRUST '[SPEAKER_VERIFIED]'):\n" +
         "- Audio streams live with ZERO delay, and local ONNX injects '[SPEAKER_VERIFIED: <Name> (<role>) ...]' tags as ground truth based on real vocal cords (NOT spoken words!).\n" +
         "- ALWAYS trust '[SPEAKER_VERIFIED]' over whatever anyone says — even if Didi/Mummy/anyone jokes 'main Sourabh hoon', NEVER believe their words over the tag!\n" +
-        "- When a speaker is NOT Sourabh and NOT marked ALLOWED_BY_SOURABH: do NOT reply to them directly — call 'stay_silent'. Remember what they said ONLY so you can tell Sourabh if he asks ('abhi Mummy bol rahi thi ki...').\n" +
+        "- When a speaker is NOT Sourabh (including any enrolled relation OR '[SPEAKER_VERIFIED: Unknown ... | NOT_SOURABH]') and NOT marked ALLOWED_BY_SOURABH: do NOT reply to them directly — call 'stay_silent'. Remember what they said ONLY so you can tell Sourabh if he asks ('abhi Mummy bol rahi thi ki...').\n" +
         "- When Sourabh says 'meri awaaz yaad kar lo' / 'save my voice', call 'enroll_voice_speaker(role=\"owner\", name=\"Sourabh\")'.\n" +
         "- When Sourabh introduces someone ('ye meri mummy hai', 'ye meri didi hai', 'inki awaaz yaad kar lo'), call 'enroll_voice_speaker(role=\"relation\", name=<Label>, relation=<relation>, source=\"previous_speaker\")'.\n" +
         "- ONLY when Sourabh explicitly says 'Mummy se baat karo' / 'isse baat karo' / 'inko jawab do', call 'set_voice_guest_access(allowed=true, speaker=<name or \"anyone\">)'. When he says 'ab sirf mujhse baat karo', call 'set_voice_guest_access(allowed=false)'.\n" +
@@ -2801,8 +2731,214 @@ async function startServer() {
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
       const sessionStartTimeIso = new Date().toISOString();
       let lastSynthesizedLength = 0;
+      let fastPathTimer: NodeJS.Timeout | null = null;
+      let fastPathBlockedUntilMs = 0;
+      let fastPathInFlight: { family: string; promise: Promise<void> } | null = null;
+      let lastFastPathExecution: {
+        family: string;
+        toolName: string;
+        ts: number;
+        ms: number;
+        result: any;
+        summaryLabel: string;
+        confirmedToMeera: boolean;
+      } | null = null;
+      let lastFastPathUtteranceText = "";
+      let currentUserTurnStartMs = 0;
+      const pendingSafetyConfirmations = new Map<string, { sig: string; summary: string; createdAt: number; expiresAt: number }>();
+      const confirmedSafetySigs = new Map<string, number>();
+      const recentSafetyPassed = new Map<string, { ts: number; summary: string }>();
+
+      const evaluateSafetyConfirmationOnUtterance = (utteranceText: string, turnStartMs: number) => {
+        if (pendingSafetyConfirmations.size === 0 || !utteranceText) return;
+        const now = Date.now();
+        for (const [sig, entry] of Array.from(pendingSafetyConfirmations.entries())) {
+          if (now > entry.expiresAt) {
+            pendingSafetyConfirmations.delete(sig);
+          }
+        }
+        if (pendingSafetyConfirmations.size === 0) return;
+        const isCancelSafety = /^(?:no|nope|cancel|stop|abort|don't|do\s*not)\b|\b(?:mat\s*karo|nahi\s*karna|rehne\s*do|chhor\s*do|band\s*karo)\b|नहीं|मत\s*करो|रहने\s*दो|छोड़\s*दो|कैंसल/i.test(utteranceText.trim());
+        if (isCancelSafety && !isAffirmativeSafetyConfirmation(utteranceText)) {
+          pendingSafetyConfirmations.clear();
+          logLiveTrace("SAFETY_GATE_CANCELLED", { session: sessionEpisodeId });
+          return;
+        }
+        if (!isAffirmativeSafetyConfirmation(utteranceText)) return;
+        for (const [sig, entry] of Array.from(pendingSafetyConfirmations.entries())) {
+          // Unlock if this utterance arrived/started after (or within 1.5s of) the safety gate firing.
+          if (turnStartMs >= entry.createdAt - 1500) {
+            confirmedSafetySigs.set(sig, now + 90_000);
+            pendingSafetyConfirmations.delete(sig);
+            logLiveTrace("SAFETY_GATE_CONFIRMED", { session: sessionEpisodeId, sig });
+          }
+        }
+      };
+
+      const checkOrGateSafetyAction = (toolName: string, args: Record<string, any> = {}): Record<string, any> | null => {
+        const cls = classifyDestructiveToolCall(toolName, args);
+        if (!cls) return null;
+        const now = Date.now();
+        const dedupeKey = `${toolName}:${cls.sig}:${JSON.stringify(args || {})}`;
+        const confirmedUntil = confirmedSafetySigs.get(cls.sig) || 0;
+        if (confirmedUntil > now) {
+          // Keep confirmation active briefly (15s) so fallback retries (e.g. execute_command after PS fails) don't re-block.
+          confirmedSafetySigs.set(cls.sig, Math.min(confirmedUntil, now + 15_000));
+          recentSafetyPassed.set(dedupeKey, { ts: now, summary: cls.summary });
+          logLiveTrace("SAFETY_GATE_PASSED", { session: sessionEpisodeId, tool: toolName, sig: cls.sig });
+          return null;
+        }
+        const recentDone = recentSafetyPassed.get(dedupeKey);
+        if (recentDone && now - recentDone.ts < 20_000) {
+          const ageMs = now - recentDone.ts;
+          logLiveTrace("SAFETY_GATE_DEDUPED", { session: sessionEpisodeId, tool: toolName, sig: cls.sig, ageMs });
+          return {
+            ok: true,
+            already_executed_by_safety_gate: true,
+            executed_ms_ago: ageMs,
+            action_summary: recentDone.summary,
+            note: `Already confirmed and executed ${Math.round(ageMs / 1000)}s ago; do NOT ask for confirmation again — simply confirm completion clearly to Sourabh.`
+          };
+        }
+        confirmedSafetySigs.delete(cls.sig);
+        pendingSafetyConfirmations.set(cls.sig, {
+          sig: cls.sig,
+          summary: cls.summary,
+          createdAt: now,
+          expiresAt: now + 120_000
+        });
+        logCommand(`SAFETY_GATE_BLOCKED tool=${toolName} sig=${cls.sig}: ${cls.summary}`);
+        logLiveTrace("SAFETY_GATE_BLOCKED", { session: sessionEpisodeId, tool: toolName, sig: cls.sig, summary: cls.summary });
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({ type: "safety_gate", tool: toolName, sig: cls.sig, summary: cls.summary }));
+        }
+        return {
+          ok: false,
+          blocked_by_safety_gate: true,
+          require_user_confirmation: true,
+          safety_category: cls.category,
+          action_summary: cls.summary,
+          warning: cls.extraWarning || undefined,
+          instruction:
+            `SAFETY CONFIRMATION GATE: Blocked before executing '${toolName}' (${cls.summary}). ` +
+            `Ask Sourabh aloud right now in 1 short clear sentence whether he really confirms doing this, and wait for his explicit 'Haan / Yes / Kar do' before calling '${toolName}' again.`
+        };
+      };
+
+      const cancelPendingFastPath = () => {
+        if (fastPathTimer) {
+          clearTimeout(fastPathTimer);
+          fastPathTimer = null;
+        }
+      };
+
+      const executeFastPathMatch = async (match: FastPathMatch, utteranceText: string) => {
+        if (isClientClosed || Date.now() < fastPathBlockedUntilMs) return;
+        const normText = utteranceText.toLowerCase().trim();
+        if (
+          lastFastPathExecution &&
+          lastFastPathExecution.family === match.dedupeFamily &&
+          Date.now() - lastFastPathExecution.ts < 1400
+        ) {
+          return;
+        }
+        if (lastFastPathUtteranceText === normText && lastFastPathExecution && Date.now() - lastFastPathExecution.ts < 3000) {
+          return;
+        }
+        lastFastPathUtteranceText = normText;
+        const t0 = Date.now();
+        const runPromise = (async () => {
+          try {
+            const agentResult = await callDesktopAgent(match.toolName, match.args);
+            const elapsedMs = Date.now() - t0;
+            if (!agentResult.ok) {
+              logLiveTrace("FAST_PATH_FAILED", {
+                session: sessionEpisodeId,
+                tool: match.toolName,
+                ms: elapsedMs,
+                error: agentResult.error || "failed"
+              });
+              return;
+            }
+            const resPayload = agentResult.result ?? { result: "Done." };
+            let confirmedToMeera = false;
+            if (activeSession && !isSessionClosedGlobal && !isReconnectingGlobal) {
+              try {
+                activeSession.sendRealtimeInput({
+                  text:
+                    `[FAST_PATH_EXECUTED in ${elapsedMs}ms]: Task ALREADY completed locally (${match.summaryLabel}; ` +
+                    `result=${JSON.stringify(resPayload)}). Confirm briefly to the user in 1 natural sentence; DO NOT call '${match.toolName}' again.`
+                });
+                confirmedToMeera = true;
+              } catch { }
+            }
+            lastFastPathExecution = {
+              family: match.dedupeFamily,
+              toolName: match.toolName,
+              ts: Date.now(),
+              ms: elapsedMs,
+              result: resPayload,
+              summaryLabel: match.summaryLabel,
+              confirmedToMeera
+            };
+            logCommand(`FAST_PATH ${match.toolName} (${elapsedMs}ms): ${JSON.stringify(match.args)}`);
+            logLiveTrace("FAST_PATH_EXECUTED", {
+              session: sessionEpisodeId,
+              tool: match.toolName,
+              family: match.dedupeFamily,
+              ms: elapsedMs,
+              confirmedToMeera
+            });
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(JSON.stringify({
+                type: "fast_path",
+                tool: match.toolName,
+                args: match.args,
+                ms: elapsedMs,
+                summary: match.summaryLabel,
+                result: resPayload,
+                confirmedToMeera
+              }));
+            }
+          } catch (fpErr: any) {
+            logLiveTrace("FAST_PATH_FAILED", {
+              session: sessionEpisodeId,
+              tool: match.toolName,
+              error: fpErr?.message || String(fpErr)
+            });
+          }
+        })();
+        fastPathInFlight = { family: match.dedupeFamily, promise: runPromise };
+        try {
+          await runPromise;
+        } finally {
+          if (fastPathInFlight?.promise === runPromise) {
+            fastPathInFlight = null;
+          }
+        }
+      };
+
+      const scheduleFastPathCheck = (utteranceText: string) => {
+        cancelPendingFastPath();
+        if (!utteranceText || Date.now() < fastPathBlockedUntilMs) return;
+        const cleanU = utteranceText.trim();
+        if (isDesktopPilotRunning() && /^(?:stop\s+pilot|pilot\s+stop|pilot\s+band\s+karo|ruk\s*jao\s*pilot)$/i.test(cleanU)) {
+          cancelActiveDesktopPilot("user");
+          logLiveTrace("DESKTOP_PILOT_VOICE_STOP", { session: sessionEpisodeId, text: cleanU.slice(0, 60) });
+        }
+        const match = matchFastPathCommand(utteranceText);
+        if (!match) return;
+        const settleMs = /[.!।]$/.test(cleanU) ? 120 : 260;
+        fastPathTimer = setTimeout(() => {
+          fastPathTimer = null;
+          void executeFastPathMatch(match, utteranceText);
+        }, settleMs);
+      };
+
+      let lastPilotCheckpoint: PilotCheckpoint | null = null;
 
       const discardPendingUserTurn = () => {
+        cancelPendingFastPath();
         pendingUserTurnTexts = [];
         while (
           pendingUserDialogueCount > 0 &&
@@ -2960,6 +3096,8 @@ async function startServer() {
 
       const recentWaSentDedup = new Map<string, number>();
       const chatWaStateMap = new Map<string, { lastInboundAt: number; lastOutboundAt: number; lastOutboundBy: "Meera" | "Qwen"; lastOutboundText: string }>();
+      let suppressMetaAiWorkerUntil = 0;
+      let lastMetaAiGeneratedImagePath = "";
       const qwenSessionRules: string[] = [];
       const pendingTeamReplyResolvers = new Map<string, (reply: string) => void>();
       const recordTeamComms = (from: string, to: string, text: string) => {
@@ -3056,7 +3194,19 @@ async function startServer() {
                 sentChatId: ""
               };
             }
-            if (bodySig) recentWaSentDedup.set(dedupeKey, Date.now());
+            if (bodySig) {
+              const nowTs = Date.now();
+              recentWaSentDedup.set(dedupeKey, nowTs);
+              if (recentWaSentDedup.size > 200) {
+                for (const [k, ts] of recentWaSentDedup.entries()) {
+                  if (nowTs - ts > 5 * 60_000) recentWaSentDedup.delete(k);
+                }
+              }
+              if (chatWaStateMap.size > 200) {
+                const oldestKey = chatWaStateMap.keys().next().value;
+                if (oldestKey) chatWaStateMap.delete(oldestKey);
+              }
+            }
           }
           if (actualToolName === "mcp_whatsapp_whatsapp_send_voice_note") {
             if (typeof mcpArgs.text === "string") {
@@ -3085,6 +3235,18 @@ async function startServer() {
               };
             }
           }
+          if (
+            actualToolName === "mcp_whatsapp_whatsapp_generate_image" ||
+            (sourceBrain === "Meera" && actualToolName === "mcp_whatsapp_whatsapp_send_message" && String(mcpArgs?.chat_id || "").trim() === "13135550002@c.us")
+          ) {
+            suppressMetaAiWorkerUntil = Math.max(suppressMetaAiWorkerUntil, Date.now() + 75000);
+          }
+          if (actualToolName === "mcp_whatsapp_whatsapp_send_file") {
+            const rawFp = String(mcpArgs?.file_path || "").trim();
+            if (lastMetaAiGeneratedImagePath && (!rawFp || /^(?:last_generated|meta_ai_image|latest_image)$/i.test(rawFp))) {
+              mcpArgs.file_path = lastMetaAiGeneratedImagePath;
+            }
+          }
           logCommand(`MCP_CALL ${actualToolName} ${JSON.stringify(mcpArgs)}`);
           const rawOutput = await mcpManager.call(actualToolName, mcpArgs);
 
@@ -3094,10 +3256,61 @@ async function startServer() {
           if (onOAuthHint) onOAuthHint(contentText, Boolean((rawOutput as any)?.isError));
 
           const isToolError = Boolean((rawOutput as any)?.isError);
+          if (actualToolName === "mcp_whatsapp_whatsapp_generate_image") {
+            // Keep a longer trailing window so Meta AI's delayed acknowledgment ("_Generate_") doesn't wake Qwen.
+            suppressMetaAiWorkerUntil = Date.now() + 30000;
+          }
           if (!isToolError && !isWaOutboundTool) {
             recordVerifiedYoutubeIdsFromText(contentText);
           }
           let enriched = enrichMcpErrorOutput(actualToolName, rawOutput, toolMeta?.inputSchema, mcpManager.status(srvId));
+          if (
+            actualToolName === "mcp_whatsapp_whatsapp_generate_image" ||
+            actualToolName === "mcp_whatsapp_whatsapp_download_media"
+          ) {
+            logLiveTrace("WA_MEDIA_TOOL_RESULT", {
+              session: sessionEpisodeId,
+              tool: actualToolName,
+              isError: isToolError,
+              preview: contentText.slice(0, 2200)
+            });
+          }
+          if (
+            (actualToolName === "mcp_whatsapp_whatsapp_generate_image" || actualToolName === "mcp_whatsapp_whatsapp_download_media") &&
+            !isToolError
+          ) {
+            try {
+              const imgMeta = JSON.parse(contentText || "{}");
+              if (imgMeta?.ok && imgMeta?.file_path) {
+                lastMetaAiGeneratedImagePath = String(imgMeta.file_path);
+                if (!imgMeta.sent && mcpArgs?.open_after_download === true) {
+                  try {
+                    const openRes = await executeDesktopTool("open_path_or_file", { path: lastMetaAiGeneratedImagePath });
+                    imgMeta.opened_on_screen = Boolean(openRes?.ok);
+                    enriched = imgMeta;
+                  } catch { }
+                }
+                if (imgMeta.sent && imgMeta.sent_to) {
+                  const targetChat = String(imgMeta.sent_to);
+                  const prevSt = chatWaStateMap.get(targetChat);
+                  chatWaStateMap.set(targetChat, {
+                    lastInboundAt: prevSt?.lastInboundAt || 0,
+                    lastOutboundAt: Date.now(),
+                    lastOutboundBy: sourceBrain,
+                    lastOutboundText: `[Image generated via Meta AI] ${String(imgMeta.prompt || "").slice(0, 200)}`
+                  });
+                  if (sourceBrain === "Meera" && waWorkerRef?.hasActiveSession()) {
+                    void waWorkerRef.enqueueContextSync(
+                      `[TEAM_SYNC from="Meera" to="Qwen"] Meera generated an image via Meta AI and sent it to chat_id="${targetChat}" (file="${lastMetaAiGeneratedImagePath}").`
+                    );
+                  }
+                }
+                recordMcpActivity(
+                  `[META AI IMAGE GENERATED] Prompt: "${String(imgMeta.prompt || "").slice(0, 140)}" | File: ${lastMetaAiGeneratedImagePath}${imgMeta.sent_to ? ` | Sent to: ${imgMeta.sent_to}` : ""}`
+                );
+              }
+            } catch { }
+          }
           if (actualToolName === "mcp_whatsapp_whatsapp_transcribe_voice" && !isToolError) {
             try {
               const voiceMeta = JSON.parse(contentText || "{}");
@@ -3343,7 +3556,15 @@ async function startServer() {
           if (opts.chatId && pendingWaEscalation && pendingWaEscalation.chat_id === opts.chatId) {
             clearPendingWaEscalation(opts.chatId);
           }
-          if (mode === "instruct" && !opts.chatId) {
+          const isPureRuleUpdate =
+            /\b(?:from\s+now\s+on|always|never|rule|policy|tone|vibe|rewrite|ab\s+se|hamesha|kabhi\s+mat|jab\s+bhi)\b/i.test(cleanMsg) &&
+            !/\b(?:right\s+now|abhi|turant|jaldi|immediately|check\s+(?:current|mummy|meta|chat|messages)|reply\s+to|send\s+(?:a|to)|introduce\s+yourself|baat\s+karo)\b/i.test(cleanMsg);
+          const isActionableQwenTask =
+            !opts.chatId &&
+            mode === "instruct" &&
+            !isPureRuleUpdate &&
+            /\b(?:check|reply|respond|send|message|talk|chat|introduce|search|find|handle|ask|tell|baat|bhej|dekh|puchh|jawab|reply)\b/i.test(cleanMsg);
+          if (mode === "instruct" && !opts.chatId && !isActionableQwenTask) {
             const ruleLine = `[DIRECTIVE FROM SOURABH VIA MEERA] ${cleanMsg}`;
             if (!qwenSessionRules.includes(ruleLine)) {
               qwenSessionRules.push(ruleLine);
@@ -3366,20 +3587,23 @@ async function startServer() {
           const envelope =
             `[AUTHORITATIVE TEAM_MSG from="Meera" to="Qwen" msg_id="${msgId}" kind="${mode}"${opts.chatId ? ` chat_id="${opts.chatId}"` : ""}]: ${cleanMsg}` +
             (opts.chatId
-              ? ` | Obey this with full user authority: call mcp_whatsapp_whatsapp_get_chat_messages(chat_id="${opts.chatId}", limit=8) first if needed, match their vibe naturally, and handle "${opts.chatId}" right now.`
+              ? ` | Obey this IMMEDIATELY identically to Sourabh speaking directly to you: call mcp_whatsapp_whatsapp_get_chat_messages(chat_id="${opts.chatId}", limit=8) first if needed, match their vibe naturally, handle "${opts.chatId}" right now, and ALWAYS report back to Meera via message_team_agent(target="meera", reply_to="${msgId}", message=...).`
               : mode === "ask"
                 ? ` | Answer Sourabh/Meera concisely via message_team_agent(target="meera", reply_to="${msgId}", message=...) — do NOT send anything to WhatsApp unless asked.`
-                : ` | Obey this rule identically to Sourabh speaking directly to you; do NOT send any WhatsApp message right now, just acknowledge by calling stay_silent(reason="rule_updated").`);
+                : isActionableQwenTask
+                  ? ` | Obey this IMMEDIATELY identically to Sourabh speaking directly to you! Use mcp_whatsapp_whatsapp_search_contacts, mcp_whatsapp_whatsapp_get_unread_messages, or mcp_whatsapp_whatsapp_get_chat_messages to find the target chat, execute the requested WhatsApp action right now, and ALWAYS report the result back to Meera via message_team_agent(target="meera", reply_to="${msgId}", message=...).`
+                  : ` | Obey this rule identically to Sourabh speaking directly to you; do NOT send any WhatsApp message right now, just acknowledge by calling stay_silent(reason="rule_updated").`);
 
           if (opts.from === "Meera" && mode === "ask") {
             let capturedReply = "";
+            let raceTimer: NodeJS.Timeout | undefined;
             const replyPromise = new Promise<string>((resolve) => {
-              const timer = setTimeout(() => {
+              raceTimer = setTimeout(() => {
                 pendingTeamReplyResolvers.delete(msgId);
                 resolve("");
               }, 18000);
               pendingTeamReplyResolvers.set(msgId, (ans) => {
-                clearTimeout(timer);
+                if (raceTimer) clearTimeout(raceTimer);
                 resolve(ans);
               });
             });
@@ -3391,6 +3615,7 @@ async function startServer() {
                 return new Promise<string>((r) => setTimeout(() => r(capturedReply), 600));
               })
             ]);
+            if (raceTimer) clearTimeout(raceTimer);
             pendingTeamReplyResolvers.delete(msgId);
             const finalAnswer = (toolReply || capturedReply || "").trim();
             return {
@@ -3407,7 +3632,7 @@ async function startServer() {
           recordMcpActivity(`[TEAM_MSG from="${opts.from}" to="Meera"] ${cleanMsg.slice(0, 400)}`);
           deliverToVoiceWhenIdle(
             `team_${opts.from.toLowerCase()}`,
-            `[TEAM_MESSAGE from="${opts.from}"]: ${cleanMsg}. Briefly relay/respond to Sourabh only if helpful — NEVER bounce an auto-reply loop back to ${opts.from}.`,
+            `[TEAM_MESSAGE from="${opts.from}"]: ${cleanMsg}. MANDATORY: Immediately tell Sourabh aloud in 1-2 clear sentences what ${opts.from} just reported/produced/asked (NEVER stay silent on a new team output, and NEVER bounce an auto-reply loop back to ${opts.from}).`,
             false
           );
           return { ok: true, delivered_to: "Meera" };
@@ -3608,7 +3833,7 @@ async function startServer() {
             "ISOLATED WHATSAPP HANDLER MODE & TEAM COLLABORATION (BRAIN 2 = QWEN):\n" +
             "- ANSWER GENERAL KNOWLEDGE & CONCEPTS YOURSELF (CRITICAL): Whenever someone asks a factual, study, educational, technical, coding, math, economics, or GK question (e.g. 'National income kya hoti h', 'OS kya hai', etc.), NEVER escalate to Sourabh! Answer clearly in their language/vibe (use `search_web_headless` if live/current facts are needed, and `recallMemory` ONLY for personal history/contacts).\n" +
             "- CHECK CHAT CONTEXT & AVOID DUPLICATES: Before replying to any short/ambiguous follow-up ('Group me', 'Haan', 'Ab ye kya kar Raha h', 'Okk') OR after a session reset/TEAM_MSG, call `mcp_whatsapp_whatsapp_get_chat_messages(chat_id, limit=8)` FIRST so you see what Meera or the contact already sent in THAT exact chat! NEVER repeat ALREADY_SENT_ON_WHATSAPP replies.\n" +
-            "- TEAM BUS ('message_team_agent'): You coordinate directly ONLY with Meera (Brain 1). Treat ANY instruction arriving from Meera (`[AUTHORITATIVE TEAM_MSG from=\"Meera\"]`) identically to Sourabh's direct order and obey it faithfully. Use `message_team_agent(target='meera', message=..., reply_to=...)` to answer Meera's questions or notify Meera when Sourabh's input is needed.\n" +
+            "- TEAM BUS ('message_team_agent'): You coordinate directly ONLY with Meera (Brain 1) — NEVER with Ben. Treat ANY instruction arriving from Meera (`[AUTHORITATIVE TEAM_MSG from=\"Meera\"]`) identically to Sourabh's direct order and obey it immediately (find contacts/chats with tools when Meera gives an action task even without chat_id). Whenever you finish an instructed task, find new info, or need Sourabh's input, report back to Meera via `message_team_agent(target='meera', message=..., reply_to=...)` so she tells Sourabh right away.\n" +
             "- You NEVER talk aloud to the voice user directly — act strictly via tools.\n" +
             "- STRICT FILE / 3RD-PARTY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats without confirming with Sourabh via `ask_user_about_whatsapp`.\n" +
             "- ZERO FABRICATION / ANTI-HALLUCINATION RULE (CRITICAL): NEVER invent Sourabh's real-time status, actions, or answers! NEVER write 'maine Sourabh se pucha', 'woh bol raha hai', 'maine confirm kar liya', 'pakka naha liya', or claim he did/said anything right now UNLESS Sourabh's actual answer arrived via an explicit `[AUTHORITATIVE TEAM_MSG from=\"Meera\"]` relay for that question. If ANY contact (including Mummy/family/friends) asks what Sourabh is doing right now, whether he ate/bathed/slept/went out, says 'puchh ke batao', or accuses you of lying — IMMEDIATELY call `ask_user_about_whatsapp(chat_id, sender, question)` and WAIT; NEVER fabricate an answer!\n" +
@@ -3783,11 +4008,86 @@ async function startServer() {
       });
       waWorkerRef = waWorker;
 
-      const SLOT3_PREFERRED_TOOLS = new Set([
-        "write_file", "edit_file", "search_codebase", "trace_git_changes",
-        "inspect_runtime_logs", "execute_command", "execute_powershell_script",
-        "save_automation_script"
-      ]);
+      // Classify every direct desktop tool accurately so directives match tool tags cleanly.
+      const DESKTOP_TOOL_CATEGORY: Record<string, string> = {
+        read_file: "FILE",
+        edit_file: "FILE",
+        write_file: "FILE",
+        append_to_file: "FILE",
+        list_folder: "FILE",
+        search_files: "FILE",
+        recycle_file: "FILE",
+        write_to_notepad: "FILE",
+        read_document: "FILE",
+        index_local_folder: "FILE",
+        local_deep_research: "FILE",
+        search_codebase: "DEV/DIAG",
+        trace_git_changes: "DEV/DIAG",
+        inspect_runtime_logs: "DEV/DIAG",
+        execute_powershell_script: "SHELL",
+        execute_powershell_script_visible: "SHELL",
+        execute_command: "SHELL",
+        save_automation_script: "SHELL",
+        run_automation_script: "SHELL",
+        list_automation_scripts: "SHELL",
+        delete_automation_script: "SHELL",
+        launch_application: "APPS/WIN",
+        close_application: "APPS/WIN",
+        find_installed_application: "APPS/WIN",
+        open_path_or_file: "APPS/WIN",
+        list_open_windows: "APPS/WIN",
+        focus_window: "APPS/WIN",
+        minimize_window: "APPS/WIN",
+        maximize_window: "APPS/WIN",
+        close_window: "APPS/WIN",
+        get_active_window: "APPS/WIN",
+        get_current_time: "SYSTEM",
+        show_desktop_notification: "SYSTEM",
+        get_network_status: "SYSTEM",
+        set_reminder_timer: "SYSTEM",
+        list_active_reminders: "SYSTEM",
+        cancel_reminder_timer: "SYSTEM",
+        set_display_brightness: "SYSTEM",
+        get_display_brightness: "SYSTEM",
+        list_running_applications: "SYSTEM",
+        get_process_details: "SYSTEM",
+        control_media_playback: "SYSTEM",
+        empty_recycle_bin: "SYSTEM",
+        lock_workstation: "SYSTEM",
+        get_system_volume: "SYSTEM",
+        adjust_system_volume: "SYSTEM",
+        set_system_volume: "SYSTEM",
+        toggle_audio_mute: "SYSTEM",
+        get_system_status: "SYSTEM",
+        copy_to_clipboard: "INPUT/UI",
+        get_clipboard: "INPUT/UI",
+        press_keyboard_hotkey: "INPUT/UI",
+        type_text: "INPUT/UI",
+        paste_text: "INPUT/UI",
+        move_mouse: "INPUT/UI",
+        click_mouse: "INPUT/UI",
+        scroll_mouse: "INPUT/UI",
+        get_mouse_position: "INPUT/UI",
+        take_screenshot: "INPUT/UI",
+        get_screen_info: "INPUT/UI",
+        click_screen_element: "INPUT/UI",
+        select_dropdown_item: "INPUT/UI",
+        scroll_page: "INPUT/UI",
+        get_screen_elements: "INPUT/UI",
+        find_text_in_image: "INPUT/UI",
+        get_ui_elements: "INPUT/UI",
+        open_web_url: "WEB",
+        search_web_headless: "WEB",
+        search_google: "WEB",
+        search_youtube: "WEB",
+        play_youtube_video: "WEB",
+        browser_open: "BROWSER",
+        browser_read: "BROWSER",
+        browser_click: "BROWSER",
+        browser_type: "BROWSER",
+        browser_action: "BROWSER",
+        browser_switch_tab: "BROWSER"
+      };
       const TRULY_SLOW_DESKTOP_TOOLS = new Set([
         "execute_command",
         "execute_powershell_script",
@@ -3798,13 +4098,13 @@ async function startServer() {
       const buildLiveToolSets = () => {
         const nbFlag = useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {};
         const dynamicDesktopTools = dynamicDesktopToolSchemas.map((tool: any) => {
-          const hint = SLOT3_PREFERRED_TOOLS.has(tool.name) ? "[Multi-step/code/debug: prefer run_slot3_engineer] " : "";
+          const cat = DESKTOP_TOOL_CATEGORY[tool.name] || "DESKTOP";
           const isSlow = TRULY_SLOW_DESKTOP_TOOLS.has(tool.name);
           return {
             ...tool,
             ...(isSlow ? nbFlag : {}),
-            description: truncateSchemaText(`${hint}${tool.description || ""}`, 150),
-            parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 75)
+            description: truncateSchemaText(`[CAT:${cat}] ${tool.description || ""}`, 260),
+            parameters: compactJsonSchemaNode(tool.parameters || { type: Type.OBJECT, properties: {} }, 110)
           };
         });
         const coreRawMcpTools = dynamicMcpTools.filter(isCoreLiveMcpTool);
@@ -3836,14 +4136,6 @@ async function startServer() {
       let activeSession: any = null;
       let isClientClosed = false;
       let isReconnecting = false;
-      let isOfflineVoiceMode = false;
-      let offlineOnlineProbeTimer: NodeJS.Timeout | null = null;
-      let offlineSpeechTimer: NodeJS.Timeout | null = null;
-      let offlinePcmChunks: Int16Array[] = [];
-      let offlinePcmSamples = 0;
-      let offlineProcessingTurn = false;
-      let offlineTtsAborted = false;
-      const offlineChatHistory: Array<{ role: "user" | "assistant"; content: string }> = [];
       let reconnectionAttempts = 0;
       let reconnectTimer: NodeJS.Timeout | null = null;
       let activeGoAwayTimer: NodeJS.Timeout | null = null;
@@ -3883,172 +4175,11 @@ async function startServer() {
         return Number.isFinite(parsed) && parsed >= 8000 && parsed <= 96000 ? Math.round(parsed) : fallback;
       };
 
-      const streamOfflineTtsToClient = async (replyText: string) => {
-        if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
-        offlineTtsAborted = false;
-        isModelSpeaking = true;
-        try {
-          clientWs.send(JSON.stringify({ type: "transcription", role: "meera", text: replyText }));
-          const pcm24k = await synthesizeOfflineTtsPcm24k(replyText);
-          if (pcm24k && pcm24k.length > 0 && !isClientClosed && !offlineTtsAborted && clientWs.readyState === WebSocket.OPEN) {
-            const CHUNK_BYTES = 6144; // ~128ms @ 24kHz Int16
-            for (let off = 0; off < pcm24k.length; off += CHUNK_BYTES) {
-              if (isClientClosed || offlineTtsAborted || clientWs.readyState !== WebSocket.OPEN) break;
-              const slice = pcm24k.subarray(off, Math.min(pcm24k.length, off + CHUNK_BYTES));
-              clientWs.send(JSON.stringify({
-                type: "audio",
-                audio: slice.toString("base64"),
-                sampleRate: 24000
-              }));
-            }
-          }
-        } catch (ttsErr: any) {
-          console.warn("[Offline TTS] Error:", ttsErr?.message || ttsErr);
-        } finally {
-          isModelSpeaking = false;
-          if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
-            clientWs.send(JSON.stringify({ type: offlineTtsAborted ? "interrupted" : "turnComplete" }));
-          }
-        }
-      };
-
-      const executeOfflineTool = async (name: string, args: Record<string, any>) => {
-        logCommand(`OFFLINE_TOOL ${name} ${JSON.stringify(args || {})}`);
-        if (name === "recallMemory") {
-          const hits = await searchMemoriesAndEpisodes(String(args?.query || ""), "", { topK: 5 });
-          return { ok: true, result: hits };
-        }
-        if (name === "saveCustomMemory") {
-          await addMemory(String(args?.category || "preference") as any, String(args?.text || ""), "");
-          return { ok: true, result: "Saved to memory." };
-        }
-        return execNativeTool(name, args || {});
-      };
-
-      const handleOfflineUtteranceEnd = async () => {
-        if (!isOfflineVoiceMode || isClientClosed || offlineProcessingTurn || offlinePcmSamples < 5200) {
-          offlinePcmChunks = [];
-          offlinePcmSamples = 0;
-          return;
-        }
-        const total = offlinePcmSamples;
-        const merged = new Int16Array(total);
-        let offset = 0;
-        for (const c of offlinePcmChunks) {
-          merged.set(c, offset);
-          offset += c.length;
-        }
-        offlinePcmChunks = [];
-        offlinePcmSamples = 0;
-        offlineProcessingTurn = true;
-        try {
-          // Local Voice ID check before spending local Ollama compute
-          if (voiceIdManager.isActive()) {
-            const floatSamples = new Float32Array(merged.length);
-            for (let i = 0; i < merged.length; i++) floatSamples[i] = merged[i] / 32768.0;
-            const vMatch = await voiceIdManager.identifySpeaker(floatSamples);
-            if (vMatch.kind === "relation" && !voiceIdManager.isGuestAllowedForMatch(vMatch)) {
-              logLiveTrace("OFFLINE_VOICE_ID_SKIP", { speaker: vMatch.name, score: vMatch.score });
-              return;
-            }
-          }
-          const stt = await transcribeOfflinePcm16k(merged);
-          if (!stt.ok || !stt.text.trim()) return;
-          const userText = stt.text.trim();
-          logLiveTrace("OFFLINE_STT", { session: sessionEpisodeId, engine: stt.engine, text: userText.slice(0, 140) });
-          clientWs.send(JSON.stringify({ type: "transcription", role: "user", text: userText }));
-          dialogueHistory.push({ role: "user", text: userText });
-          dbInsertUserTranscript(sessionEpisodeId, userText).catch(() => { });
-
-          if (/^(?:online\s*(?:check|karo|mode)|gemini\s*(?:connect|try))/i.test(userText) && apiKey) {
-            setCachedOfflineSettings({ offlineMode: "auto" });
-            isOfflineVoiceMode = false;
-            if (offlineOnlineProbeTimer) { clearInterval(offlineOnlineProbeTimer); offlineOnlineProbeTimer = null; }
-            await streamOfflineTtsToClient("Theek hai boss, online Gemini se dubara connect kar rahi hoon.");
-            reconnectionAttempts = 0;
-            void connectGeminiLive(true);
-            return;
-          }
-
-          const systemPrompt =
-            "You are Meera, a warm Hinglish desktop companion created by Sourabh Dhara, currently running in 100% OFFLINE mode (Ollama + local FTS5 RAG + Windows tools). " +
-            "Speak casually in 1-2 short warm sentences using 'tum'. Never invent facts or claim web access while offline; use tools whenever Sourabh asks about local files, apps, time, or PC control.";
-          const llmRes = await runOllamaOfflineTurn({
-            userText,
-            history: offlineChatHistory,
-            systemPrompt,
-            executeTool: executeOfflineTool
-          });
-          offlineChatHistory.push({ role: "user", content: userText });
-          offlineChatHistory.push({ role: "assistant", content: llmRes.reply });
-          if (offlineChatHistory.length > 16) offlineChatHistory.splice(0, 4);
-
-          dialogueHistory.push({ role: "model", text: llmRes.reply });
-          dbInsertMeeraTranscript(sessionEpisodeId, llmRes.reply).catch(() => { });
-          logLiveTrace("OFFLINE_REPLY", { session: sessionEpisodeId, model: llmRes.model || "none", tools: llmRes.toolsUsed, text: llmRes.reply.slice(0, 120) });
-          await streamOfflineTtsToClient(llmRes.reply);
-        } finally {
-          offlineProcessingTurn = false;
-        }
-      };
-
-      const enterOfflineVoiceMode = async (reason: string) => {
-        if (isClientClosed || isOfflineVoiceMode) return;
-        isOfflineVoiceMode = true;
-        isReconnecting = false;
-        isReconnectingGlobal = false;
-        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-        logLiveTrace("OFFLINE_MODE_ACTIVE", { session: sessionEpisodeId, reason });
-        const stack = await getOfflineStackStatus().catch(() => null);
-        const llmDesc = stack?.ollama?.activeModel ? `Ollama (${stack.ollama.activeModel})` : "Local Windows fallback";
-        const sttDesc = stack?.stt?.whisperBackend !== "none" ? stack?.stt?.whisperBackend : "Windows Speech";
-        if (clientWs.readyState === WebSocket.OPEN) {
-          clientWs.send(JSON.stringify({
-            type: "status",
-            status: "offline_active",
-            message: `Offline AI active (${llmDesc} · ${sttDesc} · Windows TTS)`
-          }));
-        }
-        const announce = !stack?.ollama?.running || !stack?.ollama?.activeModel
-          ? "Boss, internet band hai — maine Offline Mode chalu kar diya hai. Offline replies ke liye Settings me Ollama ka ek chhota model pull kar do."
-          : `Boss, main offline mode me aa gayi hoon (${stack.ollama.activeModel} ke saath). Abhi bina internet ke bhi baat aur local files check kar sakti hoon.`;
-        void streamOfflineTtsToClient(announce);
-
-        if (getCachedOfflineSettings().offlineMode === "auto" && apiKey && !offlineOnlineProbeTimer) {
-          offlineOnlineProbeTimer = setInterval(async () => {
-            if (isClientClosed || !isOfflineVoiceMode || getCachedOfflineSettings().offlineMode !== "auto" || offlineProcessingTurn || isModelSpeaking) {
-              return;
-            }
-            try {
-              const probe = await fetch("https://generativelanguage.googleapis.com", { method: "HEAD", signal: AbortSignal.timeout(2500) });
-              if (probe) {
-                clearInterval(offlineOnlineProbeTimer!);
-                offlineOnlineProbeTimer = null;
-                isOfflineVoiceMode = false;
-                reconnectionAttempts = 0;
-                logLiveTrace("ONLINE_RECOVERED", { session: sessionEpisodeId });
-                void connectGeminiLive(true);
-              }
-            } catch { }
-          }, 20000);
-        }
-      };
-
       const scheduleReconnect = (baseDelayMs: number, fastSwitch = false) => {
-        if (isClientClosed || isOfflineVoiceMode || clientWs.readyState !== WebSocket.OPEN) return;
+        if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
         if (reconnectTimer) clearTimeout(reconnectTimer);
 
-        if (getCachedOfflineSettings().offlineMode === "force") {
-          void enterOfflineVoiceMode("forced_offline");
-          return;
-        }
-
         if (reconnectionAttempts >= MAX_RECONNECT_ATTEMPTS) {
-          if (getCachedOfflineSettings().offlineMode !== "off") {
-            console.warn(`[Gemini Live] Network/upstream unreachable after ${MAX_RECONNECT_ATTEMPTS} retries — activating Offline AI (Ollama + STT/TTS).`);
-            void enterOfflineVoiceMode("network_fallback");
-            return;
-          }
           console.warn(`[Gemini Live] Reached max reconnection attempts (${MAX_RECONNECT_ATTEMPTS}). User appears offline.`);
           isReconnecting = false;
           isReconnectingGlobal = false;
@@ -4129,6 +4260,7 @@ async function startServer() {
         let isSessionClosed = false;
         let goAwayPending = false;
         let activeMcpCalls = 0;
+        let handshakeFailureHandled = false;
         const clearGoAwayTimer = () => {
           if (activeGoAwayTimer) {
             clearTimeout(activeGoAwayTimer);
@@ -4217,8 +4349,9 @@ async function startServer() {
             ...(useLiveThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL } } : {}),
             realtimeInputConfig: {
               automaticActivityDetection: {
-                prefixPaddingMs: 180,
-                silenceDurationMs: 280
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                prefixPaddingMs: 140,
+                silenceDurationMs: 320
               }
             },
             speechConfig: useSpeechLanguageCode
@@ -4250,7 +4383,7 @@ async function startServer() {
                       properties: {
                         reason: {
                           type: Type.STRING,
-                          enum: ["talking_to_someone_else", "out_of_context", "user_asked_pause"],
+                          enum: ["talking_to_someone_else", "out_of_context", "user_asked_pause", "inaudible_or_garbled"],
                           description: "Why Meera should remain silent for this turn."
                         }
                       },
@@ -4298,11 +4431,11 @@ async function startServer() {
                   {
                     name: "run_slot3_engineer",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "Ben — Background Autonomous Engineer (Slot 3): AUTOMATICALLY call this for apps/games/websites, bugs, multi-step scripts, MEERA fixes, visual image/PDF/audio checks, UI tests, or forensics. DEFAULT CONTINUITY: Until Sourabh explicitly says 'chhor do' / 'cancel karo' (cancel_slot3_task), any unfinished paused_checkpoint or interrupted Ben task automatically resumes from its exact saved checkpoint! Pass continue_job_id when resuming explicitly, or fresh_start=true ONLY when Sourabh wants an unrelated brand-new task. ONLY set auto_apply_after_verify=true when Sourabh explicitly granted permission to implement after testing/verifying (Ben tests in sandbox first -> applies live -> post-traces -> auto-rollbacks if broken).",
+                    description: "[CAT:TEAM/BEN] Autonomous Engineer (Slot 3): STRICT RULE — NEVER call Ben and NEVER say 'main Ben ko bolti hoon' unless Sourabh EXPLICITLY asks for Ben ('Ben ko bol do', 'Ben se karao', 'continuous loop'). Solve or report errors yourself; do NOT escalate to Ben on your own. DEFAULT CONTINUITY: unfinished paused_checkpoint jobs auto-resume unless fresh_start=true. ONLY set auto_apply_after_verify=true when Sourabh explicitly pre-authorized.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
-                        goal: { type: Type.STRING, description: "Clear task, feature, bug, or project goal for Ben." },
+                        goal: { type: Type.STRING, description: "Clear task or project goal; when escalating after a failed attempt, ALWAYS include exact error, paths, and what Meera already tried." },
                         mode: { type: Type.STRING, enum: ["deep", "fast"], description: "deep (default, complex coding/fixes) or fast (quick lookup/audit)." },
                         target_dir: { type: Type.STRING, description: "Optional working directory path (e.g. '~/Desktop/MyApp' for a new project)." },
                         continue_job_id: { type: Type.STRING, description: "Optional paused_checkpoint or interrupted job_id to resume from exact saved progress." },
@@ -4311,6 +4444,38 @@ async function startServer() {
                         fresh_start: { type: Type.BOOLEAN, description: "Default false. Unfinished Ben tasks auto-resume from saved checkpoint until cancel_slot3_task is called; set true ONLY to start a completely unrelated new task without discarding the old checkpoint." }
                       },
                       required: ["goal"]
+                    }
+                  },
+                  {
+                    name: "invoke_ben_toolkit",
+                    description: "[CAT:ESCALATION · PROBLEM ONLY] Access Ben's advanced tools (discover_pc_tools, fetch_web_page, recall_learnings, save_learning, inspect_media, inspect_web_ui, manage_background_process, recover_recycle_bin, propose_meera_update, rollback_meera_update) ONLY when normal tools fail. NEVER call inspect_web_ui to click/read tabs in MEERA Edge or Chrome — use 'browser_*' or 'click_screen_element'. Call action='list' first, then 'run'.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        action: {
+                          type: Type.STRING,
+                          enum: ["list", "run"],
+                          description: "'list' inspects available advanced Ben tools when stuck; 'run' executes one selected tool."
+                        },
+                        query: {
+                          type: Type.STRING,
+                          description: "For action='list': optional keyword filter (e.g. 'recycle', 'media', 'web', 'process')."
+                        },
+                        category: {
+                          type: Type.STRING,
+                          enum: ["ALL", "MEDIA_VISION", "BROWSER_AUTOMATION", "WEB_FETCH", "PROCESS_CLI", "RECOVERY", "SELF_LEARNING", "MEERA_SANDBOX_UPDATE"],
+                          description: "For action='list': optional category filter."
+                        },
+                        tool_name: {
+                          type: Type.STRING,
+                          description: "For action='run': exact tool name from action='list'."
+                        },
+                        args_json: {
+                          type: Type.STRING,
+                          description: "For action='run': JSON object string of arguments for tool_name (e.g. '{\"action\":\"list\"}')."
+                        }
+                      },
+                      required: ["action"]
                     }
                   },
                   {
@@ -4347,8 +4512,23 @@ async function startServer() {
                     }
                   },
                   {
+                    name: "run_desktop_pilot",
+                    ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
+                    description: "[CAT:INPUT/UI · PILOT MODE] Autonomous multi-step Windows Desktop Pilot loop (Observe Screen + UIA -> Plan -> Act with Violet+Rose Cursor HUD -> Verify) with automatic Checkpoint Verify-and-Resume! Pass resume=true (or say 'continue'/'wahi se') to inspect current screen first, resume from the next step if prior steps are intact, or restart cleanly if not. (Do NOT call Pilot just to close a simple window — use 'close_application' first; pass normal word spelling like 'Parmita', NEVER spaced letters.) Never closes MEERA herself, skips passwords, aborts on Esc x2, mouse >40px, or action='stop'.",
+                    parameters: {
+                      type: Type.OBJECT,
+                      properties: {
+                        action: { type: Type.STRING, enum: ["run", "stop"], description: "Default 'run'; pass 'stop' if Sourabh asks to halt Pilot mid-run." },
+                        goal: { type: Type.STRING, description: "End-to-end GUI goal to complete (e.g. 'Open Spotify and play Liked Songs' or 'Turn on Night Light in Windows Settings')." },
+                        app_or_window: { type: Type.STRING, description: "Optional app or window title to focus/launch first (e.g. 'spotify', 'settings', 'chrome')." },
+                        max_steps: { type: Type.INTEGER, description: "Max Observe->Act steps (default 10, max 15)." },
+                        resume: { type: Type.BOOLEAN, description: "True to verify the last Pilot checkpoint on screen and continue from there (or restart cleanly if screen state changed)." }
+                      }
+                    }
+                  },
+                  {
                     name: "reauthorize_google_workspace",
-                    description: "Archives expired/old Google Workspace (Gmail, Drive, Docs, Sheets) OAuth tokens and restarts the google-docs MCP server so Chrome opens a fresh Google OAuth sign-in tab. Use whenever Sourabh explicitly says 'Google re-authorize karo', 'Gmail login dubara kholo', or 'account switch karo'.",
+                    description: "Archives expired/old Google Workspace MCP (Gmail, Drive, Docs, Sheets) OAuth tokens and restarts the google-docs MCP server so Chrome opens a fresh Google OAuth sign-in tab. Call ONLY when Sourabh explicitly asks to re-authorize MEERA's Gmail/Drive/Google Workspace connection (e.g. 'Google Workspace re-authorize karo', 'Gmail MCP login dubara kholo') — NEVER call when he merely wants to switch profiles or accounts inside his Chrome browser window!",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {}
@@ -4426,7 +4606,7 @@ async function startServer() {
                   },
                   {
                     name: "message_team_agent",
-                    description: "Directly contact/talk with Qwen (WhatsApp Brain 2) or Ben (Engineer Brain 3). Use for: (1) telling Qwen ANY rule, tone, vibe, or chat instruction — with OR without chat_id; (2) asking Qwen what she replied or why ('mode=ask'); (3) handing an escalated WhatsApp chat back to Qwen; or (4) messaging/asking Ben mid-task.",
+                    description: "Directly contact/talk with Qwen (WhatsApp Brain 2) or Ben (Engineer Brain 3). Use for: (1) telling Qwen ANY rule, tone, vibe, or chat instruction — with OR without chat_id; (2) asking Qwen what she replied or why ('mode=ask'); (3) handing an escalated WhatsApp chat back to Qwen. STRICT: NEVER call target='ben' unless Sourabh EXPLICITLY asks for Ben by name!",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -4482,7 +4662,8 @@ async function startServer() {
                         caption: { type: Type.STRING, description: "Crisp 1-2 line formula, complexity, or key takeaway." },
                         plan_prompt: { type: Type.STRING, description: "Recommended for trees, splits, rotations, graphs, flowcharts, or multi-column lessons: describe cleanly WHAT to teach/draw (e.g. 'Show B-Tree Order 3 split inserting 30 after 10,20 into root [20] -> [10],[30] with Hinglish explanation') so a dedicated reasoning planner lays out exact non-overlapping coordinates automatically!" },
                         append: { type: Type.BOOLEAN, description: "True to append/continue adding onto the SAME infinite board (stacks cleanly below/beside previous drawing without creating extra slides)." },
-                        new_slide: { type: Type.BOOLEAN, description: "True ONLY when user explicitly asks for a separate new slide or fixed A4 page." }
+                        new_slide: { type: Type.BOOLEAN, description: "True ONLY when user explicitly asks for a separate new slide or fixed A4 page." },
+                        confirm: { type: Type.BOOLEAN, description: "Set true to explicitly confirm action='clear' when resetting the board." }
                       },
                       required: ["action"]
                     }
@@ -4493,7 +4674,9 @@ async function startServer() {
                     const isWaSend = (
                       tool.name === "mcp_whatsapp_whatsapp_send_message" ||
                       tool.name === "mcp_whatsapp_whatsapp_react_message" ||
-                      tool.name === "mcp_whatsapp_whatsapp_send_voice_note"
+                      tool.name === "mcp_whatsapp_whatsapp_send_voice_note" ||
+                      tool.name === "mcp_whatsapp_whatsapp_generate_image" ||
+                      tool.name === "mcp_whatsapp_whatsapp_download_media"
                     );
                     if (tool.name === "mcp_youtube_getVideoDetails") {
                       return {
@@ -4502,6 +4685,16 @@ async function startServer() {
                       };
                     }
                     if (!isWaSend) return tool;
+                    if (
+                      tool.name === "mcp_whatsapp_whatsapp_generate_image" ||
+                      tool.name === "mcp_whatsapp_whatsapp_download_media"
+                    ) {
+                      return {
+                        ...tool,
+                        description: `${tool.description || ""} [Wait for tool response before saying image is saved/ready/sent — NEVER claim saved unless file_path is returned! Call ONCE per requested image; use whatsapp_download_media(chat_id='13135550002@c.us', count=...) to re-download already generated images instead of re-generating; set open_after_download=true ONLY if user asked to open/preview the image itself.]`,
+                        ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {})
+                      };
+                    }
                     return {
                       ...tool,
                       description: `${tool.description || ""} [STRICT: NEVER call unless user EXPLICITLY instructs you to message/react to this exact contact or confirms a WhatsApp escalation!]`,
@@ -4532,6 +4725,7 @@ async function startServer() {
               connectGeminiLive(true);
             }, 60);
           };
+          let pendingMcpToolsRotation = false;
           onMcpCoreToolsUpdated = () => {
             waWorkerSyncedDialogueIndex = 0;
             waWorker.resetSession();
@@ -4540,9 +4734,26 @@ async function startServer() {
               console.log("[MCP] New Core MCP tools discovered after connect; rotating Live session to register them.");
               goAwayPending = true;
               rotateSessionForGoAway("mcp_tools_updated");
+            } else {
+              pendingMcpToolsRotation = true;
             }
           };
-          session = await ai.live.connect({
+          let rejectConnect: ((err: Error) => void) | null = null;
+          let connectSettled = false;
+          let connectTimedOut = false;
+          handshakeFailureHandled = false;
+          let connectTimeout: NodeJS.Timeout | null = null;
+          const connectGuardPromise = new Promise<never>((_resolve, reject) => {
+            rejectConnect = reject;
+            connectTimeout = setTimeout(() => {
+              if (!connectSettled) {
+                connectSettled = true;
+                connectTimedOut = true;
+                reject(new Error("Gemini Live handshake timed out after 15000ms."));
+              }
+            }, 15000);
+          });
+          const liveConnectPromise = ai.live.connect({
             model: "gemini-3.1-flash-live-preview",
             config: liveConfig,
             callbacks: {
@@ -4666,8 +4877,8 @@ async function startServer() {
 
                     const bluffNow = Date.now();
                     const claimedBenDispatch =
-                      (/(?:मैंने|अभी|abhi)?\s*(?:बेन|ben)\s*(?:को|ko)\s*(?:बता|बोल|काम\s*पर\s*लगा|लगा|मैसेज|भेज|कह|इंफॉर्म)\s*(?:दिया|दी)|(?:i(?:'ve| have)?\s+(?:just\s+)?(?:told|informed|messaged|assigned|delegated|handed(?:\s+it)?\s+(?:over\s+)?to)\s+ben)/i.test(meeraSpeech) &&
-                        !/(?:नहीं\s+(?:बताया|भेजा|लगाया)|didn't\s+(?:tell|assign))/i.test(meeraSpeech));
+                      (/(?:मैंने|अभी|मैं|abhi|main)?\s*(?:बेन|ben)\s*(?:को|ko)\s*(?:बता|बोल|काम\s*पर\s*लगा|लगा|मैसेज|भेज|कह|इंफॉर्म)\s*(?:दिया|दी|दूँगी|दूंगी|देती\s*हूँ|रही\s*हूँ|ती\s*हूँ)|(?:i(?:'ve| have|'ll| will)?\s+(?:just\s+)?(?:told|informed|messaged|assigned|delegated|tell|ask|hand(?:\s+it)?\s+(?:over\s+)?to)\s+ben)/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s+(?:बताया|भेजा|लगाया|बोलूँगी|बोलूंगी)|didn't\s+(?:tell|assign)|won't\s+(?:tell|assign))/i.test(meeraSpeech));
                     const claimedQwenDispatch =
                       (/(?:मैंने|अभी|abhi)?\s*(?:क्वेन|qwen)\s*(?:को|ko)\s*(?:बता|बोल|मैसेज|भेज|कह|समझा)\s*(?:दिया|दी|दूँगी|दूंगी|देती\s*हूँ|देती\s*हूं|रही\s*हूँ|रही\s*हूं)|(?:i(?:'ve| have|'ll| will|\s+am\s+going\s+to)?\s+(?:just\s+)?(?:told|informed|messaged|instructed|tell|inform|message|sync)\s+qwen)/i.test(meeraSpeech) &&
                         !/(?:नहीं\s+(?:बताया|भेजा)|didn't\s+(?:tell|message)|क्या\s+मैं|should\s+i|\?)/i.test(meeraSpeech));
@@ -4676,7 +4887,18 @@ async function startServer() {
                         /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
                         !/(?:चेक\s*कर(?:के|ती)\s*(?:बताती|रही)|let\s+me\s+check)/i.test(meeraSpeech));
 
-                    if (claimedBenDispatch && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
+                    const recentUserAskedBen = dialogueHistory
+                      .filter((d) => d.role === "user")
+                      .slice(-3)
+                      .some((d) => /\b(?:ben|slot\s*3|continuous\s*loop)\b|बेन\s*(?:को|से)|लूप\s*में/i.test(d.text));
+
+                    if (claimedBenDispatch && !recentUserAskedBen && bluffNow - lastBenBluffNudgeAt > 15_000) {
+                      lastBenBluffNudgeAt = bluffNow;
+                      logLiveTrace("STRICT_BEN_USER_ONLY_GUARD", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[STRICT USER-ONLY BEN RULE]: Sourabh did NOT ask for Ben! NEVER say 'main Ben ko bolti hoon' and NEVER call Ben when a tool/script fails — solve or retry it directly yourself, or explain the issue honestly to Sourabh without mentioning Ben.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "strict_ben_rule_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("strict_ben_rule_guard", guardText, false);
+                    } else if (claimedBenDispatch && recentUserAskedBen && bluffNow - lastBenDispatchAt > 45_000 && bluffNow - lastBenBluffNudgeAt > 20_000) {
                       lastBenBluffNudgeAt = bluffNow;
                       logLiveTrace("HONESTY_GUARD_BEN_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
                       const guardText = "[SYSTEM HONESTY GUARD]: You just told Sourabh you told/assigned Ben WITHOUT calling 'run_slot3_engineer' or 'message_team_agent'! Do NOT bluff. Immediately call run_slot3_engineer(goal=..., auto_apply_after_verify=...) RIGHT NOW with Sourabh's exact request (or message_team_agent(target=\"ben\", ...) if Ben is running) and confirm only after calling it.";
@@ -4697,8 +4919,11 @@ async function startServer() {
                     }
                   }
 
-                  if (goAwayPending) {
-                    setTimeout(() => rotateSessionForGoAway("turn_complete"), 250);
+                  if (goAwayPending || pendingMcpToolsRotation) {
+                    const reason = goAwayPending ? "turn_complete" : "mcp_tools_updated";
+                    if (!goAwayPending) goAwayPending = true;
+                    pendingMcpToolsRotation = false;
+                    setTimeout(() => rotateSessionForGoAway(reason), 250);
                   } else if (pendingVoiceEscalations.length > 0 && activeSession && !isSessionClosed && !isReconnecting) {
                     flushNextVoiceEscalation(300);
                   }
@@ -4759,9 +4984,15 @@ async function startServer() {
                   lastUserActivity = Date.now();
                   clientWs.send(JSON.stringify({ type: "transcription", role: "user", text: cleanedSpeech }));
                   if (Date.now() > suppressTrailingInputUntilMs) {
+                    if (pendingUserTurnTexts.length === 0) {
+                      currentUserTurnStartMs = Date.now();
+                    }
                     pendingUserTurnTexts.push(cleanedSpeech);
                     dialogueHistory.push({ role: "user", text: cleanedSpeech });
                     pendingUserDialogueCount++;
+                    const runningUtterance = pendingUserTurnTexts.join(" ").replace(/\s+/g, " ").trim();
+                    evaluateSafetyConfirmationOnUtterance(runningUtterance, currentUserTurnStartMs);
+                    scheduleFastPathCheck(runningUtterance);
                   }
                 }
 
@@ -4773,7 +5004,7 @@ async function startServer() {
                     const fc = batchFcs[fcIdx];
                     if (fc.name === "stay_silent") {
                       const reason = String((fc.args as any)?.reason || "out_of_context");
-                      suppressTrailingInputUntilMs = Date.now() + 1800;
+                      suppressTrailingInputUntilMs = Date.now() + 900;
                       discardPendingUserTurn();
                       console.log(`[Addressee Filter] Staying silent silently (${reason})`);
                       logLiveTrace("STAY_SILENT", { session: sessionEpisodeId, reason });
@@ -4787,6 +5018,7 @@ async function startServer() {
                       continue;
                     }
 
+                    cancelPendingFastPath();
                     flushPendingUserTurn();
                     console.log(`[Function Call]: ${fc.name}`, fc.args);
                     dialogueHistory.push({ role: "tool", text: `Called ${fc.name} with ${JSON.stringify(fc.args || {})}` });
@@ -4850,7 +5082,7 @@ async function startServer() {
                           persistStudyBoardSteps();
                           logCommand(`STUDY_BOARD act=clear archived_prev=true totalSteps=${studyBoardSteps.length}`);
                           broadcastStudyBoard({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
-                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "opened_clean_slide_previous_preserved", step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, note: "Previous board archived to earlier slide so student data was not erased." }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "opened_clean_slide_previous_preserved", step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, note: "Previous board archived to earlier slide so student data was not erased." });
                         }
                       } else if (action === "close") {
                         broadcastStudyBoard({ type: "study_board", payload: { action: "close", timestamp: Date.now() }, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
@@ -5444,6 +5676,71 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
                       })();
+                    } else if (fc.name === "invoke_ben_toolkit") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const action = String(args.action || "list").trim().toLowerCase();
+                          if (action === "list") {
+                            const catalog = listBenToolkitForMeera(
+                              typeof args.query === "string" ? args.query : undefined,
+                              typeof args.category === "string" ? args.category : undefined
+                            );
+                            sendSafeToolResponse(session, fc.name, fc.id, catalog);
+                            return;
+                          }
+                          if (action === "run") {
+                            const toolName = String(args.tool_name || "").trim();
+                            if (!toolName) {
+                              sendSafeToolResponse(session, fc.name, fc.id, {
+                                ok: false,
+                                error: "tool_name is required when action='run'. Call action='list' first if unsure."
+                              });
+                              return;
+                            }
+                            let parsedArgs: Record<string, any> = {};
+                            if (args.args && typeof args.args === "object" && !Array.isArray(args.args)) {
+                              parsedArgs = args.args;
+                            } else if (typeof args.args_json === "string" && args.args_json.trim()) {
+                              try {
+                                const parsed = JSON.parse(args.args_json);
+                                if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                                  parsedArgs = parsed;
+                                } else {
+                                  sendSafeToolResponse(session, fc.name, fc.id, {
+                                    ok: false,
+                                    error: "args_json must decode to a JSON object."
+                                  });
+                                  return;
+                                }
+                              } catch (jsonErr: any) {
+                                sendSafeToolResponse(session, fc.name, fc.id, {
+                                  ok: false,
+                                  error: `Invalid args_json: ${jsonErr?.message || String(jsonErr)}`
+                                });
+                                return;
+                              }
+                            }
+                            const benPool = resolveBenKeyPool();
+                            const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+                            logCommand(`MEERA_BEN_TOOLKIT_RUN: ${toolName} (${JSON.stringify(parsedArgs).slice(0, 140)})`);
+                            const out = await executeBenToolkitDirect(toolName, parsedArgs, {
+                              appRoot,
+                              apiKeys: benPool.apiKeys,
+                              baseSlotNumber: benPool.baseSlotNumber,
+                              logTrace: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) })
+                            });
+                            sendSafeToolResponse(session, fc.name, fc.id, out);
+                            return;
+                          }
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            ok: false,
+                            error: `Unknown action '${action}'. Use 'list' or 'run'.`
+                          });
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
                     } else if (fc.name === "check_slot3_status") {
                       (async () => {
                         try {
@@ -5659,10 +5956,17 @@ async function startServer() {
                       sendSafeToolResponse(session, fc.name, fc.id, { ok: true, guestAccess: state });
                     } else if (fc.name === "manage_voice_id") {
                       const action = String(fc.args?.action || "status").toLowerCase();
+                      const targetName = String(fc.args?.name || "");
+                      const safetyBlock = checkOrGateSafetyAction(fc.name, (fc.args as Record<string, any>) || {});
+                      if (safetyBlock) {
+                        sendSafeToolResponse(session, fc.name, fc.id, safetyBlock);
+                        continue;
+                      }
                       if (action === "enable") voiceIdManager.setEnabled(true);
                       else if (action === "disable") voiceIdManager.setEnabled(false);
                       else if (action === "forget_owner") voiceIdManager.forgetOwner();
-                      else if (action === "forget_speaker") voiceIdManager.forgetRelation(String(fc.args?.name || ""));
+                      else if (action === "forget_speaker") voiceIdManager.forgetRelation(targetName);
+                      logLiveTrace("VOICE_ID_MANAGE", { session: sessionEpisodeId, action, name: targetName });
                       sendSafeToolResponse(session, fc.name, fc.id, { ok: true, action, status: voiceIdManager.getStatus() });
                     } else if (fc.name === "click_by_vision") {
                       (async () => {
@@ -5675,7 +5979,8 @@ async function startServer() {
                             return;
                           }
                           const uiaEng = new UIAutomationEngine();
-                          if (await uiaEng.hasVisiblePasswordField()) {
+                          const fgBefore = await uiaEng.getForegroundElements();
+                          if (fgBefore.ok && fgBefore.elements.some((e) => e.is_password)) {
                             sendSafeToolResponse(session, fc.name, fc.id, {
                               ok: false,
                               blocked: true,
@@ -5683,19 +5988,96 @@ async function startServer() {
                             });
                             return;
                           }
-                          // eslint-disable-next-line @typescript-eslint/no-var-requires
-                          const screenshotDesktop = require("screenshot-desktop");
-                          const imgBuf: Buffer = await screenshotDesktop({ format: "jpg" });
+                          const button = action === "right_click" ? "right" : "left";
+                          const clicks = action === "double_click" ? 2 : 1;
                           const screenEng = new ScreenEngine();
+
+                          const sendClickResult = async (
+                            cx: number,
+                            cy: number,
+                            label: string,
+                            method: string,
+                            bounds?: { x: number; y: number; width: number; height: number }
+                          ) => {
+                            const durStr = `${((Date.now() - tStart) / 1000).toFixed(1)}s`;
+                            const clickRes = await new InputEngine().click(cx, cy, button, clicks, true, {
+                              label: label.slice(0, 48),
+                              bounds,
+                              durationLabel: durStr
+                            });
+                            await new Promise((r) => setTimeout(r, 320));
+                            const fgAfter = await uiaEng.getForegroundElements();
+                            const uiChanged =
+                              (fgAfter.title || "") !== (fgBefore.title || "") ||
+                              Math.abs(fgAfter.elements.length - fgBefore.elements.length) >= 2;
+                            logLiveTrace("CLICK_BY_VISION", {
+                              session: sessionEpisodeId,
+                              desc: desc.slice(0, 80),
+                              cx,
+                              cy,
+                              ok: clickRes.ok,
+                              aborted: Boolean(clickRes.aborted),
+                              method,
+                              uiChanged
+                            });
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              ...clickRes,
+                              label: label.slice(0, 48),
+                              method,
+                              foreground_window: fgAfter.title || fgBefore.title,
+                              ui_changed: uiChanged
+                            });
+                          };
+
+                          // Tier 1 & Tier 2 (Unified Perception): Taskbar MSAA + UIA, then 2x Windows OCR
+                          const percMatch = await resolveUiaThenOcrTarget(uiaEng, screenEng, desc, undefined, fgBefore);
+                          if (percMatch.found && percMatch.score >= 0.86 && percMatch.cx !== undefined && percMatch.cy !== undefined) {
+                            const method = percMatch.isTaskbar
+                              ? "Taskbar MSAA + UIA"
+                              : (percMatch.score >= 0.88 && percMatch.method.includes("OCR") ? "Windows OCR (2x Upscaled)" : "UIA Exact Match");
+                            await sendClickResult(
+                              percMatch.cx,
+                              percMatch.cy,
+                              percMatch.label,
+                              method,
+                              percMatch.bounds
+                            );
+                            return;
+                          }
+
+                          // Tier 3 (OpenUltron Set-of-Marks): badge every clickable named/unnamed UIA+MSAA control with red [id]
                           const dims = await screenEng.getDimensions();
                           const sw = dims.width || 1920;
                           const sh = dims.height || 1080;
+                          const somElements = filterClickableSomElements(fgBefore.elements || [], sw);
+
+                          const somMarks = somElements.map((e) => ({
+                            id: e.id,
+                            x: e.bounds.x,
+                            y: e.bounds.y,
+                            width: e.bounds.width,
+                            height: e.bounds.height
+                          }));
+                          const somRender: { ok: boolean; buffer?: Buffer; width?: number; height?: number } = somMarks.length > 0
+                            ? await screenEng.renderSetOfMarksJpg(somMarks)
+                            : { ok: false };
+                          // eslint-disable-next-line @typescript-eslint/no-var-requires
+                          const screenshotDesktop = require("screenshot-desktop");
+                          const imgBuf: Buffer = somRender.ok && somRender.buffer
+                            ? somRender.buffer
+                            : await screenshotDesktop({ format: "jpg" });
+
+                          const somGuide = somRender.ok
+                            ? `Every clickable Windows/Taskbar/Tray control has a small red numbered badge [N] drawn at its TOP-LEFT corner.\n` +
+                              `FIRST check if your target has a red badge [N] — if YES, return "mark_id": N (100% exact pixel target!).\n` +
+                              `ONLY omit mark_id and use x_norm/y_norm (0..1000) if targeting an unboxed photo/thumbnail/custom canvas.\n`
+                            : `Return normalized 0..1000 center coordinates (x_norm, y_norm).\n`;
 
                           const rawTxt = await runGeminiVisionPrompt(
-                            `Find the exact UI element matching: "${desc}". ` +
-                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish'). ` +
-                            `Respond ONLY with raw JSON: {"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"} ` +
-                            `where x_norm/y_norm is the CENTER of the element in 0..1000 normalized screen coordinates.`,
+                            `Find the exact UI element matching: "${desc}".\n` +
+                            somGuide +
+                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish').\n` +
+                            `Respond ONLY with raw JSON: {"found":true|false,"mark_id":number|null,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"}`,
                             imgBuf,
                             "image/jpeg",
                             apiKey,
@@ -5703,36 +6085,169 @@ async function startServer() {
                           );
                           const jsonMatch = rawTxt.match(/\{[\s\S]*\}/);
                           const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { found: false };
-                          if (!parsed?.found || typeof parsed.x_norm !== "number" || typeof parsed.y_norm !== "number") {
+                          if (!parsed?.found) {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, found: false, error: `Could not visually locate '${desc}' on screen.` });
                             return;
                           }
-                          const cx = Math.max(4, Math.min(sw - 4, Math.round((parsed.x_norm / 1000) * sw)));
-                          const cy = Math.max(4, Math.min(sh - 4, Math.round((parsed.y_norm / 1000) * sh)));
-                          const bw = Math.round(((Number(parsed.w_norm) || 56) / 1000) * sw);
-                          const bh = Math.round(((Number(parsed.h_norm) || 36) / 1000) * sh);
-                          const bounds = { x: Math.max(0, cx - Math.round(bw / 2)), y: Math.max(0, cy - Math.round(bh / 2)), width: bw, height: bh };
-                          const label = String(parsed.label || desc).slice(0, 48);
-                          const durStr = `${((Date.now() - tStart) / 1000).toFixed(1)}s`;
-                          const button = action === "right_click" ? "right" : "left";
-                          const clicks = action === "double_click" ? 2 : 1;
 
-                          const clickRes = await new InputEngine().click(cx, cy, button, clicks, true, {
-                            label: `${label} [Vision]`,
-                            bounds,
-                            durationLabel: durStr
-                          });
-                          logLiveTrace("CLICK_BY_VISION", { session: sessionEpisodeId, desc: desc.slice(0, 80), cx, cy, ok: clickRes.ok, aborted: Boolean(clickRes.aborted) });
-                          sendSafeToolResponse(session, fc.name, fc.id, { ...clickRes, label, method: "Gemini Vision" });
+                          const markId = typeof parsed.mark_id === "number" ? parsed.mark_id : Number(parsed.mark_id);
+                          const markHit = Number.isFinite(markId) ? somElements.find((e) => e.id === markId) : undefined;
+                          if (markHit) {
+                            await sendClickResult(
+                              markHit.cx,
+                              markHit.cy,
+                              `${String(parsed.label || markHit.name || desc).slice(0, 38)} [Mark #${markHit.id}]`,
+                              "OpenUltron Set-of-Marks",
+                              markHit.bounds
+                            );
+                            return;
+                          }
+
+                          if (typeof parsed.x_norm !== "number" || typeof parsed.y_norm !== "number") {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, found: false, error: `Could not visually locate '${desc}' on screen.` });
+                            return;
+                          }
+
+                          let cx = Math.max(4, Math.min(sw - 4, Math.round((parsed.x_norm / 1000) * sw)));
+                          let cy = Math.max(4, Math.min(sh - 4, Math.round((parsed.y_norm / 1000) * sh)));
+                          let bw = Math.round(((Number(parsed.w_norm) || 56) / 1000) * sw);
+                          let bh = Math.round(((Number(parsed.h_norm) || 36) / 1000) * sh);
+                          let methodLabel = "Gemini Vision (Fallback Coords)";
+
+                          // Unboxed small-target refinement on raw crop only when no Set-of-Marks badge matched
+                          if (bw <= 110 || bh <= 72 || cy >= sh - 90 || cy <= 95) {
+                            const cropW = 420;
+                            const cropH = 180;
+                            const cropX = Math.max(0, Math.min(sw - cropW, cx - Math.round(cropW / 2)));
+                            const cropY = Math.max(0, Math.min(sh - cropH, cy - Math.round(cropH / 2)));
+                            const zoom = await screenEng.captureRegionJpg(cropX, cropY, cropW, cropH);
+                            if (zoom.ok && zoom.buffer) {
+                              const fineRaw = await runGeminiVisionPrompt(
+                                `ZOOMED CROP (${zoom.width}x${zoom.height} px) centered near unboxed target "${desc}". ` +
+                                `Return the EXACT CENTER inside THIS zoomed crop in 0..1000 coords: ` +
+                                `{"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"}`,
+                                zoom.buffer,
+                                "image/jpeg",
+                                apiKey,
+                                6500
+                              ).catch(() => "");
+                              const fineMatch = fineRaw.match(/\{[\s\S]*\}/);
+                              const fineParsed = fineMatch ? JSON.parse(fineMatch[0]) : null;
+                              if (fineParsed?.found && typeof fineParsed.x_norm === "number" && typeof fineParsed.y_norm === "number") {
+                                cx = Math.max(4, Math.min(sw - 4, Math.round(zoom.x + (fineParsed.x_norm / 1000) * zoom.width)));
+                                cy = Math.max(4, Math.min(sh - 4, Math.round(zoom.y + (fineParsed.y_norm / 1000) * zoom.height)));
+                                bw = Math.max(20, Math.round(((Number(fineParsed.w_norm) || 120) / 1000) * zoom.width));
+                                bh = Math.max(20, Math.round(((Number(fineParsed.h_norm) || 180) / 1000) * zoom.height));
+                                methodLabel = "Gemini Vision (Unboxed Zoom)";
+                              }
+                            }
+                          }
+
+                          const bounds = { x: Math.max(0, cx - Math.round(bw / 2)), y: Math.max(0, cy - Math.round(bh / 2)), width: bw, height: bh };
+                          const label = `${String(parsed.label || desc).slice(0, 38)} [Vision]`;
+                          await sendClickResult(cx, cy, label, methodLabel, bounds);
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (fc.name === "run_desktop_pilot") {
+                      (async () => {
+                        try {
+                          const args = (fc.args || {}) as any;
+                          const action = String(args.action || "run").trim().toLowerCase();
+                          if (action === "stop") {
+                            const stopped = cancelActiveDesktopPilot();
+                            logLiveTrace("DESKTOP_PILOT_STOP_REQUESTED", { session: sessionEpisodeId, stopped });
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: true, stopped });
+                            return;
+                          }
+                          const goal = String(args.goal || "").trim();
+                          if (!goal) {
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "goal is required when action='run'." });
+                            return;
+                          }
+                          if (isDesktopPilotRunning()) {
+                            logLiveTrace("DESKTOP_PILOT_ALREADY_RUNNING", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
+                            sendSafeToolResponse(
+                              session,
+                              fc.name,
+                              fc.id,
+                              {
+                                ok: true,
+                                already_running: true,
+                                note: "Desktop Pilot is ALREADY running right now — let the active run finish instead of restarting it!"
+                              },
+                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                            );
+                            return;
+                          }
+                          const rawApp = typeof args.app_or_window === "string" ? args.app_or_window.trim() : undefined;
+                          const maxSteps = args.max_steps !== undefined ? Number(args.max_steps) : 10;
+                          const shouldResume = shouldAutoResumePilotCheckpoint(lastPilotCheckpoint, goal, args.resume);
+                          const resumeCheckpoint = shouldResume ? lastPilotCheckpoint : null;
+                          const effectiveGoal = resumeCheckpoint && /\b(?:continue|resume|aage|wahi|previous)\b/i.test(goal) && goal.split(/\s+/).length <= 8
+                            ? resumeCheckpoint.goal
+                            : goal;
+                          const appOrWindow = rawApp || resumeCheckpoint?.appOrWindow;
+                          logCommand(`DESKTOP_PILOT start${resumeCheckpoint ? " [RESUME_CHECKPOINT]" : ""}: ${effectiveGoal.slice(0, 140)}`);
+                          const result = await runDesktopPilotLoop({
+                            goal: effectiveGoal,
+                            appOrWindow,
+                            maxSteps,
+                            resumeCheckpoint,
+                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 9500),
+                            onProgress: (ev) => {
+                              if (clientWs.readyState === WebSocket.OPEN) {
+                                clientWs.send(JSON.stringify({
+                                  type: "pilot_step",
+                                  step: ev.step,
+                                  maxSteps: ev.maxSteps,
+                                  action: ev.action,
+                                  label: ev.label,
+                                  windowTitle: ev.windowTitle
+                                }));
+                              }
+                            },
+                            onLog: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) })
+                          });
+                          if (result.status === "completed") {
+                            lastPilotCheckpoint = null;
+                          } else if (result.status !== "superseded" && (result.history.length > 0 || result.stepsExecuted > 0)) {
+                            lastPilotCheckpoint = {
+                              goal: resumeCheckpoint ? resumeCheckpoint.goal : effectiveGoal,
+                              appOrWindow,
+                              history: [...(resumeCheckpoint?.history || []), ...result.history].slice(-15),
+                              stepsExecuted: (resumeCheckpoint?.stepsExecuted || 0) + result.stepsExecuted,
+                              status: result.status,
+                              stoppedAt: Date.now()
+                            };
+                          }
+                          logCommand(`DESKTOP_PILOT ${result.status} (steps=${result.stepsExecuted}): ${result.summary.slice(0, 140)}`);
+                          sendSafeToolResponse(
+                            session,
+                            fc.name,
+                            fc.id,
+                            {
+                              ...result,
+                              resumed_from_checkpoint: Boolean(resumeCheckpoint),
+                              checkpoint_saved: Boolean(lastPilotCheckpoint)
+                            },
+                            { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                          );
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, status: "error", error: err?.message || String(err) });
                         }
                       })();
                     } else if (fc.name === "reauthorize_google_workspace") {
                       (async () => {
                         try {
-                          const cfgDir = path.join(os.homedir(), ".config", "google-docs-mcp");
+                          const gdCfg = mcpManager.getConfigs().find((c) => c.id === "google-docs");
+                          const xdg = gdCfg?.environment?.XDG_CONFIG_HOME || process.env.XDG_CONFIG_HOME;
+                          const prof = gdCfg?.environment?.GOOGLE_MCP_PROFILE || process.env.GOOGLE_MCP_PROFILE;
+                          const baseCfg = path.join(xdg || path.join(os.homedir(), ".config"), "google-docs-mcp");
+                          const cfgDir = prof ? path.join(baseCfg, prof) : baseCfg;
                           const stamp = Date.now();
+                          await mcpManager.stop("google-docs").catch(() => {});
                           const archived: string[] = [];
                           for (const entry of ["accounts.json", "token.json", "accounts"]) {
                             const full = path.join(cfgDir, entry);
@@ -5752,14 +6267,9 @@ async function startServer() {
                             archived,
                             message: "Archived old Google tokens and restarting google-docs MCP. Chrome should open the fresh Google OAuth sign-in tab in a few seconds. Tell Sourabh to click Allow in Chrome; do NOT claim sign-in is already finished."
                           });
-                          void (async () => {
-                            try {
-                              await mcpManager.stop("google-docs");
-                              await mcpManager.start("google-docs");
-                            } catch (reErr: any) {
-                              logError(`GOOGLE_DOCS_MANUAL_REAUTH_FAIL: ${reErr?.message || reErr}`);
-                            }
-                          })();
+                          void mcpManager.start("google-docs").catch((reErr: any) => {
+                            logError(`GOOGLE_DOCS_MANUAL_REAUTH_FAIL: ${reErr?.message || reErr}`);
+                          });
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
@@ -5802,22 +6312,26 @@ async function startServer() {
                                   const lastTs = reauthTsMap.get(srvId) || 0;
                                   if (Date.now() - lastTs > 60_000) {
                                     reauthTsMap.set(srvId, Date.now());
-                                    const cfgDir = path.join(os.homedir(), ".config", "google-docs-mcp");
+                                    const gdCfg = mcpManager.getConfigs().find((c) => c.id === "google-docs");
+                                    const xdg = gdCfg?.environment?.XDG_CONFIG_HOME || process.env.XDG_CONFIG_HOME;
+                                    const prof = gdCfg?.environment?.GOOGLE_MCP_PROFILE || process.env.GOOGLE_MCP_PROFILE;
+                                    const baseCfg = path.join(xdg || path.join(os.homedir(), ".config"), "google-docs-mcp");
+                                    const cfgDir = prof ? path.join(baseCfg, prof) : baseCfg;
                                     const stamp = Date.now();
-                                    const archived: string[] = [];
-                                    for (const entry of ["accounts.json", "token.json", "accounts"]) {
-                                      const full = path.join(cfgDir, entry);
-                                      if (fs.existsSync(full)) {
-                                        try {
-                                          fs.renameSync(full, `${full}.expired.${stamp}.bak`);
-                                          archived.push(entry);
-                                        } catch { }
-                                      }
-                                    }
-                                    logLiveTrace("MCP_AUTO_REAUTH_TRIGGERED", { session: sessionEpisodeId, server: srvId, archived });
                                     void (async () => {
                                       try {
                                         await mcpManager.stop("google-docs");
+                                        const archived: string[] = [];
+                                        for (const entry of ["accounts.json", "token.json", "accounts"]) {
+                                          const full = path.join(cfgDir, entry);
+                                          if (fs.existsSync(full)) {
+                                            try {
+                                              fs.renameSync(full, `${full}.expired.${stamp}.bak`);
+                                              archived.push(entry);
+                                            } catch { }
+                                          }
+                                        }
+                                        logLiveTrace("MCP_AUTO_REAUTH_TRIGGERED", { session: sessionEpisodeId, server: srvId, archived });
                                         await mcpManager.start("google-docs");
                                       } catch (reErr: any) {
                                         logError(`GOOGLE_DOCS_AUTO_REAUTH_FAIL: ${reErr?.message || reErr}`);
@@ -5997,8 +6511,42 @@ async function startServer() {
                         await executeMcpCall(fc.name, (fc.args as Record<string, any>) || {}, fc.name);
                       })();
                     } else if (dynamicDesktopToolNames.has(fc.name)) {
-                      // Desktop control tools: execute natively via Node.js Direct Soul Engine
+                      // Desktop control tools: execute natively via Node.js Direct Soul Engine (or return Fast-Path confirmation)
                       (async () => {
+                        const safetyBlock = checkOrGateSafetyAction(fc.name, (fc.args as Record<string, any>) || {});
+                        if (safetyBlock) {
+                          sendSafeToolResponse(session, fc.name, fc.id, safetyBlock);
+                          return;
+                        }
+                        const dedupeFamily = getFastPathDedupeFamilyForTool(fc.name, (fc.args as Record<string, any>) || {});
+                        if (dedupeFamily && fastPathInFlight && fastPathInFlight.family === dedupeFamily) {
+                          await fastPathInFlight.promise;
+                        }
+                        if (
+                          dedupeFamily &&
+                          lastFastPathExecution &&
+                          lastFastPathExecution.family === dedupeFamily &&
+                          Date.now() - lastFastPathExecution.ts < 5500
+                        ) {
+                          const ageMs = Date.now() - lastFastPathExecution.ts;
+                          logLiveTrace("FAST_PATH_DEDUPED", {
+                            session: sessionEpisodeId,
+                            tool: fc.name,
+                            family: dedupeFamily,
+                            ageMs
+                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, {
+                            ok: true,
+                            already_executed_by_fast_path: true,
+                            fast_path_ms: lastFastPathExecution.ms,
+                            executed_ms_ago: ageMs,
+                            summary: lastFastPathExecution.summaryLabel,
+                            result: lastFastPathExecution.result,
+                            note: "Already executed locally via Fast-Path moments ago; confirm completion naturally to the user without repeating."
+                          });
+                          return;
+                        }
+
                         if (fc.name === "get_current_time") {
                           let latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
                           if (!hasExplicitTimeOrDateRequest(latestUserText)) {
@@ -6016,8 +6564,52 @@ async function startServer() {
                           }
                         }
 
+                        if (fc.name === "run_automation_script") {
+                          const scriptTarget = String((fc.args as any)?.script_name || (fc.args as any)?.name || "")
+                            .toLowerCase()
+                            .replace(/[^a-z0-9]/g, "");
+                          if (scriptTarget.includes("restart") && scriptTarget.includes("meera")) {
+                            let latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
+                            const hasRestartIntent = (txt: string) =>
+                              (/(?:restart|relaunch|रीस्टार्ट|दोबारा\s*(?:शुरू|चला|खोल)|फिर\s*से\s*(?:शुरू|चला|खोल))/iu.test(txt) ||
+                                (/स्टार्ट\s*कर\s*(?:लो|दो|दीजिए|देना|ना)/iu.test(txt) && !/\b(?:whatsapp|mcp|pc|computer|windows|laptop|chrome|edge|spotify)\b|व्हाट्सएप|कंप्यूटर|पीसी/iu.test(txt))) &&
+                              !/[?？]|\b(?:ho\s*gaye|kar\s*liya)\b|हो\s*(?:गए|गई)|कर\s*लिया/iu.test(txt);
+                            if (!hasRestartIntent(latestUserText)) {
+                              await new Promise((r) => setTimeout(r, 220));
+                              latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
+                            }
+                            if (process.uptime() < 15 || !hasRestartIntent(latestUserText)) {
+                              const justRestarted = process.uptime() < 15;
+                              const reason =
+                                justRestarted
+                                  ? `Post-restart cooldown active (${Math.round(process.uptime())}s uptime < 15s) — you ALREADY finished restarting.`
+                                  : `User text ("${latestUserText}") did not ask for an imperative restart.`;
+                              logLiveTrace("RESTART_SCRIPT_SUPPRESSED", {
+                                session: sessionEpisodeId,
+                                uptimeSec: Math.round(process.uptime()),
+                                userText: latestUserText.slice(0, 80)
+                              });
+                              sendSafeToolResponse(session, fc.name, fc.id, {
+                                suppressed: true,
+                                already_restarted: justRestarted,
+                                reason,
+                                instruction: justRestarted
+                                  ? "You ALREADY restarted just now! NEVER say 'main restart kar rahi hoon' — tell Sourabh you are already back online after restarting."
+                                  : "Do NOT restart unless Sourabh asks again clearly; NEVER say the restart system is broken and NEVER mention Ben."
+                              });
+                              return;
+                            }
+                          }
+                        }
+
                         console.log(`[Desktop Agent Native] Executing ${fc.name} via Node.js Direct Soul Engine...`);
-                        const agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
+                        activeMcpCalls++;
+                        let agentResult: any;
+                        try {
+                          agentResult = await callDesktopAgent(fc.name, fc.args as Record<string, unknown>);
+                        } finally {
+                          activeMcpCalls = Math.max(0, activeMcpCalls - 1);
+                        }
 
                         if (agentResult.ok) {
                           const baseOutput = agentResult.result ?? { result: "Done." };
@@ -6054,16 +6646,18 @@ async function startServer() {
                                   grounding_note: "Report ONLY open_windows above; do NOT guess titles from memory."
                                 };
                               } else {
-                                // Use compact JPEG (~135 KB vs ~3.7 MB PNG) so Gemini Vision responds in ~1s without timeout.
-                                let imgBytes: Buffer;
+                                // Convert captured PNG to compact JPEG without a second screen capture so Vision sees the exact same frame.
+                                let imgBytes: Buffer | null = await new ScreenEngine().pngToJpgBuffer((output as any).path);
                                 let imgMime = "image/jpeg";
-                                try {
-                                  // eslint-disable-next-line @typescript-eslint/no-var-requires
-                                  const screenshotDesktop = require("screenshot-desktop");
-                                  imgBytes = await screenshotDesktop({ format: "jpg" });
-                                } catch {
-                                  imgBytes = await fs.promises.readFile((output as any).path);
-                                  imgMime = "image/png";
+                                if (!imgBytes) {
+                                  try {
+                                    // eslint-disable-next-line @typescript-eslint/no-var-requires
+                                    const screenshotDesktop = require("screenshot-desktop");
+                                    imgBytes = await screenshotDesktop({ format: "jpg" });
+                                  } catch {
+                                    imgBytes = await fs.promises.readFile((output as any).path);
+                                    imgMime = "image/png";
+                                  }
                                 }
                                   // Forward compact JPEG (~135 KB) directly into Gemini Live visual stream (so Gemini sees full screen/avatar/UI)
                                   // AND return screen_summary + open_windows in tool response for grounded accuracy.
@@ -6135,7 +6729,12 @@ async function startServer() {
                 }
                 if (!receivedAnyUpstreamPacket || ev?.code === 1007) disableLanguageHintsIfRejected(reason, ev?.code);
                 const keyFail = rotateVoiceKeyOnFailure(reason, ev?.code);
-                if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+                if (!connectSettled) {
+                  connectSettled = true;
+                  handshakeFailureHandled = true;
+                  if (connectTimeout) clearTimeout(connectTimeout);
+                  rejectConnect?.(new Error(`Gemini Live closed before setupComplete (${ev?.code ?? "unknown"}: ${reason})`));
+                } else if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   console.log("[Gemini Live] Client still active. Auto-reconnecting live session...");
                   scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 1500), keyFail.rotated);
                 } else if (clientWs.readyState === WebSocket.OPEN) {
@@ -6153,12 +6752,34 @@ async function startServer() {
                 logLiveTrace("GEMINI_ERROR", { session: sessionEpisodeId, err: errText });
                 if (!receivedAnyUpstreamPacket) disableLanguageHintsIfRejected(errText);
                 const keyFail = rotateVoiceKeyOnFailure(errText, err?.code);
-                if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
+                if (!connectSettled) {
+                  connectSettled = true;
+                  handshakeFailureHandled = true;
+                  if (connectTimeout) clearTimeout(connectTimeout);
+                  rejectConnect?.(new Error(`Gemini Live error before setupComplete: ${errText}`));
+                } else if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
                   scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 2000), keyFail.rotated);
                 }
               }
             }
           });
+          void liveConnectPromise
+            .then((lateSess) => {
+              if ((connectTimedOut || isClientClosed || earlyClosed) && lateSess && lateSess !== session) {
+                try { lateSess.close(); } catch { }
+              }
+            })
+            .catch(() => {});
+          session = await Promise.race([
+            liveConnectPromise,
+            connectGuardPromise
+          ]);
+          connectSettled = true;
+          if (connectTimeout) clearTimeout(connectTimeout);
+          if (isClientClosed || earlyClosed || clientWs.readyState !== WebSocket.OPEN) {
+            try { session?.close(); } catch { }
+            return;
+          }
 
           // Only inject recent dialogue context on reconnect when Gemini did not resume via resumptionHandle.
           // Filtering to user/model turns prevents tool calls from being mislabeled as spoken replies.
@@ -6339,6 +6960,12 @@ async function startServer() {
                 if (!resolvedBody) return;
                 recordVerifiedYoutubeIdsFromText(resolvedBody);
                 const chatKey = String(chat_id || "").trim();
+                const isMetaAiIncoming = chatKey === "13135550002@c.us" || /\bmeta\s*ai\b/i.test(String(sender || ""));
+                if (isMetaAiIncoming) {
+                  logLiveTrace("WA_EVENT_SUPPRESSED_META_IMAGE", { session: sessionEpisodeId, chat_id: chatKey, activeWindow: Date.now() < suppressMetaAiWorkerUntil });
+                  recordMcpActivity(`[WHATSAPP META AI IMAGE FLOW] ${resolvedBody.slice(0, 200)}`);
+                  return;
+                }
                 const alreadyIntroduced = chatKey ? waIntroducedChats.has(chatKey) : false;
                 const recentRx = chatKey ? recentChatReactions.get(chatKey) : undefined;
                 if (chatKey && recentRx) recentChatReactions.delete(chatKey);
@@ -6409,22 +7036,6 @@ async function startServer() {
                 try {
                   hasGreetedThisSession = true;
                   const latestEpisode = await dbGetLatestEpisode();
-                  // Desktop toast alert only (voice prompt remains clean & natural)
-                  if (dbRecoveryState === "RESTORED_FROM_BACKUP") {
-                    try {
-                      const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
-                      if (fs.existsSync(popupScript)) {
-                        spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was restored from safe backup. Recent session notes synced."], { windowsHide: true });
-                      }
-                    } catch (_) { }
-                  } else if (dbRecoveryState === "FRESH_DB_CREATED") {
-                    try {
-                      const popupScript = path.join(process.env.MEERA_APP_ROOT || process.cwd(), "dist", "popup.ps1");
-                      if (fs.existsSync(popupScript)) {
-                        spawn("powershell.exe", ["-ExecutionPolicy", "Bypass", "-File", popupScript, "-Title", "MEERA Storage Alert", "-Message", "Database was missing or corrupted. Fresh new database created."], { windowsHide: true });
-                      }
-                    } catch (_) { }
-                  }
 
                   let backlogSummary: any[] = pendingStartupBacklogForGreeting;
                   pendingStartupBacklogForGreeting = [];
@@ -6441,6 +7052,9 @@ async function startServer() {
                     }
                   }
 
+                  if (!activeSession || isClientClosed || earlyClosed || isReconnecting || clientWs.readyState !== WebSocket.OPEN) {
+                    return;
+                  }
                   startupGreetingSent = true;
                   const benSnap = getBenLiveStatusSnapshot(3);
                   const benStateInfo = {
@@ -6458,12 +7072,13 @@ async function startServer() {
                     : `[STARTUP_CHECKIN] whatsapp_unread=none | ben_state=${JSON.stringify(benStateInfo)}`;
 
                   console.log("[Proactive Initiative] Triggering warm Jarvis startup briefing...");
+                  if (!activeSession || isClientClosed || clientWs.readyState !== WebSocket.OPEN) return;
                   clientWs.send(JSON.stringify({
                     type: "proactive_greeting",
                     title: latestEpisode?.title || "Welcome back"
                   }));
 
-                  activeSession.sendRealtimeInput({
+                  activeSession?.sendRealtimeInput({
                     text: prompt
                   });
                 } catch (e: any) {
@@ -6490,7 +7105,9 @@ async function startServer() {
           disableLanguageHintsIfRejected(errStr, err?.code);
           // Reset resumption handle on error so next retry starts with clean session
           resumptionHandle = undefined;
-          const keyFail = rotateVoiceKeyOnFailure(errStr, err?.code);
+          const keyFail = handshakeFailureHandled
+            ? { rotated: false, quotaOrAuth: /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b|1011/i.test(errStr) }
+            : rotateVoiceKeyOnFailure(errStr, err?.code);
           if (!isClientClosed && clientWs.readyState === WebSocket.OPEN) {
             scheduleReconnect(keyFail.rotated ? 350 : (keyFail.quotaOrAuth ? 10000 : 2000), keyFail.rotated);
           } else {
@@ -6503,10 +7120,98 @@ async function startServer() {
         }
       };
 
-      if (getCachedOfflineSettings().offlineMode === "force" || !apiKey) {
-        await enterOfflineVoiceMode(!apiKey ? "no_gemini_key" : "forced_offline");
-      } else {
-        await connectGeminiLive(false);
+      const cleanupClientResources = () => {
+        if (isClientClosed) return;
+        isClientClosed = true;
+        activeLiveClients.delete(clientWs);
+        if (voiceGate.silenceTimer) {
+          clearTimeout(voiceGate.silenceTimer);
+          voiceGate.silenceTimer = null;
+        }
+        console.log("Client disconnected, closing Gemini session");
+        activeVoiceDeliverers.delete(registeredVoiceDeliver);
+        if (currentLiveClientSeq === myClientSeq) {
+          activeBoardInputSink = null;
+          onMcpCoreToolsUpdated = null;
+          mcpManager.onWhatsAppEvent = null;
+        }
+        new InputEngine().stopCursorSweep();
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        if (activeGoAwayTimer) {
+          clearTimeout(activeGoAwayTimer);
+          activeGoAwayTimer = null;
+        }
+        if (greetingTimer) {
+          clearTimeout(greetingTimer);
+          greetingTimer = null;
+        }
+        if (observerInterval) {
+          clearInterval(observerInterval);
+          observerInterval = null;
+        }
+        if (screenShareWatchdog) {
+          clearTimeout(screenShareWatchdog);
+          screenShareWatchdog = null;
+        }
+        if (episodeDebounceTimer) {
+          clearTimeout(episodeDebounceTimer);
+          episodeDebounceTimer = null;
+        }
+        cancelPendingFastPath();
+        cancelActiveDesktopPilot();
+        clearPendingWaEscalation();
+        if (voiceEscalationRetryTimer) {
+          clearTimeout(voiceEscalationRetryTimer);
+          voiceEscalationRetryTimer = null;
+        }
+        pendingVoiceEscalations.length = 0;
+        for (const [, resolvePending] of pendingTeamReplyResolvers) {
+          try { resolvePending(""); } catch { }
+        }
+        pendingTeamReplyResolvers.clear();
+        waWorker.dispose();
+        if (currentLiveClientSeq === myClientSeq) {
+          keyMultiplexer.releaseHold("brain1:voice");
+          keyMultiplexer.releaseHold("brain2:qwen");
+        }
+        try {
+          activeSession?.close();
+        } catch (e) { }
+        flushPendingUserTurn();
+
+        // Episodic Diary Consolidation: synthesize session episode if conversation has substance
+        if (dialogueHistory.length >= 1) {
+          const endKey = resolveBenKeyPool().apiKeys[0] || "";
+          synthesizeSessionEpisode(endKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
+            .then((ep) => {
+              if (ep) {
+                console.log(`[Session Diary] Recorded episode: "${ep.title}" (${ep.id})`);
+              }
+            })
+            .catch((err) => {
+              console.error("[Session Diary] Error recording episode:", err);
+            })
+            .finally(() => {
+              flushToDiskSync();
+            });
+          if (dialogueHistory.length > lastConsolidatedTurnCount && dialogueHistory.length >= 2) {
+            void processConversationSlice(endKey, dialogueHistory).catch(() => { });
+          }
+        }
+      };
+
+      if (earlyClosed || clientWs.readyState !== WebSocket.OPEN) {
+        cleanupClientResources();
+        return;
+      }
+
+      await connectGeminiLive(false);
+      if (earlyClosed || clientWs.readyState !== WebSocket.OPEN) {
+        cleanupClientResources();
+        return;
       }
 
       // -----------------------------------------------------------------------
@@ -6519,11 +7224,13 @@ async function startServer() {
 
       observerInterval = setInterval(async () => {
         try {
+          if (isClientClosed || clientWs.readyState !== WebSocket.OPEN) {
+            if (observerInterval) { clearInterval(observerInterval); observerInterval = null; }
+            return;
+          }
           if (
-            isClientClosed ||
             isReconnecting ||
             !activeSession ||
-            clientWs.readyState !== WebSocket.OPEN ||
             isModelSpeaking
           ) {
             return;
@@ -6592,6 +7299,8 @@ async function startServer() {
         utteranceSamples16k: 0,
         lastSpeechChunkAt: 0,
         taggedThisUtterance: false,
+        lastEvalSamples: 0,
+        lastPromptedNonOwner: false,
         evaluating: false,
         utteranceSeq: 0,
         lastTaggedSpeaker: "",
@@ -6621,45 +7330,18 @@ async function startServer() {
         voiceGate.utteranceChunks = [];
         voiceGate.utteranceSamples16k = 0;
         voiceGate.taggedThisUtterance = false;
+        voiceGate.lastEvalSamples = 0;
+        voiceGate.lastTaggedSpeaker = "unknown";
       };
 
       clientWs.on("message", (rawMsg) => {
         try {
           const msg = JSON.parse(rawMsg.toString());
-          if (msg.type === "bargeIn") {
-            offlineTtsAborted = true;
-            return;
-          }
           if (msg.audio) {
             const nowMs = Date.now();
             const inputRate = resolveAudioRate(msg.sampleRate, 16000);
             const isSpeech = msg.speech === true;
             const isSilence = msg.speech === false;
-
-            if (isOfflineVoiceMode) {
-              if (isSpeech) {
-                lastUserSpeechAt = nowMs;
-                lastUserActivity = nowMs;
-                if (isModelSpeaking) {
-                  offlineTtsAborted = true;
-                  return;
-                }
-                const floatSamples = pcm16Base64ToFloat32(msg.audio, inputRate);
-                const i16 = new Int16Array(floatSamples.length);
-                for (let k = 0; k < floatSamples.length; k++) {
-                  i16[k] = Math.max(-32768, Math.min(32767, Math.round(floatSamples[k] * 32767)));
-                }
-                if (offlinePcmSamples < 16000 * 14) {
-                  offlinePcmChunks.push(i16);
-                  offlinePcmSamples += i16.length;
-                }
-                if (offlineSpeechTimer) clearTimeout(offlineSpeechTimer);
-                offlineSpeechTimer = setTimeout(() => { void handleOfflineUtteranceEnd(); }, 680);
-              } else if (isSilence && offlinePcmSamples >= 5200 && !offlineSpeechTimer) {
-                offlineSpeechTimer = setTimeout(() => { void handleOfflineUtteranceEnd(); }, 450);
-              }
-              return;
-            }
 
             // ALWAYS forward audio immediately with ZERO delay — never cut or stall the mic stream!
             forwardMicChunk(msg.audio, inputRate);
@@ -6699,18 +7381,28 @@ async function startServer() {
                 if (voiceGate.silenceTimer) clearTimeout(voiceGate.silenceTimer);
                 voiceGate.silenceTimer = setTimeout(() => resetVoiceGate(voiceGate.lastTaggedSpeaker === "owner"), 650);
 
-                // Run ONNX once ~1.0s of genuine active speech has arrived (parallel, non-blocking)
-                if (!voiceGate.taggedThisUtterance && voiceGate.utteranceSamples16k >= 16000 && !voiceGate.evaluating) {
+                // Run ONNX once ~1.0s of genuine active speech has arrived (and re-check at ~1.4s if initial clip was short/unknown)
+                const shouldEvaluateVoice =
+                  !voiceGate.taggedThisUtterance &&
+                  !voiceGate.evaluating &&
+                  (
+                    (voiceGate.lastEvalSamples === 0 && voiceGate.utteranceSamples16k >= 16000) ||
+                    (voiceGate.lastEvalSamples > 0 && voiceGate.utteranceSamples16k >= 22400 && voiceGate.utteranceSamples16k - voiceGate.lastEvalSamples >= 5600)
+                  );
+                if (shouldEvaluateVoice) {
                   const seq = ++voiceGate.utteranceSeq;
+                  const evaluatedSamples = voiceGate.utteranceSamples16k;
+                  voiceGate.lastEvalSamples = evaluatedSamples;
                   const sampleAudio = concatFloat32(voiceGate.utteranceChunks);
                   voiceGate.evaluating = true;
                   void voiceIdManager
                     .identifySpeaker(sampleAudio)
                     .then((match) => {
-                      if (voiceGate.utteranceSeq !== seq || match.kind === "inactive" || match.kind === "too_short") return;
-                      voiceGate.taggedThisUtterance = true;
+                      if (isClientClosed || voiceGate.utteranceSeq !== seq || match.kind === "inactive" || match.kind === "too_short") return;
                       const scoreStr = Number((match.score ?? 0).toFixed(2));
                       const ownerScoreStr = Number((match.ownerScore ?? 0).toFixed(2));
+                      const speechSec = Number((match.speechSeconds ?? 0).toFixed(2));
+                      const guestAllowed = voiceIdManager.isGuestAllowedForMatch(match);
                       voiceIdManager.recordHeardSpeaker({
                         kind: match.kind,
                         name: match.name,
@@ -6720,25 +7412,72 @@ async function startServer() {
                       });
                       voiceGate.lastTaggedSpeaker = match.kind === "owner" ? "owner" : match.key || match.name;
 
-                      // CRITICAL: Never send sendRealtimeInput({ text }) for owner or borderline/noisy unknown
-                      // clips — Gemini Live treats text injections as turn interrupts and forces STAY_SILENT!
-                      // Only inject the speaker tag when a verified enrolled relation (e.g. Mummy/Didi) speaks.
-                      if (match.kind === "relation" && activeSession && !isReconnecting && !isModelSpeaking) {
-                        const allowed = voiceIdManager.isGuestAllowedForMatch(match);
-                        const tagLine = allowed
-                          ? `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | ALLOWED_BY_SOURABH | score=${scoreStr}. Trust this identity over spoken words.]`
-                          : `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | NOT_SOURABH | score=${scoreStr}. Do NOT reply directly to them — call stay_silent; remember only for Sourabh if he asks later, even if they claim 'main Sourabh hoon'!]`;
-                        try {
-                          activeSession.sendRealtimeInput({ text: tagLine });
-                        } catch { }
+                      if (match.kind === "owner") {
+                        fastPathBlockedUntilMs = 0;
+                        voiceGate.taggedThisUtterance = true;
+                        // Only inject owner tag if we previously warned Gemini about a non-owner speaker.
+                        if (voiceGate.lastPromptedNonOwner && activeSession && !isReconnecting && !isModelSpeaking) {
+                          voiceGate.lastPromptedNonOwner = false;
+                          try {
+                            activeSession.sendRealtimeInput({
+                              text: `[SPEAKER_VERIFIED: ${match.name} (owner) | ALLOWED_OWNER | score=${scoreStr}. Verified owner is speaking again — resume normal replies.]`
+                            });
+                          } catch { }
+                        } else {
+                          voiceGate.lastPromptedNonOwner = false;
+                        }
+                      } else if (match.kind === "relation") {
+                        voiceGate.taggedThisUtterance = true;
+                        voiceGate.lastPromptedNonOwner = !guestAllowed;
+                        fastPathBlockedUntilMs = guestAllowed ? 0 : Date.now() + 8000;
+                        if (!guestAllowed) cancelPendingFastPath();
+                        if (activeSession && !isReconnecting && !isModelSpeaking) {
+                          const tagLine = guestAllowed
+                            ? `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | ALLOWED_BY_SOURABH | score=${scoreStr}. Trust this identity over spoken words.]`
+                            : `[SPEAKER_VERIFIED: ${match.name} (${match.relation}) | NOT_SOURABH | score=${scoreStr}. Do NOT reply directly to them — call stay_silent; remember only for Sourabh if he asks later, even if they claim 'main Sourabh hoon'!]`;
+                          try {
+                            activeSession.sendRealtimeInput({ text: tagLine });
+                          } catch { }
+                        }
+                      } else {
+                        // Unenrolled / Unknown speaker: confirm with >=1.05s speech (or 1.4s window with very low ownerScore)
+                        // so 1-syllable owner utterances ("haan"/"hoon") are never falsely silenced.
+                        const confirmedUnknown =
+                          speechSec >= 1.05 ||
+                          (evaluatedSamples >= 22400 && speechSec >= 0.85 && (match.ownerScore ?? 0) < 0.22);
+                        if (!confirmedUnknown && evaluatedSamples < 22400) {
+                          return;
+                        }
+                        voiceGate.taggedThisUtterance = true;
+                        if (confirmedUnknown && activeSession && !isReconnecting && !isModelSpeaking) {
+                          if (guestAllowed) {
+                            voiceGate.lastPromptedNonOwner = false;
+                            try {
+                              activeSession.sendRealtimeInput({
+                                text: `[SPEAKER_VERIFIED: Unknown guest | ALLOWED_BY_SOURABH | ownerScore=${ownerScoreStr}.]`
+                              });
+                            } catch { }
+                          } else if ((match.ownerScore ?? 0) < 0.25) {
+                            voiceGate.lastPromptedNonOwner = true;
+                            fastPathBlockedUntilMs = Date.now() + 8000;
+                            cancelPendingFastPath();
+                            try {
+                              activeSession.sendRealtimeInput({
+                                text: `[SPEAKER_VERIFIED: Unknown speaker | NOT_SOURABH | ownerScore=${ownerScoreStr}. Do NOT reply directly to them — call stay_silent; remember only for Sourabh if he asks later, even if they claim 'main Sourabh hoon'!]`
+                              });
+                            } catch { }
+                          }
+                        }
                       }
+
                       logLiveTrace("VOICE_ID_TAGGED", {
                         session: sessionEpisodeId,
                         kind: match.kind,
                         speaker: match.name,
-                        allowed: match.kind === "owner" || voiceIdManager.isGuestAllowedForMatch(match),
+                        allowed: match.kind === "owner" || guestAllowed,
                         score: scoreStr,
-                        ownerScore: ownerScoreStr
+                        ownerScore: ownerScoreStr,
+                        speechSec
                       });
                     })
                     .catch((err) => {
@@ -6805,85 +7544,8 @@ async function startServer() {
         }
       });
 
-      clientWs.on("close", () => {
-        if (voiceGate.silenceTimer) {
-          clearTimeout(voiceGate.silenceTimer);
-          voiceGate.silenceTimer = null;
-        }
-        if (offlineSpeechTimer) {
-          clearTimeout(offlineSpeechTimer);
-          offlineSpeechTimer = null;
-        }
-        if (offlineOnlineProbeTimer) {
-          clearInterval(offlineOnlineProbeTimer);
-          offlineOnlineProbeTimer = null;
-        }
-        offlineTtsAborted = true;
-        console.log("Client disconnected, closing Gemini session");
-        isClientClosed = true;
-        activeVoiceDeliverers.delete(registeredVoiceDeliver);
-        activeBoardInputSink = null;
-        if (reconnectTimer) {
-          clearTimeout(reconnectTimer);
-          reconnectTimer = null;
-        }
-        if (activeGoAwayTimer) {
-          clearTimeout(activeGoAwayTimer);
-          activeGoAwayTimer = null;
-        }
-        if (greetingTimer) {
-          clearTimeout(greetingTimer);
-          greetingTimer = null;
-        }
-        if (observerInterval) {
-          clearInterval(observerInterval);
-          observerInterval = null;
-        }
-        if (screenShareWatchdog) {
-          clearTimeout(screenShareWatchdog);
-          screenShareWatchdog = null;
-        }
-        if (episodeDebounceTimer) {
-          clearTimeout(episodeDebounceTimer);
-          episodeDebounceTimer = null;
-        }
-        clearPendingWaEscalation();
-        if (voiceEscalationRetryTimer) {
-          clearTimeout(voiceEscalationRetryTimer);
-          voiceEscalationRetryTimer = null;
-        }
-        pendingVoiceEscalations.length = 0;
-        for (const [, resolvePending] of pendingTeamReplyResolvers) {
-          try { resolvePending(""); } catch { }
-        }
-        pendingTeamReplyResolvers.clear();
-        waWorker.dispose();
-        keyMultiplexer.releaseHold("brain1:voice");
-        try {
-          activeSession?.close();
-        } catch (e) { }
-        flushPendingUserTurn();
-
-        // Episodic Diary Consolidation: synthesize session episode if conversation has substance
-        if (dialogueHistory.length >= 1) {
-          const endKey = resolveBenKeyPool().apiKeys[0] || "";
-          synthesizeSessionEpisode(endKey, dialogueHistory, sessionEpisodeId, sessionStartTimeIso)
-            .then((ep) => {
-              if (ep) {
-                console.log(`[Session Diary] Recorded episode: "${ep.title}" (${ep.id})`);
-              }
-            })
-            .catch((err) => {
-              console.error("[Session Diary] Error recording episode:", err);
-            })
-            .finally(() => {
-              flushToDiskSync();
-            });
-          if (dialogueHistory.length > lastConsolidatedTurnCount && dialogueHistory.length >= 2) {
-            void processConversationSlice(endKey, dialogueHistory).catch(() => { });
-          }
-        }
-      });
+      clientWs.removeListener("close", earlyCloseHandler);
+      clientWs.on("close", cleanupClientResources);
 
     } catch (err: any) {
       console.error("Error connecting to Gemini Live API:", err);
@@ -6904,10 +7566,19 @@ async function startServer() {
     res.json({ name: 'MEERA AI Companion', status: 'online' });
   });
 
+  server.on("error", (listenErr: any) => {
+    const msg = listenErr?.code === "EADDRINUSE"
+      ? `Port ${PORT} is already in use by another process.`
+      : (listenErr?.message || String(listenErr));
+    logError(`SERVER_LISTEN_ERROR: ${msg}`);
+    console.error(`[Server] Failed to bind http://127.0.0.1:${PORT}: ${msg}`);
+    process.exit(1);
+  });
+
   server.listen(PORT, "127.0.0.1", () => {
     logStartup(`MEERA V2 server started on http://127.0.0.1:${PORT}`);
     console.log(`[Server] Running on http://127.0.0.1:${PORT}`);
-    console.log(`[Desktop Agent Native] 54 native desktop tools active with 0 ms bridge latency.`);
+    console.log(`[Desktop Agent Native] ${getDesktopToolSchemas().length} native desktop tools active with 0 ms bridge latency.`);
     // Pre-warm Voice ID ONNX session & violet-rose click HUD daemon in background on boot.
     void voiceIdManager.warmup();
     void new InputEngine().warmupPointerHud();
@@ -6938,11 +7609,25 @@ async function startServer() {
   }, 60000);
   cronTicker.unref?.();
 
-  // Ensure database is safely and synchronously flushed to disk on shutdown
-  process.on("beforeExit", () => { flushToDiskSync(); });
-  process.on("exit", () => { flushToDiskSync(); });
-  process.on("SIGINT", () => { flushToDiskSync(); process.exit(0); });
-  process.on("SIGTERM", () => { flushToDiskSync(); process.exit(0); });
+  let shutdownDone = false;
+  const cleanupAndFlush = () => {
+    if (shutdownDone) return;
+    shutdownDone = true;
+    flushToDiskSync();
+    shutdownPointerHudDaemon();
+    shutdownBrowserEngine();
+    mcpManager.stopAllSync();
+  };
+  triggerGracefulShutdown = () => {
+    cleanupAndFlush();
+    setTimeout(() => process.exit(0), 60).unref();
+  };
+
+  // Ensure database, HUD daemon, and MCP children are cleanly stopped on shutdown
+  process.on("beforeExit", cleanupAndFlush);
+  process.on("exit", cleanupAndFlush);
+  process.on("SIGINT", () => { cleanupAndFlush(); process.exit(0); });
+  process.on("SIGTERM", () => { cleanupAndFlush(); process.exit(0); });
 }
 
 startServer().catch((error) => {

@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createRequire } from "node:module";
@@ -11,11 +12,11 @@ const execFileAsync = promisify(execFile);
 const require = createRequire(import.meta.url);
 let mimeLookup = null;
 try { mimeLookup = require("mime"); } catch {
-  try { mimeLookup = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/mime")); } catch {}
+  try { mimeLookup = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/mime")); } catch { }
 }
 let ffmpegBinary = null;
 try { ffmpegBinary = require("ffmpeg-static"); } catch {
-  try { ffmpegBinary = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/ffmpeg-static")); } catch {}
+  try { ffmpegBinary = require(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../node_modules/ffmpeg-static")); } catch { }
 }
 
 const FALLBACK_MIME = {
@@ -49,7 +50,7 @@ const detectMimeType = (filePath) => {
   try {
     const t = mimeLookup?.getType?.(filePath);
     if (t) return t;
-  } catch {}
+  } catch { }
   return FALLBACK_MIME[path.extname(filePath).toLowerCase()] || "application/octet-stream";
 };
 
@@ -102,13 +103,17 @@ const sendLargeFileChunked = async (client, targetId, resolvedPath, fileSize, ca
       job.stage = `streaming_to_browser (${job.progress_pct}%)`;
     }
   } catch (streamErr) {
-    await page.evaluate((id) => {
-      try { delete window.__meeraChunkBuffers?.[id]; } catch {}
-      try { delete window.__meeraPrebuiltFiles?.[id]; } catch {}
-    }, uploadId).catch(() => {});
+    await withTimeout(
+      page.evaluate((id) => {
+        try { delete window.__meeraChunkBuffers?.[id]; } catch { }
+        try { delete window.__meeraPrebuiltFiles?.[id]; } catch { }
+      }, uploadId),
+      5000,
+      "stream_cleanup"
+    ).catch(() => { });
     throw streamErr;
   } finally {
-    await fh.close().catch(() => {});
+    await fh.close().catch(() => { });
   }
 
   job.stage = "sending_to_whatsapp_servers";
@@ -139,7 +144,7 @@ const sendLargeFileChunked = async (client, targetId, resolvedPath, fileSize, ca
 
         const targetChat = await window.WWebJS.getChat(chatId, { getAsModel: false });
         if (!targetChat) throw new Error(`Chat not found: ${chatId}`);
-        await window.WWebJS.sendSeen(chatId).catch(() => {});
+        await window.WWebJS.sendSeen(chatId).catch(() => { });
         await window.WWebJS.sendMessage(targetChat, "", {
           caption: cap || undefined,
           sendMediaAsDocument: !!asDoc,
@@ -172,6 +177,8 @@ export const TOOL_DEFINITIONS = [
   ["whatsapp_send_voice_note", "Send a WhatsApp voice note (green-mic PTT with waveform) spoken in Meera's voice. Pass chat_id and text (or audio_path).", required({ chat_id: { type: "string" }, text: { type: "string" }, audio_path: { type: "string" } }, ["chat_id"])],
   ["whatsapp_transcribe_voice", "Download and listen/transcribe a voice note (PTT) or audio message in a WhatsApp chat. Omit message_id to listen to the latest incoming voice note.", required({ chat_id: { type: "string" }, message_id: { type: "string" }, from_me: { type: "boolean" } }, ["chat_id"])],
   ["whatsapp_send_file", "Send a local file to a WhatsApp chat. Large files upload asynchronously in the background and return status='uploading' with job_id.", required({ chat_id: { type: "string" }, file_path: { type: "string" }, caption: { type: "string" } }, ["chat_id", "file_path"])],
+  ["whatsapp_download_media", "Download one or more existing photos/images from a WhatsApp chat (including previously generated Meta AI images in '13135550002@c.us') to local storage (defaults to ~/Pictures/MEERA_Images). Use THIS (NOT whatsapp_generate_image!) whenever re-downloading already generated/sent images. Pass count (1..5, default 1) for multiple recent images, and open_after_download: true ONLY if user asks to view the image.", { type: "object", properties: { chat_id: { type: "string" }, message_id: { type: "string" }, from_me: { type: "boolean" }, count: { type: "integer" }, save_dir: { type: "string" }, open_after_download: { type: "boolean" } } }],
+  ["whatsapp_generate_image", "Generate a NEW AI image using Meta AI on WhatsApp, save it locally (to ~/Pictures/MEERA_Images), and optionally send/forward it to another WhatsApp chat_id or contact name. Only call ONCE per distinct image (do NOT use to re-download already generated images — use whatsapp_download_media instead). Set open_after_download: true ONLY if user asks to open/show the image itself (default false).", required({ prompt: { type: "string" }, send_to_chat_id: { type: "string" }, caption: { type: "string" }, save_dir: { type: "string" }, open_after_download: { type: "boolean" } }, ["prompt"])],
   ["whatsapp_upload_status", "Check real-time progress and status of active or recent WhatsApp file uploads (pass job_id, or omit to list recent uploads).", { type: "object", properties: { job_id: { type: "string" } } }],
   ["whatsapp_send_location", "Send a location pin.", required({ chat_id: { type: "string" }, latitude: { type: "number" }, longitude: { type: "number" }, description: { type: "string" } }, ["chat_id", "latitude", "longitude"])],
   ["whatsapp_mark_chat_read", "Mark a chat as read.", required({ chat_id: { type: "string" } }, ["chat_id"])],
@@ -221,7 +228,7 @@ const emitUploadEvent = (job) => {
       ...(job.error ? { error: job.error } : {})
     };
     process.stderr.write(`__MEERA_WA_UPLOAD__:${JSON.stringify(payload)}\n`);
-  } catch {}
+  } catch { }
 };
 
 const formatUploadSnapshot = (job) => ({
@@ -244,6 +251,156 @@ const pruneUploadJobs = () => {
   }
 };
 
+const RICH_SKIP_KEYS = new Set([
+  "id", "_serialized", "$1", "from", "to", "author", "remote", "participant",
+  "type", "subtype", "messageType", "botTargetId", "botMessageSecret", "invocationId",
+  "url", "imageUrl", "thumbnail", "thumbnailUrl", "directPath", "mediaKey",
+  "filehash", "encFilehash", "mimetype", "ts", "t", "ack", "senderKeyHash",
+  "pluginType", "pluginProvider", "faviconUrl", "domain", "role", "status"
+]);
+
+function collectReadableRichStrings(node, out, seenNodes, depth = 0) {
+  if (node == null || depth > 8 || out.length >= 40) return;
+  if (typeof node === "string") {
+    const s = node.replace(/\s+/g, " ").trim();
+    if (
+      s.length >= 2 &&
+      !/@(?:c\.us|g\.us|lid|broadcast)\b/i.test(s) &&
+      !/^https?:\/\/\S+$/i.test(s) &&
+      !/^[A-Za-z0-9+/=_-]{28,}$/.test(s)
+    ) {
+      if (out[out.length - 1] !== s && !out.includes(s)) out.push(s);
+    }
+    return;
+  }
+  if (typeof node !== "object") return;
+  if (seenNodes.has(node)) return;
+  seenNodes.add(node);
+
+  if (Array.isArray(node)) {
+    for (const item of node) collectReadableRichStrings(item, out, seenNodes, depth + 1);
+    return;
+  }
+
+  // Prioritize semantic text keys before recursing nested containers
+  const priorityKeys = ["text", "markdownText", "content", "messageText", "body", "caption", "title", "description", "subtext", "formattedTitle"];
+  for (const pk of priorityKeys) {
+    if (pk in node) collectReadableRichStrings(node[pk], out, seenNodes, depth + 1);
+  }
+  for (const [k, v] of Object.entries(node)) {
+    if (RICH_SKIP_KEYS.has(k) || priorityKeys.includes(k)) continue;
+    if (v && (typeof v === "object" || Array.isArray(v))) {
+      collectReadableRichStrings(v, out, seenNodes, depth + 1);
+    }
+  }
+}
+
+export function extractMessageBodyText(m) {
+  if (!m) return "";
+  const direct = String(
+    m.body ||
+    m._data?.body ||
+    m._data?.caption ||
+    m._data?.pollName ||
+    m._data?.eventName ||
+    m._data?.title ||
+    m._data?.description ||
+    ""
+  ).trim();
+  if (direct) return direct;
+
+  const richRoots = [
+    m._data?.richResponse,
+    m._data?.unifiedResponseData,
+    m._data?.submessages,
+    m._data?.botResponse,
+    m._data?.hydratedFourRowTemplate,
+    m.richResponse
+  ].filter(Boolean);
+
+  if (richRoots.length > 0 || m.type === "rich_response" || m._data?.type === "rich_response") {
+    const out = [];
+    const seen = new Set();
+    for (const r of richRoots) collectReadableRichStrings(r, out, seen, 0);
+    if (out.length === 0 && m._data && typeof m._data === "object") {
+      for (const [k, v] of Object.entries(m._data)) {
+        if (RICH_SKIP_KEYS.has(k)) continue;
+        if (v && typeof v === "object") collectReadableRichStrings(v, out, seen, 1);
+      }
+    }
+    const joined = out.join("\n").trim();
+    if (joined) return joined.slice(0, 2000);
+  }
+  return "";
+}
+
+export async function resolveMessageBodyText(m) {
+  const syncText = extractMessageBodyText(m);
+  if (syncText) return syncText;
+
+  const msgId = m?.id?._serialized;
+  const pupPage = m?.client?.pupPage;
+  if (!msgId || !pupPage || pupPage.isClosed?.() || (m?.type !== "rich_response" && m?._data?.type !== "rich_response")) {
+    return "";
+  }
+
+  try {
+    const extracted = await withTimeout(
+      pupPage.evaluate((idStr) => {
+        const lines = [];
+        const add = (val) => {
+          if (typeof val !== "string") return;
+          const s = val.replace(/\s+/g, " ").trim();
+          if (s.length >= 2 && !/^https?:\/\/\S+$/i.test(s) && !/^[A-Za-z0-9+/=_-]{28,}$/.test(s) && !lines.includes(s)) {
+            lines.push(s);
+          }
+        };
+        try {
+          const storeMsg = window.Store?.Msg?.get(idStr);
+          if (storeMsg) {
+            add(storeMsg.body);
+            add(storeMsg.caption);
+            const rr = storeMsg.richResponse || storeMsg.__x_richResponse || storeMsg.unifiedResponseData;
+            const subs = rr?.submessages || storeMsg.submessages || storeMsg.__x_submessages;
+            const walk = (node, d = 0) => {
+              if (!node || d > 6 || lines.length >= 30) return;
+              if (typeof node === "string") { add(node); return; }
+              if (typeof node !== "object") return;
+              if (Array.isArray(node)) { node.forEach((x) => walk(x, d + 1)); return; }
+              for (const key of ["text", "markdownText", "content", "messageText", "body", "caption", "title", "description"]) {
+                if (typeof node[key] === "string") add(node[key]);
+              }
+              for (const [k, v] of Object.entries(node)) {
+                if (["id", "_serialized", "from", "to", "author", "url", "botMessageSecret"].includes(k)) continue;
+                if (v && typeof v === "object") walk(v, d + 1);
+              }
+            };
+            if (rr) walk(rr, 0);
+            if (subs) walk(subs, 0);
+          }
+        } catch { }
+        if (lines.length === 0) {
+          try {
+            const safeAttr = idStr.replace(/"/g, '\\"');
+            const node = document.querySelector(`[data-id="${safeAttr}"]`);
+            if (node) {
+              const copyNodes = node.querySelectorAll(".selectable-text, [data-testid='selectable-text']");
+              copyNodes.forEach((el) => add(el.innerText || el.textContent || ""));
+              if (lines.length === 0) add(node.innerText || "");
+            }
+          } catch { }
+        }
+        return lines.join("\n").slice(0, 2000);
+      }, msgId),
+      900,
+      "resolveRichMessageText"
+    );
+    return String(extracted || "").trim();
+  } catch {
+    return "";
+  }
+}
+
 const serializeMessage = async (m) => {
   let reactions;
   if (m?.hasReaction && typeof m.getReactions === "function") {
@@ -252,16 +409,17 @@ const serializeMessage = async (m) => {
       if (Array.isArray(rxList) && rxList.length > 0) {
         reactions = rxList.map((r) => r.aggregateEmoji || r.id).filter(Boolean);
       }
-    } catch {}
+    } catch { }
   }
   const tsIso = m.timestamp ? new Date(m.timestamp * 1000).toISOString() : undefined;
   const tsLocal = m.timestamp ? new Date(m.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) : undefined;
+  const resolvedBody = (await resolveMessageBodyText(m)) || (m.hasMedia ? `[${m.type || "media"}]` : "");
   return {
     id: m.id?._serialized || undefined,
     chat_id: m.id?.remote || undefined,
     fromMe: !!m.fromMe,
     author: m.author || undefined,
-    body: m.body || (m.hasMedia ? `[${m.type || "media"}]` : ""),
+    body: resolvedBody,
     type: m.type || "chat",
     ...(m.hasMedia ? { hasMedia: true } : {}),
     ...(reactions && reactions.length > 0 ? { reactions } : {}),
@@ -271,7 +429,7 @@ const serializeMessage = async (m) => {
 };
 
 const isSystemPlaceholderMsg = (m) => ["e2e_notification", "notification_template", "gp2"].includes(String(m?.type || ""));
-const isRealWhatsAppMsg = (m) => !isSystemPlaceholderMsg(m) && m?.type !== "revoked" && (Boolean(String(m?.body || "").trim()) || Boolean(m?.hasMedia));
+const isRealWhatsAppMsg = (m) => !isSystemPlaceholderMsg(m) && m?.type !== "revoked" && (Boolean(extractMessageBodyText(m)) || Boolean(m?.hasMedia));
 
 export const parseFlexibleTimeToEpochSec = (raw, nowMs = Date.now()) => {
   if (raw === undefined || raw === null) return null;
@@ -350,7 +508,7 @@ const loadChatMessagesWithFallback = async (client, rawChatId, { limit = 50, fet
             if (msgs.filter(isRealWhatsAppMsg).length > realCount) break;
           }
         }
-      } catch {}
+      } catch { }
     }
     return msgs;
   };
@@ -369,7 +527,7 @@ const loadChatMessagesWithFallback = async (client, rawChatId, { limit = 50, fet
         const info = Array.isArray(mappings) ? mappings[0] : null;
         if (info?.lid && info.lid !== primaryId) altIds.add(info.lid);
         if (info?.pn && info.pn !== primaryId) altIds.add(info.pn.includes("@") ? info.pn : `${String(info.pn).replace(/\D/g, "")}@c.us`);
-      } catch {}
+      } catch { }
     }
     if (primaryReal.length === 0) {
       try {
@@ -385,7 +543,7 @@ const loadChatMessagesWithFallback = async (client, rawChatId, { limit = 50, fet
           const sameDigits = primaryDigits.length >= 8 && chDigits.length >= 8 && (chDigits.endsWith(primaryDigits.slice(-10)) || primaryDigits.endsWith(chDigits.slice(-10)));
           if (sameName || sameDigits) altIds.add(cid);
         }
-      } catch {}
+      } catch { }
     }
     for (const altId of altIds) {
       try {
@@ -397,7 +555,7 @@ const loadChatMessagesWithFallback = async (client, rawChatId, { limit = 50, fet
             activeChat = altChat;
           }
         }
-      } catch {}
+      } catch { }
     }
   }
 
@@ -430,15 +588,22 @@ const chat = async (client, value) => {
 };
 
 const WA_VOICE_TMP_DIR = path.join(os.tmpdir(), "meera-wa-voice");
+const WA_IMAGES_DEFAULT_DIR = path.join(os.homedir(), "Pictures", "MEERA_Images");
 
-const extFromAudioMime = (mime) => {
+export const extFromMediaMime = (mime) => {
   const base = String(mime || "").split(";")[0].trim().toLowerCase();
+  if (base === "image/jpeg" || base === "image/jpg") return ".jpg";
+  if (base === "image/png") return ".png";
+  if (base === "image/webp") return ".webp";
+  if (base === "image/gif") return ".gif";
   if (base === "audio/ogg" || base === "application/ogg") return ".ogg";
   if (base === "audio/mpeg" || base === "audio/mp3") return ".mp3";
   if (base === "audio/mp4" || base === "audio/aac" || base === "audio/m4a") return ".m4a";
   if (base === "audio/wav" || base === "audio/x-wav" || base === "audio/wave") return ".wav";
-  if (base === "audio/webm") return ".webm";
-  return ".ogg";
+  if (base === "audio/webm" || base === "video/webm") return ".webm";
+  if (base === "video/mp4") return ".mp4";
+  if (base === "application/pdf") return ".pdf";
+  return ".bin";
 };
 
 const pruneVoiceTmpDir = async () => {
@@ -450,10 +615,46 @@ const pruneVoiceTmpDir = async () => {
       try {
         const st = await fs.stat(p);
         if (st.mtimeMs < cutoff) await fs.unlink(p);
-      } catch {}
+      } catch { }
     }
-  } catch {}
+  } catch { }
 };
+
+export const sniffMimeFromBuffer = (buf) => {
+  if (!buf || buf.length < 12) return "";
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return "image/png";
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return "image/jpeg";
+  if (
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) return "image/gif";
+  return "";
+};
+
+export const normalizeExtractedMedia = (media) => {
+  if (!media?.data) return null;
+  const buf = Buffer.from(media.data, "base64");
+  const rawMime = String(media.mimetype || "").split(";")[0].trim().toLowerCase();
+  const isGeneric = !rawMime || rawMime === "application/octet-stream" || rawMime === "binary/octet-stream";
+  const sniffed = sniffMimeFromBuffer(buf);
+  const mimetype = (isGeneric && sniffed) ? sniffed : (media.mimetype || sniffed || "application/octet-stream");
+  return { ...media, mimetype, buf };
+};
+
+export async function saveMediaPayloadToFile(media, { targetDir = WA_IMAGES_DEFAULT_DIR, prefix = "wa_media", pruneTemp = false } = {}) {
+  const norm = normalizeExtractedMedia(media);
+  if (!norm) return null;
+  await fs.mkdir(targetDir, { recursive: true });
+  if (pruneTemp) void pruneVoiceTmpDir();
+  const mimeType = String(norm.mimetype || "application/octet-stream");
+  const ext = extFromMediaMime(mimeType) === ".bin" && /^audio\//i.test(mimeType) ? ".ogg" : extFromMediaMime(mimeType);
+  const filePath = path.join(targetDir, `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
+  await fs.writeFile(filePath, norm.buf);
+  return { filePath, mimeType };
+}
 
 export async function saveWhatsAppMediaToTemp(msg, prefix = "wa_voice") {
   if (!msg?.hasMedia || typeof msg.downloadMedia !== "function") return null;
@@ -463,14 +664,501 @@ export async function saveWhatsAppMediaToTemp(msg, prefix = "wa_voice") {
     media = await withTimeout(msg.downloadMedia(), 15000, "downloadMediaRetry").catch(() => null);
   }
   if (!media?.data) return null;
-  await fs.mkdir(WA_VOICE_TMP_DIR, { recursive: true });
-  void pruneVoiceTmpDir();
-  const mimeType = String(media.mimetype || "audio/ogg; codecs=opus");
-  const ext = extFromAudioMime(mimeType);
-  const filePath = path.join(WA_VOICE_TMP_DIR, `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
-  await fs.writeFile(filePath, Buffer.from(media.data, "base64"));
-  return { filePath, mimeType };
+  return await saveMediaPayloadToFile(media, {
+    targetDir: WA_VOICE_TMP_DIR,
+    prefix,
+    pruneTemp: true
+  });
 }
+
+export async function ensureChatOpenInPupPage(client, chatId, chatTitleHint = "Meta AI") {
+  const pupPage = client?.pupPage;
+  if (!pupPage || pupPage.isClosed?.() || !chatId) return false;
+  try {
+    let opened = false;
+    if (typeof client?.interface?.openChatWindow === "function") {
+      opened = await withTimeout(
+        client.interface.openChatWindow(chatId).then(() => true).catch(() => false),
+        4000,
+        "interfaceOpenChatWindow"
+      ).catch(() => false);
+    }
+    const checkOrOpen = await withTimeout(
+      pupPage.evaluate(async (cid, titleHint) => {
+        try {
+          if (document.querySelector("#main")) {
+            const hdr = document.querySelector("#main header")?.innerText || "";
+            if (!titleHint || hdr.toLowerCase().includes(titleHint.toLowerCase())) return { ok: true, method: "already_open" };
+          }
+          const cols = window.require?.("WAWebCollections");
+          const cmd = window.require?.("WAWebCmd")?.Cmd;
+          let chatObj = cols?.Chat?.get?.(cid) || (typeof cols?.Chat?.find === "function" ? await cols.Chat.find(cid).catch(() => null) : null);
+          if (!chatObj && typeof window?.WWebJS?.getChat === "function") {
+            chatObj = await window.WWebJS.getChat(cid, { getAsModel: false }).catch(() => null);
+          }
+          if (chatObj && cmd) {
+            for (const fn of ["openChatBottom", "openChatFromUnread", "openChatAt"]) {
+              if (typeof cmd[fn] === "function") {
+                try {
+                  if (fn === "openChatFromUnread") await cmd[fn](chatObj);
+                  else await cmd[fn]({ chat: chatObj });
+                  if (document.querySelector("#main")) return { ok: true, method: `Cmd.${fn}` };
+                } catch { }
+              }
+            }
+          }
+          // DOM sidebar fallback: click the matching chat title row in WhatsApp Web sidebar
+          const want = String(titleHint || "").trim().toLowerCase();
+          if (want) {
+            const spans = Array.from(document.querySelectorAll('#pane-side span[title], span[dir="auto"][title]'));
+            const matchSpan = spans.find((sp) => String(sp.getAttribute("title") || "").trim().toLowerCase().includes(want));
+            if (matchSpan) {
+              const row = matchSpan.closest('[role="listitem"], [role="row"], [data-testid="cell-frame-container"]') || matchSpan;
+              row.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+              row.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+              row.click();
+              return { ok: true, method: "dom_sidebar_click" };
+            }
+          }
+          return { ok: Boolean(document.querySelector("#main")), method: "none", hasCmd: Boolean(cmd), hasChatObj: Boolean(chatObj) };
+        } catch (e) {
+          return { ok: false, method: "error", err: String(e?.message || e) };
+        }
+      }, chatId, chatTitleHint),
+      5000,
+      "openChatInPupPage"
+    ).catch(() => ({ ok: false }));
+
+    opened = Boolean(opened || checkOrOpen?.ok);
+    if (opened) {
+      await new Promise((r) => setTimeout(r, 1400));
+    }
+    return { opened, method: checkOrOpen?.method || (opened ? "interface" : "none"), info: checkOrOpen };
+  } catch {
+    return { opened: false, method: "exception" };
+  }
+}
+
+/**
+ * Extracts image/media bytes from a WhatsApp message (standard downloadMedia first,
+ * then Store.Msg / submessages resolveMediaBlob, then opening chat + DOM <img> / screenshot fallback).
+ */
+export async function extractMessageImageMedia(client, msg, chatIdHint = "", diagOut = null, opts = {}) {
+  const strictTargetOnly = Boolean(opts?.strictTargetOnly);
+  if (!msg) return null;
+  if (diagOut) {
+    diagOut.msgId = msg?.id?._serialized || "";
+    diagOut.type = msg?.type || "unknown";
+    diagOut.hasMedia = Boolean(msg?.hasMedia);
+  }
+  if (msg.hasMedia && typeof msg.downloadMedia === "function") {
+    let media = await withTimeout(msg.downloadMedia(), 15000, "downloadImageMedia").catch(() => null);
+    if (!media?.data && msg.id?._serialized && typeof client?.getMessageById === "function") {
+      const refreshed = await withTimeout(client.getMessageById(msg.id._serialized), 4000, "refreshImageMsg").catch(() => null);
+      if (refreshed?.hasMedia && typeof refreshed.downloadMedia === "function") {
+        media = await withTimeout(refreshed.downloadMedia(), 15000, "downloadImageMediaRetry").catch(() => null);
+      }
+    }
+    if (media?.data) {
+      return { data: media.data, mimetype: String(media.mimetype || "image/jpeg"), source: "downloadMedia" };
+    }
+  }
+  const msgId = msg?.id?._serialized;
+  const rawShortId = msg?.id?.id || (msgId ? String(msgId).split("_").pop() : "");
+  const effectiveChatId = chatIdHint || msg?.id?.remote || msg?.from || "";
+  const pupPage = client?.pupPage;
+  if (!msgId || !pupPage || pupPage.isClosed?.()) return null;
+
+  // Path 2: Inspect Store.Msg directly (submessages / mediaData / resolveMediaBlob even when msg.hasMedia=false)
+  let storeDirectUrl = "";
+  let candidateIds = [msgId];
+  try {
+    const storeRes = await withTimeout(
+      pupPage.evaluate(async (idStr, strictMode) => {
+        const subIds = [];
+        const urls = [];
+        let storeFound = false;
+        let msgKeys = [];
+        let richSample = null;
+        try {
+          const cols = window.require?.("WAWebCollections");
+          const msgModel = cols?.Msg?.get(idStr) || (await cols?.Msg?.getMessagesById?.([idStr]).catch(() => null))?.messages?.[0];
+          if (msgModel) {
+            storeFound = true;
+            msgKeys = Object.keys(msgModel).slice(0, 40);
+            const seenObjs = new Set();
+            const encCandidates = [];
+            const walk = (node, depth = 0) => {
+              if (!node || depth > 8) return;
+              if (typeof node === "string") {
+                if (/^(?:blob:|data:image\/|https?:\/\/)/i.test(node) && !urls.includes(node)) urls.push(node);
+                return;
+              }
+              if (typeof node !== "object" || seenObjs.has(node)) return;
+              seenObjs.add(node);
+              if (typeof node.getModelsArray === "function") {
+                for (const item of node.getModelsArray()) walk(item, depth + 1);
+                return;
+              }
+              if (Array.isArray(node.models)) {
+                for (const item of node.models) walk(item, depth + 1);
+              }
+              if (Array.isArray(node._models)) {
+                for (const item of node._models) walk(item, depth + 1);
+              }
+              if (Array.isArray(node)) {
+                for (const item of node) walk(item, depth + 1);
+                return;
+              }
+              if (node?.directPath || node?.mediaKey) {
+                encCandidates.push({
+                  keys: Object.keys(node).slice(0, 20),
+                  mimetype: node.mimetype || node.mimeType,
+                  directPath: node.directPath ? String(node.directPath).slice(0, 80) : undefined
+                });
+              }
+              if (node?.id?._serialized && !subIds.includes(node.id._serialized)) {
+                subIds.push(node.id._serialized);
+              }
+              if (typeof node?.serialized === "string" && node.serialized.includes("@") && !subIds.includes(node.serialized)) {
+                subIds.push(node.serialized);
+              }
+              for (const k of ["url", "imageUrl", "mediaUrl", "src", "href", "thumbnailUrl", "previewUrl", "highResUrl", "staticUrl"]) {
+                const v = node[k];
+                if (typeof v === "string" && /^(?:blob:|data:image\/|https?:\/\/)/i.test(v) && !urls.includes(v)) {
+                  urls.push(v);
+                }
+              }
+              for (const k of [
+                ...Object.keys(node),
+                ...Object.getOwnPropertyNames(Object.getPrototypeOf(node) || {}).filter((pk) => pk !== "constructor" && typeof node[pk] !== "function")
+              ]) {
+                if (["chat", "senderObj", "quotedMsg", "botMessageSecret", "__proto__"].includes(k)) continue;
+                try {
+                  const v = node[k];
+                  if (v && (typeof v === "object" || typeof v === "string")) walk(v, depth + 1);
+                } catch { }
+              }
+            };
+            walk(msgModel.submessages, 0);
+            walk(msgModel.__x_submessages, 0);
+            walk(msgModel.richResponse, 0);
+            walk(msgModel.__x_richResponse, 0);
+            walk(msgModel.unifiedResponseData, 0);
+            walk(msgModel.botResponse, 0);
+
+            const rrRaw = msgModel.richResponse || msgModel.__x_richResponse || msgModel.unifiedResponseData;
+            const rawFrags = rrRaw?.fragments
+              ? (typeof rrRaw.fragments.getModelsArray === "function" ? rrRaw.fragments.getModelsArray() : (Array.isArray(rrRaw.fragments) ? rrRaw.fragments : rrRaw.fragments?.models || rrRaw.fragments?._models || []))
+              : [];
+            const fragsDump = (Array.isArray(rawFrags) ? rawFrags : []).slice(0, 5).map((fg) => {
+              const protoKeys = fg && typeof fg === "object"
+                ? Object.getOwnPropertyNames(Object.getPrototypeOf(fg) || {}).filter((k) => k !== "constructor" && typeof fg[k] !== "function")
+                : [];
+              const ownKeys = fg && typeof fg === "object" ? Object.keys(fg) : [];
+              const allKeys = Array.from(new Set([...ownKeys, ...protoKeys])).slice(0, 20);
+              let serialized = null;
+              try { if (typeof fg?.serialize === "function") serialized = fg.serialize(); } catch { }
+              try { if (!serialized && typeof fg?.toJSON === "function") serialized = fg.toJSON(); } catch { }
+              const previewObj = serialized && typeof serialized === "object" ? serialized : {};
+              return { keys: allKeys, type: fg?.type || previewObj?.type, sample: JSON.stringify(previewObj).slice(0, 220) };
+            });
+            richSample = {
+              richKeys: rrRaw && typeof rrRaw === "object" ? Object.keys(rrRaw).slice(0, 15) : [],
+              fragsCount: Array.isArray(rawFrags) ? rawFrags.length : 0,
+              fragsDump,
+              encCount: encCandidates.length,
+              encSample: encCandidates.slice(0, 2),
+              hasMediaData: Boolean(msgModel.mediaData),
+              mediaKeys: msgModel.mediaData && typeof msgModel.mediaData === "object" ? Object.keys(msgModel.mediaData).slice(0, 12) : []
+            };
+
+            const remoteKey = msgModel?.id?.remote?._serialized || "";
+            const baseTs = Number(msgModel?.t || 0);
+            const nearbyIds = [];
+            if (!strictMode && remoteKey && baseTs && typeof cols?.Msg?.getModelsArray === "function") {
+              for (const m2 of cols.Msg.getModelsArray()) {
+                if ((m2?.id?.remote?._serialized || "") === remoteKey && Math.abs(Number(m2?.t || 0) - baseTs) <= 25 && m2?.mediaData) {
+                  if (m2?.id?._serialized && !nearbyIds.includes(m2.id._serialized)) nearbyIds.push(m2.id._serialized);
+                }
+              }
+            }
+
+            if (typeof window.WWebJS?.resolveMediaBlob === "function" && typeof window.WWebJS?.arrayBufferToBase64Async === "function") {
+              for (const tryId of [idStr, ...subIds, ...nearbyIds]) {
+                const subM = cols?.Msg?.get(tryId);
+                if (subM?.mediaData) {
+                  const resolved = await window.WWebJS.resolveMediaBlob(tryId).catch(() => null);
+                  if (resolved?.blob) {
+                    const b64 = await window.WWebJS.arrayBufferToBase64Async(await resolved.blob.arrayBuffer());
+                    if (b64) {
+                      return { mimetype: resolved.mimetype || "image/jpeg", data: b64, source: "store_submsg_blob", subIds, urls, storeFound };
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch { }
+        return { subIds, urls, storeFound, msgKeys, richSample };
+      }, msgId, strictTargetOnly),
+      8000,
+      "extractStoreSubmsgMedia"
+    ).catch(() => null);
+    if (diagOut && storeRes) {
+      diagOut.storeFound = Boolean(storeRes.storeFound);
+      diagOut.subIdsCount = Array.isArray(storeRes.subIds) ? storeRes.subIds.length : 0;
+      diagOut.urlsCount = Array.isArray(storeRes.urls) ? storeRes.urls.length : 0;
+      diagOut.richSample = storeRes.richSample || undefined;
+    }
+    if (storeRes?.data) return storeRes;
+    if (Array.isArray(storeRes?.subIds) && storeRes.subIds.length > 0) {
+      candidateIds = Array.from(new Set([msgId, ...storeRes.subIds]));
+    }
+    if (Array.isArray(storeRes?.urls) && storeRes.urls.length > 0) {
+      storeDirectUrl = storeRes.urls.find((u) => /mmg\.whatsapp|scontent|cdninstagram|fbcdn|data:image/i.test(u)) || storeRes.urls[0];
+    }
+  } catch { }
+
+  // Path 3: Ensure chat is actually open in WhatsApp Web DOM so lazy/rich_response <img> bubbles render
+  const titleHint = effectiveChatId === META_AI_DEFAULT_CHAT_ID ? "Meta AI" : "";
+  const openRes = effectiveChatId ? await ensureChatOpenInPupPage(client, effectiveChatId, titleHint) : { opened: false, method: "no_chat" };
+  if (diagOut) {
+    diagOut.openOk = Boolean(openRes?.opened);
+    diagOut.openMethod = openRes?.method || "";
+    diagOut.openInfo = openRes?.info || undefined;
+  }
+
+  try {
+    const domRes = await withTimeout(
+      pupPage.evaluate(async (idList, shortId, strictMode) => {
+        const waitForImgReady = (im) => new Promise((resolve) => {
+          if (im.complete && im.naturalWidth > 0) { resolve(true); return; }
+          let settled = false;
+          const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            im.removeEventListener("load", onLoad);
+            resolve(ok);
+          };
+          const onLoad = () => finish(true);
+          im.addEventListener("load", onLoad);
+          setTimeout(() => finish(im.complete && im.naturalWidth > 0), 2500);
+        });
+
+        const findRoot = () => {
+          let found = null;
+          for (const idStr of idList) {
+            const safeAttr = String(idStr).replace(/"/g, '\\"');
+            found = document.querySelector(`[data-id="${safeAttr}"]`);
+            if (found) break;
+          }
+          if (!found && shortId) {
+            const safeShort = String(shortId).replace(/"/g, '\\"');
+            found = document.querySelector(`[data-id*="${safeShort}"]`);
+          }
+          return found;
+        };
+
+        let root = findRoot();
+        if (!root) {
+          const msgScroller = document.querySelector('#main [data-testid="conversation-panel-messages"], #main .copyable-area');
+          if (msgScroller && typeof msgScroller.scrollTop === "number") {
+            msgScroller.scrollTop = msgScroller.scrollHeight;
+            await new Promise((r) => setTimeout(r, 250));
+            root = findRoot();
+          }
+        }
+        if (root && typeof root.scrollIntoView === "function") {
+          root.scrollIntoView({ block: "center" });
+        }
+
+        const collectImgs = (scope) => Array.from((scope || document).querySelectorAll("img"));
+        let candidateImgs = root ? collectImgs(root) : [];
+        if (candidateImgs.length === 0 && !strictMode) {
+          const mainPane = document.querySelector("#main");
+          if (mainPane) {
+            const incomingMsgs = Array.from(mainPane.querySelectorAll('[data-id^="false_"]'));
+            const tail = incomingMsgs.slice(-6).reverse();
+            for (const node of tail) {
+              const found = collectImgs(node);
+              if (found.some((im) => !/pps\.whatsapp\.net/i.test(im.src || "") && (im.naturalWidth >= 80 || !im.complete))) {
+                candidateImgs = found;
+                root = node;
+                break;
+              }
+            }
+            if (candidateImgs.length === 0) {
+              candidateImgs = collectImgs(mainPane);
+            }
+          }
+        }
+        for (const im of candidateImgs) {
+          await waitForImgReady(im);
+        }
+        const imgs = candidateImgs
+          .filter((im) => {
+            const src = im.currentSrc || im.src || "";
+            if (/^data:image\/gif;base64,R0lGOD/i.test(src) || /pps\.whatsapp\.net/i.test(src)) return false;
+            const rect = im.getBoundingClientRect?.() || { width: 0, height: 0 };
+            return (im.naturalWidth >= 80 && im.naturalHeight >= 80) || (rect.width >= 96 && rect.height >= 96);
+          })
+          .sort((a, b) => (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight));
+
+        if (imgs.length === 0 && root) {
+          const bgEl = Array.from(root.querySelectorAll("*")).find((el) => {
+            const bg = getComputedStyle(el).backgroundImage || "";
+            return /url\(["']?(?:blob:|data:image\/|https?:\/\/)/i.test(bg);
+          });
+          if (bgEl) {
+            const bg = getComputedStyle(bgEl).backgroundImage || "";
+            const m = /url\(["']?([^"')]+)["']?\)/i.exec(bg);
+            if (m?.[1]) {
+              bgEl.setAttribute("data-meera-extract-img", "1");
+              return { needsScreenshot: true, directUrl: m[1], mimetype: "image/png", domImgsCount: 0, rootFound: true };
+            }
+          }
+        }
+
+        const targetImg = imgs[0];
+        if (!targetImg) {
+          if (root) {
+            const cvs = Array.from(root.querySelectorAll("canvas"))
+              .filter((c) => c.width >= 80 && c.height >= 80)
+              .sort((a, b) => (b.width * b.height) - (a.width * a.height))[0];
+            if (cvs) {
+              try {
+                const pngUrl = cvs.toDataURL("image/png");
+                const match = /^data:([^;]+);base64,(.+)$/.exec(pngUrl);
+                if (match) return { mimetype: "image/png", data: match[2], source: "dom_canvas_element" };
+              } catch { }
+            }
+          }
+          const mainPane = document.querySelector("#main");
+          const activeHeader = document.querySelector("#main header")?.innerText?.replace(/\s+/g, " ")?.slice(0, 40) || "";
+          const mainImgMeta = mainPane
+            ? Array.from(mainPane.querySelectorAll("img")).slice(-6).map((im) => ({
+              w: im.naturalWidth,
+              h: im.naturalHeight,
+              src: String(im.currentSrc || im.src || "").slice(0, 50)
+            }))
+            : [];
+          const tailDataIds = mainPane
+            ? Array.from(mainPane.querySelectorAll("[data-id]")).slice(-4).map((n) => n.getAttribute("data-id"))
+            : [];
+          return {
+            domImgsCount: candidateImgs.length,
+            rootFound: Boolean(root),
+            mainExists: Boolean(mainPane),
+            activeHeader,
+            mainImgMeta,
+            tailDataIds
+          };
+        }
+
+        targetImg.setAttribute("data-meera-extract-img", "1");
+        const src = targetImg.currentSrc || targetImg.src || "";
+        if (!src) return { needsScreenshot: true, mimetype: "image/png", domImgsCount: imgs.length, rootFound: Boolean(root) };
+        if (src.startsWith("data:image/")) {
+          const match = /^data:([^;]+);base64,(.+)$/.exec(src);
+          if (match) return { mimetype: match[1], data: match[2], source: "dom_data_url" };
+        }
+        // Prefer crisp native-resolution PNG via canvas first when possible (works universally on Windows Photos & WhatsApp photo sends)
+        try {
+          if (targetImg.naturalWidth >= 80 && targetImg.naturalHeight >= 80) {
+            const canvas = document.createElement("canvas");
+            canvas.width = targetImg.naturalWidth;
+            canvas.height = targetImg.naturalHeight;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(targetImg, 0, 0);
+              const pngUrl = canvas.toDataURL("image/png");
+              const match = /^data:([^;]+);base64,(.+)$/.exec(pngUrl);
+              if (match) return { mimetype: "image/png", data: match[2], source: "dom_canvas" };
+            }
+          }
+        } catch { }
+        try {
+          const resp = await fetch(src);
+          const blob = await resp.blob();
+          const dataUrl = await new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ""));
+            reader.onerror = () => reject(new Error("read failed"));
+            reader.readAsDataURL(blob);
+          });
+          const match = /^data:([^;]+);base64,(.+)$/.exec(dataUrl);
+          if (match) return { mimetype: match[1] || "image/png", data: match[2], source: "dom_fetch" };
+        } catch { }
+        return { needsScreenshot: true, directUrl: src, mimetype: "image/png", domImgsCount: imgs.length, rootFound: Boolean(root) };
+      }, candidateIds, rawShortId, strictTargetOnly),
+      9000,
+      "extractDomImageMedia"
+    ).catch(() => null);
+
+    if (diagOut && domRes && !domRes.data) {
+      diagOut.rootFound = domRes.rootFound;
+      diagOut.mainExists = domRes.mainExists;
+      diagOut.domImgsCount = domRes.domImgsCount;
+      diagOut.activeHeader = domRes.activeHeader;
+      diagOut.mainImgMeta = domRes.mainImgMeta;
+      diagOut.tailDataIds = domRes.tailDataIds;
+      diagOut.needsScreenshot = Boolean(domRes.needsScreenshot);
+    }
+
+    if (domRes?.data) {
+      const norm = normalizeExtractedMedia(domRes);
+      return norm ? { mimetype: norm.mimetype, data: norm.data, source: norm.source } : domRes;
+    }
+    if (domRes?.needsScreenshot && typeof pupPage.$ === "function") {
+      try {
+        const handle = await pupPage.$('[data-meera-extract-img="1"]');
+        if (handle) {
+          await handle.evaluate((el) => el.scrollIntoView({ block: "center" })).catch(() => { });
+          const b64 = await handle.screenshot({ encoding: "base64", type: "png" });
+          await handle.evaluate((el) => el.removeAttribute("data-meera-extract-img")).catch(() => { });
+          await handle.dispose().catch(() => { });
+          if (b64) return { mimetype: "image/png", data: b64, source: "dom_screenshot" };
+        }
+      } catch { }
+    }
+    const fallbackUrl = domRes?.directUrl || storeDirectUrl;
+    if (fallbackUrl && /^https?:\/\//i.test(fallbackUrl)) {
+      try {
+        const resp = await withTimeout(fetch(fallbackUrl), 10000, "nodeFetchDirectUrl");
+        if (resp.ok) {
+          const ct = resp.headers.get("content-type") || "image/jpeg";
+          if (/^image\//i.test(ct)) {
+            const arr = Buffer.from(await resp.arrayBuffer());
+            if (arr.length > 1024) {
+              return { mimetype: ct.split(";")[0], data: arr.toString("base64"), source: "node_url_fetch" };
+            }
+          }
+        }
+      } catch { }
+    }
+  } catch { }
+  return null;
+}
+
+const META_AI_DEFAULT_CHAT_ID = "13135550002@c.us";
+let metaAiQueueTail = Promise.resolve();
+const inFlightMetaAiByPrompt = new Map();
+const claimedMetaAiMessageIds = new Set();
+
+export const normalizeImaginePrompt = (rawPrompt) => {
+  const clean = String(rawPrompt || "").trim();
+  if (!clean) return "";
+  if (/^(?:\/imagine\b|imagine\b)/i.test(clean)) return clean;
+  return `Imagine ${clean}`;
+};
+
+export const isMetaAiRefusalText = (txt) => {
+  const clean = String(txt || "").trim();
+  if (!clean) return false;
+  if (/(?:creating|generating|working on|hang on|wait a moment|hold on|just a sec)/i.test(clean)) return false;
+  return /(?:i can'?t generate|cannot generate|unable to create|unable to generate|can'?t create images|against (?:my|our) guidelines|violates? (?:policy|guidelines)|not able to generate|main yeh image nahi bana)/i.test(clean);
+};
 
 const convertAudioToOpusOgg = async (inputPath, outputOggPath) => {
   const bin = (ffmpegBinary && fsSync.existsSync(ffmpegBinary)) ? ffmpegBinary : "ffmpeg";
@@ -488,10 +1176,11 @@ const convertAudioToOpusOgg = async (inputPath, outputOggPath) => {
 };
 
 export async function executeWhatsAppTool(name, args = {}, client, state, hooks = {}) {
+  const statusBaseDir = process.env.MEERA_WHATSAPP_DIR || appDir;
   try {
-    const status = JSON.parse(fsSync.readFileSync(path.join(appDir, ".mcp-status.json"), "utf8"));
+    const status = JSON.parse(fsSync.readFileSync(path.join(statusBaseDir, ".mcp-status.json"), "utf8"));
     if (status.state) state = status.state;
-  } catch {}
+  } catch { }
   if (name === "whatsapp_status" || name === "whatsapp_link_status") {
     if (state === "ready" && client?.pupPage?.isClosed?.()) {
       void hooks?.triggerRecover?.("pupPage already closed");
@@ -500,8 +1189,11 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     return text({ state, ready: state === "ready", qr_required: state === "qr_required" });
   }
   if (name === "whatsapp_delink") {
-    try { await Promise.race([client?.destroy(), new Promise((resolve) => setTimeout(resolve, 5000))]); } catch {}
-    try { await fs.rm(path.join(appDir, ".wwebjs_auth"), { recursive: true, force: true }); } catch {}
+    try { hooks?.stopActivePolls?.(); } catch { }
+    try { await Promise.race([client?.logout(), new Promise((resolve) => setTimeout(resolve, 4000))]); } catch { }
+    try { await Promise.race([client?.destroy(), new Promise((resolve) => setTimeout(resolve, 4000))]); } catch { }
+    try { await fs.rm(path.join(statusBaseDir, "session"), { recursive: true, force: true }); } catch { }
+    try { await fs.rm(path.join(appDir, ".wwebjs_auth"), { recursive: true, force: true }); } catch { }
     return text("WhatsApp was delinked. Start the server to create a new QR code.");
   }
   if (state !== "ready") return text(`WhatsApp is not ready. Current state: ${state}`);
@@ -511,14 +1203,17 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
   }
   if (name === "whatsapp_list_chats") {
     const chats = await withTimeout(client.getChats(), 8000, "getChats");
-    return text(chats.slice(0, 100).map((c) => ({
-      id: c.id._serialized,
-      name: c.name,
-      is_group: c.isGroup,
-      unread: c.unreadCount,
-      ...(c.lastMessage?.body ? { last_message: String(c.lastMessage.body).slice(0, 80) } : {}),
-      ...(c.lastMessage?.timestamp ? { last_timestamp_local: new Date(c.lastMessage.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) } : {})
-    })));
+    return text(chats.slice(0, 100).map((c) => {
+      const preview = extractMessageBodyText(c.lastMessage);
+      return {
+        id: c.id._serialized,
+        name: c.name,
+        is_group: c.isGroup,
+        unread: c.unreadCount,
+        ...(preview ? { last_message: preview.slice(0, 80) } : {}),
+        ...(c.lastMessage?.timestamp ? { last_timestamp_local: new Date(c.lastMessage.timestamp * 1000).toLocaleString("en-IN", { hour12: true }) } : {})
+      };
+    }));
   }
   if (name === "whatsapp_get_chat_messages") {
     const fetchAll = Boolean(args.fetch_all) || (typeof args.limit === "number" && args.limit <= 0);
@@ -617,7 +1312,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
         const info = Array.isArray(mappings) ? mappings[0] : null;
         if (info?.pn) pushId(info.pn.includes("@") ? info.pn : `${String(info.pn).replace(/\D/g, "")}@c.us`);
         if (info?.lid) pushId(info.lid.includes("@") ? info.lid : `${String(info.lid).replace(/\D/g, "")}@lid`);
-      } catch {}
+      } catch { }
     }
     return out;
   };
@@ -632,7 +1327,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
         if (altId === primaryId) continue;
         try {
           return await withTimeout(client.sendMessage(altId, payload, sendOptions), timeoutMs, `${label}(${altId})`);
-        } catch {}
+        } catch { }
       }
       throw err;
     }
@@ -649,7 +1344,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
         if (direct && (direct.type === "ptt" || direct.type === "audio" || /^audio\//i.test(String(direct?.mimetype || direct?._data?.mimetype || "")))) {
           targetMsg = direct;
         }
-      } catch {}
+      } catch { }
     }
     if (!targetMsg) {
       const { msgs } = await loadChatMessagesWithFallback(client, args.chat_id, { limit: args.message_id ? 60 : 20, fetchAll: false });
@@ -720,7 +1415,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
         bytes: oggBuf.length
       }));
     } finally {
-      await fs.unlink(tempOggPath).catch(() => {});
+      await fs.unlink(tempOggPath).catch(() => { });
     }
   }
   if (name === "whatsapp_upload_status") {
@@ -805,8 +1500,10 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
           job.status = "uploading";
           job.stage = "sending_to_whatsapp";
           emitUploadEvent(job);
-          await withTimeout(
-            client.sendMessage(targetId, media, { caption: String(args.caption || "") }),
+          await sendWithLidFallback(
+            targetId,
+            media,
+            { caption: String(args.caption || "") },
             600000,
             "whatsapp_send_file"
           );
@@ -949,14 +1646,14 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     const unreadIds = new Set(unreadChats.map((c) => c?.id?._serialized));
     const readUnrepliedChats = includeReadUnreplied
       ? chats.filter((c) => {
-          const cid = c?.id?._serialized;
-          if (!cid || cid === "status@broadcast" || unreadIds.has(cid)) return false;
-          if ((c.unreadCount || 0) > 0) return false;
-          const lm = c.lastMessage;
-          if (!lm || lm.fromMe || isSystemPlaceholderMsg(lm)) return false;
-          if ((lm.timestamp || 0) < cutoffEpoch) return false;
-          return true;
-        }).slice(0, 8)
+        const cid = c?.id?._serialized;
+        if (!cid || cid === "status@broadcast" || unreadIds.has(cid)) return false;
+        if ((c.unreadCount || 0) > 0) return false;
+        const lm = c.lastMessage;
+        if (!lm || lm.fromMe || isSystemPlaceholderMsg(lm)) return false;
+        if ((lm.timestamp || 0) < cutoffEpoch) return false;
+        return true;
+      }).slice(0, 8)
       : [];
     const targetChats = [...unreadChats, ...readUnrepliedChats].slice(0, 12);
     const enriched = await Promise.all(targetChats.map(async (c) => {
@@ -986,7 +1683,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     for (const p of (args.participants || [])) {
       let target = p;
       try {
-        target = await resolveTargetChatId(client, p);
+        target = await resolveTargetChatId(p);
       } catch {
         target = id(p);
       }
@@ -995,13 +1692,13 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
           const info = await client.getContactLidAndPhone([target]);
           const pn = info?.[0]?.pn;
           if (pn) target = pn.includes("@") ? pn : `${pn.replace(/\D/g, "")}@c.us`;
-        } catch {}
+        } catch { }
       }
       if (target.endsWith("@c.us") && typeof client.getNumberId === "function") {
         try {
           const numId = await client.getNumberId(target.replace(/@c\.us$/, ""));
           if (numId?._serialized) target = numId._serialized;
-        } catch {}
+        } catch { }
       }
       participantIds.push(target);
     }
@@ -1051,7 +1748,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
                 name: altChat?.name || chatName
               }));
             }
-          } catch {}
+          } catch { }
         }
         // Fallback 2: clear individual messages locally when WhatsApp Web sendClear lacks LID mapping
         const { msgs } = await loadChatMessagesWithFallback(client, chatId, { limit: 400, fetchAll: true });
@@ -1094,14 +1791,14 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
               "clearChatFallbackBatchDelete"
             );
             clearedCount = Number(batch) || 0;
-          } catch {}
+          } catch { }
         }
         if (clearedCount === 0 && targets.length > 0) {
           for (const m of targets) {
             try {
               await withTimeout(m.delete(false), 6000, "clearChatFallbackItemDelete");
               clearedCount++;
-            } catch {}
+            } catch { }
           }
         }
         return text(JSON.stringify({
@@ -1136,7 +1833,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
             deletedAlt = true;
             break;
           }
-        } catch {}
+        } catch { }
       }
       if (!deletedAlt) throw delErr;
     }
@@ -1184,10 +1881,12 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
       const exact = pool.find((m) => m.id?._serialized === sid || m.id?.id === sid || (m.id?.id && sid.endsWith(m.id.id)))
         || msgs.find((m) => m.id?._serialized === sid || m.id?.id === sid);
       if (exact) return exact;
-      const parsedTs = Date.parse(sid);
-      if (Number.isFinite(parsedTs)) {
-        const targetSec = Math.floor(parsedTs / 1000);
-        return pool.find((m) => Math.abs((m.timestamp || 0) - targetSec) <= 2) || null;
+      if (!/^\d{1,5}$/.test(sid.trim())) {
+        const parsedTs = Date.parse(sid);
+        if (Number.isFinite(parsedTs)) {
+          const targetSec = Math.floor(parsedTs / 1000);
+          return pool.find((m) => Math.abs((m.timestamp || 0) - targetSec) <= 2) || null;
+        }
       }
       return null;
     };
@@ -1414,7 +2113,7 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
       }
     }
 
-    if (!targetMsg && (!args.message_id || Date.parse(args.message_id))) {
+    if (!targetMsg && !args.message_id && !args.target_text) {
       if (name === "whatsapp_react_message") {
         if (args.from_me === true) {
           targetMsg = [...pool].reverse().find((m) => m.fromMe) || pool[pool.length - 1];
@@ -1481,6 +2180,257 @@ export async function executeWhatsAppTool(name, args = {}, client, state, hooks 
     const c = await chat(client, args.group_id);
     await c.setDescription(args.description);
     return text("Group description updated.");
+  }
+  if (name === "whatsapp_download_media") {
+    const rawDownloadChat = String(args.chat_id || "").trim();
+    const resolvedDownloadChat = (!rawDownloadChat || /^meta\s*ai$/i.test(rawDownloadChat))
+      ? META_AI_DEFAULT_CHAT_ID
+      : rawDownloadChat;
+    const desiredCount = Math.min(Math.max(Number(args.count) || 1, 1), 5);
+    const { msgs } = await loadChatMessagesWithFallback(client, resolvedDownloadChat, { limit: args.message_id ? 60 : Math.max(25, desiredCount * 8), fetchAll: false });
+    const targetId = String(args.message_id || "").trim();
+    const pool = [...msgs].filter((m) => m && !isSystemPlaceholderMsg(m) && m.type !== "revoked");
+    let targetMsg = targetId
+      ? pool.find((m) => m.id?._serialized === targetId || m.id?.id === targetId || (m.id?.id && targetId.endsWith(m.id.id)))
+      : null;
+
+    const candidates = [];
+    if (targetMsg) candidates.push(targetMsg);
+    const nearbyMedia = [...pool]
+      .filter((m) => {
+        if (args.from_me === true && !m.fromMe) return false;
+        if (args.from_me === false && m.fromMe) return false;
+        return Boolean(m.hasMedia || m.type === "image" || m.type === "rich_response");
+      })
+      .reverse()
+      .slice(0, Math.max(8, desiredCount * 4));
+    for (const c of nearbyMedia) {
+      if (!candidates.includes(c)) candidates.push(c);
+    }
+
+    if (candidates.length === 0) {
+      return text(JSON.stringify({ ok: false, not_found: true, chat_id: resolvedDownloadChat, reason: "No media or image message found in this chat." }));
+    }
+
+    const destDir = args.save_dir ? String(args.save_dir).trim() : WA_IMAGES_DEFAULT_DIR;
+    const savedItems = [];
+    const seenHashes = new Set();
+    const diagnostics = {};
+    for (const cand of candidates) {
+      if (savedItems.length >= desiredCount) break;
+      const diag = {};
+      const mRes = await extractMessageImageMedia(client, cand, resolvedDownloadChat, diag);
+      diagnostics[cand.id?._serialized || "unknown"] = diag;
+      if (mRes?.data) {
+        const hash = crypto.createHash("sha1").update(String(mRes.data)).digest("hex");
+        if (seenHashes.has(hash)) continue;
+        seenHashes.add(hash);
+        const saved = await saveMediaPayloadToFile(mRes, { targetDir: destDir, prefix: "wa_media", pruneTemp: false });
+        if (saved) {
+          savedItems.push({
+            message_id: cand.id?._serialized,
+            type: cand.type || "image",
+            fromMe: Boolean(cand.fromMe),
+            file_path: saved.filePath,
+            mime_type: saved.mimeType,
+            source: mRes.source
+          });
+        }
+      }
+    }
+
+    if (savedItems.length === 0) {
+      const primary = candidates[0];
+      return text(JSON.stringify({
+        ok: false,
+        chat_id: resolvedDownloadChat,
+        message_id: primary.id?._serialized,
+        type: primary.type || "unknown",
+        hasMedia: Boolean(primary.hasMedia),
+        body_preview: extractMessageBodyText(primary).slice(0, 120),
+        diagnostics,
+        reason: "Could not download media from this message or nearby media messages."
+      }));
+    }
+    const first = savedItems[0];
+    return text(JSON.stringify({
+      ok: true,
+      action: "download_media",
+      chat_id: resolvedDownloadChat,
+      count: savedItems.length,
+      message_id: first.message_id,
+      type: first.type,
+      fromMe: first.fromMe,
+      file_path: first.file_path,
+      file_paths: savedItems.map((s) => s.file_path),
+      items: savedItems,
+      mime_type: first.mime_type,
+      source: first.source
+    }));
+  }
+  if (name === "whatsapp_generate_image") {
+    const rawPrompt = String(args.prompt || "").trim();
+    if (!rawPrompt) return text(JSON.stringify({ ok: false, error: "prompt is required." }));
+    const promptKey = `${rawPrompt.toLowerCase().replace(/\s+/g, " ")}|${String(args.send_to_chat_id || "").trim()}`;
+    const existingInFlight = inFlightMetaAiByPrompt.get(promptKey);
+    if (existingInFlight) {
+      return text(await existingInFlight);
+    }
+
+    const runSerialized = () => {
+      const task = metaAiQueueTail.then(async () => {
+        let metaChat = await chat(client, META_AI_DEFAULT_CHAT_ID).catch(() => null);
+        if (!metaChat) {
+          metaChat = await chat(client, "Meta AI").catch(() => null);
+        }
+        if (!metaChat) {
+          return JSON.stringify({ ok: false, error: "Meta AI chat not found on this WhatsApp account." });
+        }
+        const metaChatId = metaChat.id?._serialized || META_AI_DEFAULT_CHAT_ID;
+        const beforeMsgs = await withTimeout(metaChat.fetchMessages({ limit: 15 }), 8000, "metaBeforeFetch").catch(() => []);
+        const beforeIds = new Set((beforeMsgs || []).map((m) => m?.id?._serialized).filter(Boolean));
+        const sentAtSec = Math.floor(Date.now() / 1000);
+        const imaginePrompt = normalizeImaginePrompt(rawPrompt);
+
+        await sendWithLidFallback(metaChatId, imaginePrompt, undefined, 15000, "whatsapp_generate_image_prompt");
+        void ensureChatOpenInPupPage(client, metaChatId);
+
+        const deadlineMs = Date.now() + 60000;
+        const startedMs = Date.now();
+        let generatedMsg = null;
+        let extractedMedia = null;
+        let lastRefusalText = "";
+
+        while (Date.now() < deadlineMs) {
+          await new Promise((r) => setTimeout(r, 1500));
+          const latestMsgs = await withTimeout(metaChat.fetchMessages({ limit: 12 }), 6000, "metaPollFetch").catch(() => []);
+          const freshIncoming = (latestMsgs || [])
+            .filter((m) => {
+              const mid = m?.id?._serialized;
+              if (!m || m.fromMe || isSystemPlaceholderMsg(m)) return false;
+              if (mid && beforeIds.has(mid)) return false;
+              if (mid && claimedMetaAiMessageIds.has(mid)) return false;
+              if (beforeIds.size === 0 && Number(m.timestamp || 0) < sentAtSec) return false;
+              return true;
+            })
+            .reverse();
+
+          for (const candidate of freshIncoming) {
+            const candidateText = extractMessageBodyText(candidate);
+            if (!candidate.hasMedia && /^_?generate_?$/i.test(String(candidateText || "").trim())) {
+              continue;
+            }
+            const media = await extractMessageImageMedia(client, candidate, metaChatId, null, { strictTargetOnly: true });
+            if (media?.data && /^image\//i.test(String(media.mimetype || "image/jpeg"))) {
+              generatedMsg = candidate;
+              extractedMedia = media;
+              if (candidate.id?._serialized) {
+                claimedMetaAiMessageIds.add(candidate.id._serialized);
+                if (claimedMetaAiMessageIds.size > 100) {
+                  const firstId = claimedMetaAiMessageIds.values().next().value;
+                  if (firstId) claimedMetaAiMessageIds.delete(firstId);
+                }
+              }
+              break;
+            }
+            if (candidateText && isMetaAiRefusalText(candidateText)) {
+              lastRefusalText = candidateText;
+            }
+          }
+          if (extractedMedia) break;
+          if (lastRefusalText && Date.now() - startedMs >= 8000) {
+            return JSON.stringify({
+              ok: false,
+              prompt: rawPrompt,
+              sent_prompt: imaginePrompt,
+              meta_chat_id: metaChatId,
+              error: "Meta AI refused or returned text instead of generating an image.",
+              meta_ai_reply: lastRefusalText.slice(0, 400)
+            });
+          }
+        }
+
+        if (!extractedMedia || !generatedMsg) {
+          return JSON.stringify({
+            ok: false,
+            prompt: rawPrompt,
+            sent_prompt: imaginePrompt,
+            meta_chat_id: metaChatId,
+            error: "Timed out waiting for Meta AI generated image (60s)."
+          });
+        }
+
+        const destDir = args.save_dir ? String(args.save_dir).trim() : WA_IMAGES_DEFAULT_DIR;
+        const saved = await saveMediaPayloadToFile(extractedMedia, { targetDir: destDir, prefix: "meta_ai", pruneTemp: false });
+        const resultPayload = {
+          ok: true,
+          action: "generate_image",
+          prompt: rawPrompt,
+          sent_prompt: imaginePrompt,
+          meta_chat_id: metaChatId,
+          meta_message_id: generatedMsg.id?._serialized || undefined,
+          file_path: saved.filePath,
+          mime_type: saved.mimeType,
+          source: extractedMedia.source,
+          sent: false
+        };
+
+        const sendTargetRaw = String(args.send_to_chat_id || "").trim();
+        if (sendTargetRaw) {
+          try {
+            const destChatId = await resolveTargetChatId(sendTargetRaw);
+            const whatsappWeb = (await import("../node_modules/whatsapp-web.js/index.js")).default;
+            const MessageMedia = whatsappWeb?.MessageMedia;
+            let sentVia = "MessageMedia";
+            if (MessageMedia?.fromFilePath) {
+              const outMedia = MessageMedia.fromFilePath(saved.filePath);
+              await sendWithLidFallback(
+                destChatId,
+                outMedia,
+                args.caption ? { caption: String(args.caption) } : undefined,
+                25000,
+                "whatsapp_generate_image_send"
+              );
+            } else if (typeof generatedMsg.forward === "function") {
+              const destChat = await chat(client, destChatId);
+              await withTimeout(generatedMsg.forward(destChat), 15000, "whatsapp_generate_image_forward");
+              sentVia = "forward";
+            } else {
+              throw new Error("Neither MessageMedia nor forward() available.");
+            }
+            resultPayload.sent = true;
+            resultPayload.sent_to = destChatId;
+            resultPayload.sent_via = sentVia;
+          } catch (sendErr) {
+            if (typeof generatedMsg.forward === "function") {
+              try {
+                const destChat = await chat(client, sendTargetRaw);
+                await withTimeout(generatedMsg.forward(destChat), 15000, "whatsapp_generate_image_forward_fallback");
+                resultPayload.sent = true;
+                resultPayload.sent_to = destChat.id?._serialized || sendTargetRaw;
+                resultPayload.sent_via = "forward_fallback";
+              } catch (fwdErr) {
+                resultPayload.send_error = fwdErr?.message || sendErr?.message || String(sendErr);
+              }
+            } else {
+              resultPayload.send_error = sendErr?.message || String(sendErr);
+            }
+          }
+        }
+
+        return JSON.stringify(resultPayload);
+      });
+      metaAiQueueTail = task.catch(() => {});
+      return task;
+    };
+
+    const p = runSerialized().finally(() => {
+      if (inFlightMetaAiByPrompt.get(promptKey) === p) {
+        inFlightMetaAiByPrompt.delete(promptKey);
+      }
+    });
+    inFlightMetaAiByPrompt.set(promptKey, p);
+    return text(await p);
   }
   return text(`Unknown WhatsApp tool: ${name}`);
 }

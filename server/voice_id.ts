@@ -75,6 +75,7 @@ export interface SpeakerMatchResult {
   kind: "owner" | "relation" | "unknown" | "too_short" | "inactive";
   score: number | null;
   ownerScore: number | null;
+  speechSeconds?: number;
   name: string;
   relation: string;
   key: string | null;
@@ -858,11 +859,11 @@ class VoiceIdManager {
 
   async identifySpeaker(audio16k: Float32Array): Promise<SpeakerMatchResult> {
     if (!this.isActive() || !this.store.owner) {
-      return { kind: "inactive", score: null, ownerScore: null, name: "", relation: "", key: null };
+      return { kind: "inactive", score: null, ownerScore: null, speechSeconds: 0, name: "", relation: "", key: null };
     }
     const speechSec = estimateSpeechSeconds(audio16k);
     if (speechSec < MIN_SPEECH_SECONDS) {
-      return { kind: "too_short", score: null, ownerScore: null, name: "", relation: "", key: null };
+      return { kind: "too_short", score: null, ownerScore: null, speechSeconds: speechSec, name: "", relation: "", key: null };
     }
     const emb = await this.embed(audio16k);
     const ownerScore = dotProduct(emb, this.store.owner.embedding);
@@ -886,6 +887,7 @@ class VoiceIdManager {
         kind: "owner",
         score: ownerScore,
         ownerScore,
+        speechSeconds: speechSec,
         name: this.store.owner.name,
         relation: "owner",
         key: "owner"
@@ -896,6 +898,7 @@ class VoiceIdManager {
         kind: "relation",
         score: bestRelScore,
         ownerScore,
+        speechSeconds: speechSec,
         name: bestRel.name,
         relation: bestRel.relation,
         key: bestRelKey
@@ -905,6 +908,7 @@ class VoiceIdManager {
       kind: "unknown",
       score: Math.max(ownerScore, bestRelScore),
       ownerScore,
+      speechSeconds: speechSec,
       name: "Unknown",
       relation: "unknown",
       key: null

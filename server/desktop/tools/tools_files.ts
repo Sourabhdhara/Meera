@@ -3,7 +3,6 @@ import * as os from "os";
 import * as path from "path";
 import { BaseTool } from "../base";
 import { indexLocalFolders, localDeepResearch } from "../../local_rag";
-import { callOllamaText } from "../../offline_ai";
 import { callExtLlmText, isExtLlmConfigured } from "../../ext_llm";
 
 export class ReadFileTool extends BaseTool {
@@ -197,7 +196,7 @@ export class LocalDeepResearchTool extends BaseTool {
           const g = await callExtLlmText({ prompt, timeoutMs: 12000 }).catch(() => null);
           if (g) return g;
         }
-        return callOllamaText({ prompt, timeoutMs: 25000 }).catch(() => null);
+        return null;
       }
     });
     if (!res.ok) this.fail(res.error || "Local deep research failed.");

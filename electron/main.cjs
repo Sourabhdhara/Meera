@@ -19,7 +19,9 @@ app.setName('MEERA');
 // --- Constants & Paths ------------------------------------------------------
 const SERVER_PORT = 3000;
 const SERVER_ORIGIN = `http://127.0.0.1:${SERVER_PORT}`;
-const APP_ROOT = app.isPackaged ? path.join(process.resourcesPath, 'app') : path.join(__dirname, '..');
+const APP_ROOT = app.isPackaged
+  ? (fs.existsSync(path.join(process.resourcesPath, 'app')) ? path.join(process.resourcesPath, 'app') : app.getAppPath())
+  : path.join(__dirname, '..');
 const SERVER_ENTRY = path.join(APP_ROOT, 'dist', 'server.cjs');
 
 let win = null;
@@ -130,12 +132,25 @@ async function replaceExistingBackend() {
     const response = await fetch(`${SERVER_ORIGIN}/api/agent-health`, { signal: AbortSignal.timeout(450) });
     const health = await response.json();
     if (health.pid && Number(health.pid) !== process.pid) {
-      await new Promise((resolve) => {
-        const killer = spawn('taskkill', ['/pid', String(health.pid), '/T', '/F'], { windowsHide: true });
-        killer.once('close', resolve);
-        setTimeout(resolve, 2500);
-      });
-      await new Promise((resolve) => setTimeout(resolve, 220));
+      const targetPid = Number(health.pid);
+      await fetch(`${SERVER_ORIGIN}/api/agent-shutdown`, {
+        method: 'POST',
+        signal: AbortSignal.timeout(900)
+      }).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 180));
+      let stillAlive = false;
+      try {
+        process.kill(targetPid, 0);
+        stillAlive = true;
+      } catch (_) {}
+      if (stillAlive) {
+        await new Promise((resolve) => {
+          const killer = spawn('taskkill', ['/pid', String(targetPid), '/T', '/F'], { windowsHide: true });
+          killer.once('close', resolve);
+          setTimeout(resolve, 2500);
+        });
+        await new Promise((resolve) => setTimeout(resolve, 220));
+      }
     }
   } catch (_) {
     // Port is unused; startBackend will create the backend below.
@@ -144,11 +159,33 @@ async function replaceExistingBackend() {
 
 function stopBackend() {
   if (serverProcess && !serverProcess.killed) {
+    const pid = serverProcess.pid;
     try {
-      if (process.platform === 'win32') {
-        spawn('taskkill', ['/pid', String(serverProcess.pid), '/T', '/F']);
-      } else {
-        serverProcess.kill('SIGTERM');
+      if (pid) {
+        try {
+          execFileSync(
+            process.execPath,
+            ['-e', `fetch('${SERVER_ORIGIN}/api/agent-shutdown',{method:'POST'}).finally(()=>process.exit(0))`],
+            {
+              env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+              windowsHide: true,
+              timeout: 900,
+              stdio: 'ignore'
+            }
+          );
+        } catch (_) {}
+        let stillAlive = false;
+        try {
+          process.kill(pid, 0);
+          stillAlive = true;
+        } catch (_) {}
+        if (stillAlive) {
+          if (process.platform === 'win32') {
+            execFileSync('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 2500 });
+          } else {
+            serverProcess.kill('SIGTERM');
+          }
+        }
       }
     } catch (_) {}
     serverProcess = null;
@@ -199,6 +236,13 @@ function createWindow() {
     positionOnTaskbar();
     setTimeout(() => positionOnTaskbar(), 120);
   });
+
+  win.on('closed', () => {
+    win = null;
+    if (!isQuitting) {
+      app.quit();
+    }
+  });
 }
 
 // --- Wizard Window & Management --------------------------------------------
@@ -211,7 +255,10 @@ function createOrFocusStudyBoardWindow({ focus = true, payload = null } = {}) {
   if (payload) pendingStudyBoardPayload = payload;
   if (studyBoardWin && !studyBoardWin.isDestroyed()) {
     if (pendingStudyBoardPayload) {
-      try { studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload); } catch {}
+      try {
+        studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload);
+        pendingStudyBoardPayload = null;
+      } catch {}
     }
     if (studyBoardWin.isMinimized()) studyBoardWin.restore();
     if (focus) {
@@ -253,11 +300,15 @@ function createOrFocusStudyBoardWindow({ focus = true, payload = null } = {}) {
     if (focus) studyBoardWin.show();
     else studyBoardWin.showInactive();
     if (pendingStudyBoardPayload) {
-      try { studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload); } catch {}
+      try {
+        studyBoardWin.webContents.send('meera:study-board-payload', pendingStudyBoardPayload);
+        pendingStudyBoardPayload = null;
+      } catch {}
     }
   });
   studyBoardWin.on('closed', () => {
     studyBoardWin = null;
+    pendingStudyBoardPayload = null;
   });
   return studyBoardWin;
 }
@@ -311,9 +362,6 @@ function configureWizard(window) {
     } finally {
       navigating = false;
     }
-    if (target === 'share' && !contents.isDestroyed() && page === 'share') {
-      void contents.executeJavaScript('window.startScreenPreview()', true).catch(() => {});
-    }
   }
 
   contents.on('will-navigate', (event) => event.preventDefault());
@@ -366,11 +414,6 @@ function configureWizard(window) {
   handle('meera:whatsapp-start', 'mcp', () => requestMeera('/api/mcp/whatsapp/start', { method: 'POST' }));
   handle('meera:whatsapp-stop', 'mcp', () => requestMeera('/api/mcp/whatsapp/stop', { method: 'POST' }));
   handle('meera:whatsapp-restart', 'mcp', () => requestMeera('/api/mcp/whatsapp/restart', { method: 'POST' }));
-  // WhatsApp is owned exclusively by the backend MCP manager. Electron only proxies UI actions to it.
-  handle('meera:whatsapp-mcp-status', 'mcp', () => requestMeera('/api/mcp/whatsapp/status'));
-  handle('meera:whatsapp-mcp-start', 'mcp', () => requestMeera('/api/mcp/whatsapp/start', { method: 'POST' }));
-  handle('meera:whatsapp-mcp-stop', 'mcp', () => requestMeera('/api/mcp/whatsapp/stop', { method: 'POST' }));
-  handle('meera:whatsapp-mcp-restart', 'mcp', () => requestMeera('/api/mcp/whatsapp/restart', { method: 'POST' }));
 
   handle('meera:share-sources', 'share', async () => {
     return (await getShareSources()).map(({ id, name }) => ({ id, name }));
@@ -384,22 +427,18 @@ function configureWizard(window) {
   sessionInstance.setDisplayMediaRequestHandler(async (request, respond) => {
     let chosen = selection;
     selection = undefined;
-    if (!chosen || chosen.expires < Date.now() || !isPage(request.frame, 'share')
-      || !request.videoRequested || request.audioRequested) {
-      // Fallback: if user clicked Switch or userGesture was lost during async IPC, grab first valid screen
-      const sources = await getShareSources();
-      if (sources.length > 0) {
-        const video = (chosen && sources.find((s) => s.id === chosen.id)) || sources[0];
-        respond(video && isPage(request.frame, 'share') ? { video } : {});
-        return;
-      }
+    if (!isPage(request.frame, 'share') || !request.videoRequested || request.audioRequested) {
       respond({});
       return;
     }
     try {
       const sources = await getShareSources();
-      const video = sources.find((source) => source.id === chosen.id) || sources[0];
-      respond(video && isPage(request.frame, 'share') ? { video } : {});
+      if (sources.length > 0 && isPage(request.frame, 'share')) {
+        const video = (chosen && chosen.expires >= Date.now() && sources.find((s) => s.id === chosen.id)) || sources[0];
+        respond(video ? { video } : {});
+        return;
+      }
+      respond({});
     } catch {
       respond({});
     }
@@ -500,16 +539,6 @@ ipcMain.on('meera:stop-vision', () => {
 
 ipcMain.handle('meera:get-vision-state', () => {
   return { active: isScreenVisionActive, paused: isScreenVisionPaused, aiBlind: isAiBlindOnly };
-});
-
-ipcMain.on('meera:ready-to-show', () => {
-  if (win && !win.isDestroyed()) win.setOpacity(1);
-});
-
-ipcMain.on('meera:send-video-frame', (_event, base64) => {
-  if (win && !win.isDestroyed()) {
-    win.webContents.send('meera:video-frame', base64);
-  }
 });
 
 ipcMain.on('meera:toggle-menu', () => {
@@ -628,14 +657,14 @@ ipcMain.on('meera:show-notification', (_event, { title, message, duration }) => 
 });
 
 ipcMain.on('meera:drag-start', (_event, point) => {
-  if (win) {
+  if (win && !win.isDestroyed() && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
     const bounds = win.getBounds();
     dragOrigin = { x: point.x, y: point.y, windowX: bounds.x, windowY: bounds.y };
   }
 });
 
 ipcMain.on('meera:drag-move', (_event, point) => {
-  if (win && dragOrigin) {
+  if (win && !win.isDestroyed() && dragOrigin && point && Number.isFinite(point.x) && Number.isFinite(point.y)) {
     const newX = Math.round(dragOrigin.windowX + point.x - dragOrigin.x);
     const newY = Math.round(dragOrigin.windowY + point.y - dragOrigin.y);
     win.setPosition(newX, newY);
@@ -659,10 +688,6 @@ ipcMain.on('meera:set-ignore-mouse', (event, ignore) => {
   if (win && !win.isDestroyed() && event.sender === win.webContents) {
     win.setIgnoreMouseEvents(Boolean(ignore), { forward: true });
   }
-});
-
-ipcMain.on('meera:resize', () => {
-  // Legacy resize handler: companion window preserves user's last saved drag position
 });
 
 ipcMain.on('meera:open-study-board', (_event, payload) => {
@@ -710,6 +735,9 @@ app.on('window-all-closed', (event) => event.preventDefault());
 
 app.on('before-quit', () => {
   isQuitting = true;
+  if (typeof stopScreenVision === 'function') {
+    try { stopScreenVision(); } catch (_) {}
+  }
   if (studyBoardWin && !studyBoardWin.isDestroyed()) {
     try { studyBoardWin.destroy(); } catch (_) {}
   }

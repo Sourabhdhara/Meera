@@ -17,7 +17,6 @@ if (page === 'share.html') {
   contextBridge.exposeInMainWorld('screenPreview', {
     list: () => ipcRenderer.invoke('meera:share-sources'),
     select: (id) => ipcRenderer.invoke('meera:select-screen', id),
-    sendFrame: (base64) => ipcRenderer.send('meera:send-video-frame', base64),
     startVision: (sourceId) => ipcRenderer.send('meera:start-vision', sourceId),
     pauseVision: (paused) => ipcRenderer.send('meera:pause-vision', paused),
     setAiBlind: (blind) => ipcRenderer.send('meera:set-ai-blind', blind),
@@ -39,6 +38,5 @@ if (page === 'mcp.html') {
     whatsappStart: () => ipcRenderer.invoke('meera:whatsapp-start'),
     whatsappStop: () => ipcRenderer.invoke('meera:whatsapp-stop'),
     whatsappRestart: () => ipcRenderer.invoke('meera:whatsapp-restart'),
-    whatsappStatus: () => ipcRenderer.invoke('meera:whatsapp-mcp-status'),
   });
 }

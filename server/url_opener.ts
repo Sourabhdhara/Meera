@@ -17,11 +17,10 @@ const IGNORED_AUTH_HOSTS = new Set([
  */
 export function extractOAuthUrl(rawText: string, options?: { isError?: boolean; requireAuthContext?: boolean }): string | null {
   const text = String(rawText || "");
-  const textWithoutUrls = text.replace(/https?:\/\/[^\s"'<>()]+/gi, " ");
+  const textWithoutUrls = text.replace(/https?:\/\/[^\s"'<>()`\]]+/gi, " ");
   if (
     !text ||
     /granted\s+scopes?\s*[:=]/i.test(textWithoutUrls) ||
-    /(?:^|[\s,{])scopes?\s*[:=]/i.test(textWithoutUrls) ||
     /authorization (?:complete|successful)|authenticated successfully|using saved credentials/i.test(text)
   ) {
     return null;
@@ -32,9 +31,9 @@ export function extractOAuthUrl(rawText: string, options?: { isError?: boolean; 
     return null;
   }
 
-  const urls = text.match(/https?:\/\/[^\s"'<>()]+/gi) || [];
+  const urls = text.match(/https?:\/\/[^\s"'<>()`\]]+/gi) || [];
   for (const raw of urls) {
-    const cleanUrl = raw.replace(/[.,;:!?]+$/, "");
+    const cleanUrl = raw.replace(/[.,;:!?`\]]+$/, "");
     let host = "";
     try {
       host = new URL(cleanUrl).hostname.toLowerCase();
@@ -72,14 +71,20 @@ export function openExternalUrl(rawUrl: string): void {
 
   if (process.platform === "win32") {
     const psUrl = url.replace(/'/g, "''");
-    spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], {
+    const child = spawn("powershell.exe", ["-NoProfile", "-Command", `Start-Process '${psUrl}'`], {
       detached: true,
       windowsHide: true,
       stdio: "ignore"
-    }).unref();
+    });
+    child.on("error", () => {});
+    child.unref();
   } else if (process.platform === "darwin") {
-    spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    const child = spawn("open", [url], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
   } else {
-    spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    const child = spawn("xdg-open", [url], { detached: true, stdio: "ignore" });
+    child.on("error", () => {});
+    child.unref();
   }
 }

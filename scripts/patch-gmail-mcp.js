@@ -1,3 +1,4 @@
+import { execFileSync } from "child_process";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -228,6 +229,20 @@ function patchMcpZOauthLoopback() {
   console.log(`[patch-gmail-mcp] Checked ${oauthDirs.size} @mcp-z/oauth install(s), patched ${patchedFiles} loopback file(s).`);
 }
 
+function ensureGoogleWorkspaceDeps() {
+  const gwDir = path.resolve("Google_Workspace_MCP");
+  if (!fs.existsSync(path.join(gwDir, "package.json"))) return;
+  if (fs.existsSync(path.join(gwDir, "node_modules", "googleapis"))) return;
+  try {
+    console.log("[postinstall] Installing Google_Workspace_MCP dependencies...");
+    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
+    execFileSync(npmCmd, ["install", "--omit=dev"], { cwd: gwDir, stdio: "inherit" });
+  } catch (err) {
+    console.warn("[postinstall] Failed to install Google_Workspace_MCP deps (run manually):", err?.message || err);
+  }
+}
+
 patchRfc822Builder();
 patchMessageSend();
 patchMcpZOauthLoopback();
+ensureGoogleWorkspaceDeps();

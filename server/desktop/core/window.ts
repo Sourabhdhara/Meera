@@ -25,6 +25,7 @@ public class WinDesktopManager {
     [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -88,7 +89,10 @@ public class WinDesktopManager {
         string mTitle = "";
         string mClass = "";
         uint mPid = 0;
+        int bestScore = 0;
         string q = query.ToLower().Trim();
+        bool isSettingsQuery = (q == "settings" || q == "system settings" || q == "windows settings");
+        bool explicitIdeOrMeera = q.Contains("antigravity") || q.Contains("meera") || q.Contains("electron") || q == "code" || q == "vs code" || q == "vscode" || q.Contains("visual studio");
 
         Thread t = new Thread(() => {
             IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
@@ -113,21 +117,42 @@ public class WinDesktopManager {
 
                 string lowerTitle = title.ToLower();
 
-                // Match against window title, process name, or common aliases
-                bool matched = lowerTitle.Contains(q) || proc.Contains(q);
-                if (!matched && (q == "explorer" || q == "file explorer" || q == "files" || q == "folder" || q == "file manager") && (proc == "explorer" || cls == "CabinetWClass" || lowerTitle.Contains("file explorer"))) matched = true;
-                if (!matched && (q == "chrome" || q == "google chrome") && (proc.Contains("chrome") || lowerTitle.Contains("chrome"))) matched = true;
-                if (!matched && (q == "vs code" || q == "vscode" || q == "code") && (lowerTitle.Contains("visual studio code") || proc.Contains("code"))) matched = true;
-                if (!matched && q == "cmd" && (proc == "cmd" || lowerTitle.Contains("cmd.exe"))) matched = true;
-                if (!matched && q == "terminal" && (proc.Contains("terminal") || lowerTitle.Contains("terminal"))) matched = true;
-                if (!matched && (q == "meera") && (lowerTitle.Contains("meera") || proc.Contains("electron") || proc.Contains("meera"))) matched = true;
-
-                if (matched) {
+                if (isSettingsQuery) {
+                    bool isWinSettings = proc == "systemsettings" || (cls == "ApplicationFrameWindow" && lowerTitle == "settings");
+                    if (!isWinSettings) return true;
                     target = hWnd;
                     mTitle = title;
                     mClass = cls;
                     mPid = pid;
+                    bestScore = 200;
                     return false;
+                }
+
+                // Never hijack IDE/MEERA windows via substring match (e.g. a file tab containing 'settings' or 'system')
+                if (!explicitIdeOrMeera && (proc == "antigravity" || proc == "electron" || proc == "meera" || lowerTitle.Contains("antigravity"))) {
+                    return true;
+                }
+
+                int score = 0;
+                if (lowerTitle == q || proc == q) score = 100;
+                else if ((q == "explorer" || q == "file explorer" || q == "files" || q == "folder" || q == "file manager") && (proc == "explorer" || cls == "CabinetWClass" || lowerTitle.Contains("file explorer"))) score = 85;
+                else if ((q == "chrome" || q == "google chrome") && (proc.Contains("chrome") || lowerTitle.Contains("chrome"))) score = 85;
+                else if ((q == "edge" || q == "msedge" || q == "microsoft edge" || q == "meera browser") && (proc == "msedge" || lowerTitle.Contains("microsoft edge") || lowerTitle.Contains("edge"))) score = 85;
+                else if ((q == "vs code" || q == "vscode" || q == "code") && (proc == "code" || lowerTitle.Contains("visual studio code"))) score = 85;
+                else if (q == "cmd" && (proc == "cmd" || lowerTitle.Contains("cmd.exe"))) score = 85;
+                else if (q == "terminal" && (proc.Contains("terminal") || lowerTitle.Contains("terminal"))) score = 85;
+                else if (q == "meera" && (lowerTitle.Contains("meera") || proc.Contains("meera"))) score = 85;
+                else if (q == "antigravity" && (proc == "antigravity" || lowerTitle.Contains("antigravity"))) score = 85;
+                else if (lowerTitle.StartsWith(q + " ") || lowerTitle.EndsWith(" - " + q) || lowerTitle.EndsWith(" — " + q)) score = 60;
+                else if (lowerTitle.Contains(q) || proc.Contains(q)) score = 20;
+
+                if (score > bestScore) {
+                    bestScore = score;
+                    target = hWnd;
+                    mTitle = title;
+                    mClass = cls;
+                    mPid = pid;
+                    if (score >= 100) return false;
                 }
                 return true;
             }, IntPtr.Zero);
@@ -155,8 +180,10 @@ public class WinDesktopManager {
             IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
             if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
 
-            // 1. Restore if minimized
-            ShowWindow(target, 9); // SW_RESTORE
+            // 1. Restore only if minimized (preserve already-maximized windows)
+            if (IsIconic(target)) {
+                ShowWindow(target, 9); // SW_RESTORE
+            }
             ShowWindow(target, 5); // SW_SHOW
 
             // 2. Attach thread input to current foreground thread
@@ -346,7 +373,7 @@ export class WindowEngine {
     try {
       const sanitized = (res.stdout || "[]").replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "").trim();
       const parsed = JSON.parse(sanitized);
-      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const list = (Array.isArray(parsed) ? parsed : [parsed]).filter((w) => w && typeof w === "object");
       return list.map(w => ({
         title: String(w.title || ""),
         pid: Number(w.pid || 0),
@@ -360,14 +387,16 @@ export class WindowEngine {
 
   public async focus(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {
     const q = titleQuery.toLowerCase().trim();
+    const psSingleQ = q.replace(/'/g, "''");
 
     // Primary path: the Win32/C# desktop manager handles minimized windows,
     // cross-thread foreground restrictions, and the ALT-key foreground lock
     // bypass reliably. Keep the lightweight WScript path only as fallback.
     const primaryPs = `
       ${WIN_DESKTOP_MANAGER_CS}
+      $q = '${psSingleQ}'
       $found = ""
-      $ok = [WinDesktopManager]::Focus("${q.replace(/"/g, '`"')}", [ref]$found)
+      $ok = [WinDesktopManager]::Focus($q, [ref]$found)
       if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
     `;
     const primaryRes = await this.runPowerShell(primaryPs, 5000);
@@ -378,7 +407,7 @@ export class WindowEngine {
 
     // Fallback: quick AppActivate for simple foregroundable windows.
     const fastScript = `
-      $q = "${q.replace(/"/g, '`"')}"
+      $q = '${psSingleQ}'
       $ws = New-Object -ComObject WScript.Shell
       if ($ws.AppActivate($q)) {
         "FAST_OK|" + $q
@@ -400,28 +429,17 @@ export class WindowEngine {
       return { ok: true, result: `Successfully brought window '${matched || titleQuery}' to foreground.` };
     }
 
-    // Last fallback: retry the deep Win32 path in case the target appeared
-    // while the first scan was running.
-    const ps = `
-      ${WIN_DESKTOP_MANAGER_CS}
-      $found = ""
-      $ok = [WinDesktopManager]::Focus("${q.replace(/"/g, '`"')}", [ref]$found)
-      if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
-    `;
-    const res = await this.runPowerShell(ps, 5000);
-    if (res.stdout.startsWith("OK|")) {
-      const matched = res.stdout.slice(3).trim();
-      return { ok: true, result: `Successfully brought window '${matched || titleQuery}' to foreground.` };
-    }
     return { ok: false, error: `Window matching '${titleQuery}' not found or could not be activated.` };
   }
 
   public async minimize(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {
     const q = titleQuery.toLowerCase().trim();
+    const psSingleQ = q.replace(/'/g, "''");
     const ps = `
       ${WIN_DESKTOP_MANAGER_CS}
+      $q = '${psSingleQ}'
       $found = ""
-      $ok = [WinDesktopManager]::Minimize("${q.replace(/"/g, '`"')}", [ref]$found)
+      $ok = [WinDesktopManager]::Minimize($q, [ref]$found)
       if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
     `;
     const res = await this.runPowerShell(ps, 5000);
@@ -434,10 +452,12 @@ export class WindowEngine {
 
   public async maximize(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {
     const q = titleQuery.toLowerCase().trim();
+    const psSingleQ = q.replace(/'/g, "''");
     const ps = `
       ${WIN_DESKTOP_MANAGER_CS}
+      $q = '${psSingleQ}'
       $found = ""
-      $ok = [WinDesktopManager]::Maximize("${q.replace(/"/g, '`"')}", [ref]$found)
+      $ok = [WinDesktopManager]::Maximize($q, [ref]$found)
       if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
     `;
     const res = await this.runPowerShell(ps, 5000);
@@ -450,16 +470,18 @@ export class WindowEngine {
 
   public async close(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {
     const q = titleQuery.toLowerCase().trim();
+    const psSingleQ = q.replace(/'/g, "''");
 
     // 1. File Explorer & Open Folder Windows
     if (["explorer", "file explorer", "file_explorer", "files", "folder", "folders", "my files", "downloads", "documents", "desktop"].includes(q)) {
       const ps = `
+        $q = '${psSingleQ}'
         $app = New-Object -ComObject Shell.Application
         $closed = 0
         foreach ($w in $app.Windows()) {
           try {
             $name = [string]$w.LocationName
-            if (-not "${q}" -or "${q}" -eq "explorer" -or "${q}" -eq "file explorer" -or $name.ToLower().Contains("${q}")) {
+            if (-not $q -or $q -eq "explorer" -or $q -eq "file explorer" -or $name.ToLower().Contains($q)) {
               $w.Quit()
               $closed++
             }
@@ -468,7 +490,13 @@ export class WindowEngine {
         Write-Output "OK:$closed"
       `;
       const res = await this.runPowerShell(ps, 4000);
-      return { ok: true, result: `Closed File Explorer window(s) matching '${titleQuery}'.` };
+      const count = Number((res.stdout.match(/OK:(\d+)/) || [])[1] || 0);
+      if (count > 0) {
+        return { ok: true, result: `Closed ${count} File Explorer window(s) matching '${titleQuery}'.` };
+      }
+      if (!["downloads", "documents", "desktop"].includes(q)) {
+        return { ok: false, error: `No File Explorer window matching '${titleQuery}' is currently open.` };
+      }
     }
 
     // 2. Control Panel
@@ -487,12 +515,13 @@ export class WindowEngine {
     // 3. Generic Win32 Window Closure via WinDesktopManager
     const ps = `
       ${WIN_DESKTOP_MANAGER_CS}
+      $q = '${psSingleQ}'
       $foundTitle = ""
       $foundClass = ""
       [uint32]$foundPid = 0
-      $ok = [WinDesktopManager]::Close("${q.replace(/"/g, '`"')}", [ref]$foundTitle, [ref]$foundClass, [ref]$foundPid)
+      $ok = [WinDesktopManager]::Close($q, [ref]$foundTitle, [ref]$foundClass, [ref]$foundPid)
       if ($ok) {
-        if ($foundClass -eq "MMCMainFrame" -or $foundClass -eq "#32770" -or "${q}".Contains(".msc")) {
+        if ($foundClass -eq "MMCMainFrame" -or $foundClass -eq "#32770" -or $q.Contains(".msc")) {
           if ($foundPid -gt 4) {
             try { Stop-Process -Id $foundPid -Force -ErrorAction SilentlyContinue } catch {}
           }

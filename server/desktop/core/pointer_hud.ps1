@@ -1,4 +1,4 @@
-﻿param(
+param(
     [switch]$Daemon
 )
 
@@ -217,6 +217,14 @@ $xaml = @"
     <Polyline x:Name="BracketBL" Stroke="#FFF472B6" StrokeThickness="2.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
     <Polyline x:Name="BracketBR" Stroke="#FFC084FC" StrokeThickness="2.5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
 
+    <!-- Sprinkle / Sparkle Trail Canvas + Click Ripple (behind cursor dart) -->
+    <Canvas x:Name="TrailCanvas" IsHitTestVisible="False"/>
+    <Ellipse x:Name="ClickRipple" Width="16" Height="16" Stroke="#FFF472B6" StrokeThickness="2" Visibility="Collapsed" IsHitTestVisible="False">
+      <Ellipse.Effect>
+        <DropShadowEffect Color="#A855F7" BlurRadius="10" ShadowDepth="0" Opacity="0.85"/>
+      </Ellipse.Effect>
+    </Ellipse>
+
     <!-- Live-Tracking Dart Cursor + Action Chip -->
     <Canvas x:Name="DartGroup" IsHitTestVisible="False">
       <Polygon Canvas.Left="0" Canvas.Top="0" Points="0,0 8,24 13,14 24,10" Stroke="#FFF8FAFC" StrokeThickness="1.3" StrokeLineJoin="Round">
@@ -260,9 +268,72 @@ $bTR = $window.FindName("BracketTR")
 $bBL = $window.FindName("BracketBL")
 $bBR = $window.FindName("BracketBR")
 $dartGroup = $window.FindName("DartGroup")
+$trailCanvas = $window.FindName("TrailCanvas")
+$clickRipple = $window.FindName("ClickRipple")
 $actionChip = $window.FindName("ActionChip")
 $chipStep  = $window.FindName("ChipStep")
 $chipLabel = $window.FindName("ChipLabel")
+
+# Reusable 32-particle sprinkle/sparkle pool (zero runtime allocations at 70 FPS)
+$script:rng = New-Object System.Random
+$script:sparkleColors = @(
+    [System.Windows.Media.Color]::FromRgb(244, 114, 182), # Rose (#F472B6)
+    [System.Windows.Media.Color]::FromRgb(192, 132, 252), # Electric Violet (#C084FC)
+    [System.Windows.Media.Color]::FromRgb(232, 121, 249), # Orchid (#E879F9)
+    [System.Windows.Media.Color]::FromRgb(253, 230, 138), # Warm Gold Sparkle (#FDE68A)
+    [System.Windows.Media.Color]::FromRgb(248, 250, 252)  # Crisp Starlight (#F8FAFC)
+)
+$script:particles = @()
+for ($pi = 0; $pi -lt 32; $pi++) {
+    $col = $script:sparkleColors[$pi % $script:sparkleColors.Count]
+    $brush = New-Object System.Windows.Media.SolidColorBrush($col)
+    if (($pi % 3) -eq 0) {
+        # 4-point twinkle sparkle star
+        $shape = New-Object System.Windows.Shapes.Polygon
+        $shape.Points = [System.Windows.Media.PointCollection]::Parse("0,-5.5 1.4,-1.4 5.5,0 1.4,1.4 0,5.5 -1.4,1.4 -5.5,0 -1.4,-1.4")
+        $shape.Fill = $brush
+    } else {
+        # Glowing stardust sprinkle dot
+        $shape = New-Object System.Windows.Shapes.Ellipse
+        $sz = if (($pi % 2) -eq 0) { 5.5 } else { 4.0 }
+        $shape.Width = $sz
+        $shape.Height = $sz
+        $shape.Fill = $brush
+    }
+    $scaleTf = New-Object System.Windows.Media.ScaleTransform(1.0, 1.0)
+    $rotTf = New-Object System.Windows.Media.RotateTransform(0.0)
+    $tg = New-Object System.Windows.Media.TransformGroup
+    $tg.Children.Add($scaleTf)
+    $tg.Children.Add($rotTf)
+    $shape.RenderTransformOrigin = New-Object System.Windows.Point(0.5, 0.5)
+    $shape.RenderTransform = $tg
+    $shape.Visibility = [System.Windows.Visibility]::Collapsed
+    [void]$trailCanvas.Children.Add($shape)
+
+    $script:particles += [PSCustomObject]@{
+        Shape    = $shape
+        ScaleTf  = $scaleTf
+        RotTf    = $rotTf
+        Active   = $false
+        X        = 0.0
+        Y        = 0.0
+        VX       = 0.0
+        VY       = 0.0
+        Rot      = 0.0
+        VRot     = 0.0
+        Age      = 0.0
+        Life     = 0.45
+        BaseScale = 1.0
+    }
+}
+$script:poolCursor = 0
+$script:prevDartX = $null
+$script:prevDartY = $null
+$script:rippleActive = $false
+$script:rippleAge = 0.0
+$script:rippleX = 0.0
+$script:rippleY = 0.0
+$script:lastTickUtc = [DateTime]::UtcNow
 
 $script:dpiX = 1.0
 $script:dpiY = 1.0
@@ -293,6 +364,96 @@ $script:isShowing = $false
 $script:app = New-Object System.Windows.Application
 $script:app.ShutdownMode = [System.Windows.ShutdownMode]::OnExplicitShutdown
 
+function New-SparkleParticle([double]$x, [double]$y, [double]$vx, [double]$vy, [double]$life, [double]$scale) {
+    $p = $script:particles[$script:poolCursor]
+    $script:poolCursor = ($script:poolCursor + 1) % $script:particles.Count
+    $p.Active = $true
+    $p.X = $x
+    $p.Y = $y
+    $p.VX = $vx
+    $p.VY = $vy
+    $p.Rot = $script:rng.Next(0, 360)
+    $p.VRot = ($script:rng.NextDouble() - 0.5) * 320.0
+    $p.Age = 0.0
+    $p.Life = $life
+    $p.BaseScale = $scale
+    $p.ScaleTf.ScaleX = $scale
+    $p.ScaleTf.ScaleY = $scale
+    $p.RotTf.Angle = $p.Rot
+    $p.Shape.Opacity = 0.95
+    [System.Windows.Controls.Canvas]::SetLeft($p.Shape, $x)
+    [System.Windows.Controls.Canvas]::SetTop($p.Shape, $y)
+    $p.Shape.Visibility = [System.Windows.Visibility]::Visible
+}
+
+function Start-ClickBurst([double]$x, [double]$y) {
+    $script:rippleActive = $true
+    $script:rippleAge = 0.0
+    $script:rippleX = $x
+    $script:rippleY = $y
+    $clickRipple.Visibility = [System.Windows.Visibility]::Visible
+    for ($i = 0; $i -lt 8; $i++) {
+        $ang = ($i * ([Math]::PI * 2.0 / 8.0)) + ($script:rng.NextDouble() * 0.35)
+        $spd = 48.0 + $script:rng.NextDouble() * 52.0
+        New-SparkleParticle $x $y ([Math]::Cos($ang) * $spd) ([Math]::Sin($ang) * $spd) (0.32 + $script:rng.NextDouble() * 0.18) (0.85 + $script:rng.NextDouble() * 0.45)
+    }
+}
+
+function Clear-TrailEffects {
+    foreach ($p in $script:particles) {
+        if ($p.Active) {
+            $p.Active = $false
+            $p.Shape.Visibility = [System.Windows.Visibility]::Collapsed
+        }
+    }
+    $script:rippleActive = $false
+    $clickRipple.Visibility = [System.Windows.Visibility]::Collapsed
+    $script:prevDartX = $null
+    $script:prevDartY = $null
+}
+
+function Update-TrailParticles([double]$dt) {
+    foreach ($p in $script:particles) {
+        if (-not $p.Active) { continue }
+        $p.Age += $dt
+        if ($p.Age -ge $p.Life) {
+            $p.Active = $false
+            $p.Shape.Visibility = [System.Windows.Visibility]::Collapsed
+            continue
+        }
+        $t = $p.Age / $p.Life
+        $p.X += $p.VX * $dt
+        $p.Y += $p.VY * $dt
+        $p.VY += 42.0 * $dt # gentle fairy-dust gravity settle
+        $p.VX *= 0.96
+        $p.Rot += $p.VRot * $dt
+        $fade = [Math]::Max(0.0, (1.0 - $t) * (1.0 - $t))
+        $sc = [Math]::Max(0.15, $p.BaseScale * (1.0 - ($t * 0.72)))
+        $p.Shape.Opacity = $fade
+        $p.ScaleTf.ScaleX = $sc
+        $p.ScaleTf.ScaleY = $sc
+        $p.RotTf.Angle = $p.Rot
+        [System.Windows.Controls.Canvas]::SetLeft($p.Shape, $p.X)
+        [System.Windows.Controls.Canvas]::SetTop($p.Shape, $p.Y)
+    }
+    if ($script:rippleActive) {
+        $script:rippleAge += $dt
+        $rLife = 0.34
+        if ($script:rippleAge -ge $rLife) {
+            $script:rippleActive = $false
+            $clickRipple.Visibility = [System.Windows.Visibility]::Collapsed
+        } else {
+            $rt = $script:rippleAge / $rLife
+            $diam = 12.0 + ($rt * 36.0)
+            $clickRipple.Width = $diam
+            $clickRipple.Height = $diam
+            $clickRipple.Opacity = (1.0 - $rt) * 0.85
+            [System.Windows.Controls.Canvas]::SetLeft($clickRipple, $script:rippleX - ($diam / 2.0))
+            [System.Windows.Controls.Canvas]::SetTop($clickRipple, $script:rippleY - ($diam / 2.0))
+        }
+    }
+}
+
 function Update-DartPosition {
     $pt = New-Object MeeraHudWin32+POINT
     [MeeraHudWin32]::GetCursorPos([ref]$pt) | Out-Null
@@ -300,6 +461,29 @@ function Update-DartPosition {
     $py = ($pt.Y - $screen.Top) / $script:dpiY
     [System.Windows.Controls.Canvas]::SetLeft($dartGroup, $px)
     [System.Windows.Controls.Canvas]::SetTop($dartGroup, $py)
+
+    if ($null -ne $script:prevDartX -and $null -ne $script:prevDartY) {
+        $dx = $px - $script:prevDartX
+        $dy = $py - $script:prevDartY
+        $dist = [Math]::Sqrt(($dx * $dx) + ($dy * $dy))
+        if ($dist -ge 2.2) {
+            $count = if ($dist -gt 14.0) { 2 } else { 1 }
+            $nx = $dx / $dist
+            $ny = $dy / $dist
+            for ($s = 0; $s -lt $count; $s++) {
+                $jitterX = ($script:rng.NextDouble() - 0.5) * 10.0
+                $jitterY = ($script:rng.NextDouble() - 0.5) * 10.0
+                # Emit slightly behind cursor dart tip with soft outward drift
+                $sx = $px + (4.0 - ($nx * 4.0)) + $jitterX
+                $sy = $py + (6.0 - ($ny * 4.0)) + $jitterY
+                $vx = (-$nx * (18.0 + $script:rng.NextDouble() * 26.0)) + ($script:rng.NextDouble() - 0.5) * 28.0
+                $vy = (-$ny * (18.0 + $script:rng.NextDouble() * 26.0)) + ($script:rng.NextDouble() - 0.5) * 24.0 - 8.0
+                New-SparkleParticle $sx $sy $vx $vy (0.34 + $script:rng.NextDouble() * 0.24) (0.7 + $script:rng.NextDouble() * 0.55)
+            }
+        }
+    }
+    $script:prevDartX = $px
+    $script:prevDartY = $py
 
     $swDip = $screen.Width / $script:dpiX
     $shDip = $screen.Height / $script:dpiY
@@ -320,6 +504,7 @@ function Invoke-HudCommand([string]$jsonLine) {
         }
         if ($c.cmd -eq "hide") {
             $script:isShowing = $false
+            Clear-TrailEffects
             $window.Hide()
             return
         }
@@ -380,6 +565,11 @@ function Invoke-HudCommand([string]$jsonLine) {
             $linger = if ($c.linger) { [int]$c.linger } else { 1900 }
             $script:hideAt = [DateTime]::UtcNow.AddMilliseconds([Math]::Max(400, [Math]::Min(6000, $linger)))
             Update-DartPosition
+            if ($stateStr -eq "done") {
+                $cxDip = ($cx - $screen.Left) / $script:dpiX
+                $cyDip = ($cy - $screen.Top) / $script:dpiY
+                Start-ClickBurst $cxDip $cyDip
+            }
 
             if (-not $script:isShowing) {
                 $script:isShowing = $true
@@ -404,16 +594,22 @@ function Invoke-HudCommand([string]$jsonLine) {
 $timer = New-Object System.Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromMilliseconds(14)
 $timer.Add_Tick({
+    $nowUtc = [DateTime]::UtcNow
+    $dt = [Math]::Min(0.05, [Math]::Max(0.004, ($nowUtc - $script:lastTickUtc).TotalSeconds))
+    $script:lastTickUtc = $nowUtc
+
     $item = $null
     while ([MeeraHudWin32]::LineQueue.TryDequeue([ref]$item)) {
         Invoke-HudCommand $item
     }
     if ($script:isShowing) {
-        if ([DateTime]::UtcNow -ge $script:hideAt) {
+        if ($nowUtc -ge $script:hideAt) {
             $script:isShowing = $false
+            Clear-TrailEffects
             $window.Hide()
         } else {
             Update-DartPosition
+            Update-TrailParticles $dt
         }
     }
 })

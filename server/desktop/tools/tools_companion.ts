@@ -87,6 +87,7 @@ export class SetDisplayBrightnessTool extends BaseTool {
   async run(args: { level?: number; percent?: number }) {
     const target = args?.level ?? args?.percent ?? 100;
     const res = await this.companion.setBrightness(target);
+    if (!res.ok) this.fail(res.error || res.result || "Brightness adjustment not supported");
     return { result: res.result, brightness_percent: res.brightness_percent };
   }
 }

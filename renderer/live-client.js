@@ -107,19 +107,84 @@ class MeeraLiveClient {
     }
   }
 
+  teardownAudio() {
+    if (this.micStream) {
+      this.micStream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
+      this.micStream = null;
+    }
+    if (this.micProcessorNode) {
+      try {
+        this.micProcessorNode.onaudioprocess = null;
+        this.micProcessorNode.disconnect();
+      } catch {}
+      this.micProcessorNode = null;
+    }
+    if (this.micMuteNode) {
+      try { this.micMuteNode.disconnect(); } catch {}
+      this.micMuteNode = null;
+    }
+    if (this.micFilterNode) {
+      try { this.micFilterNode.disconnect(); } catch {}
+      this.micFilterNode = null;
+    }
+    if (this.micSourceNode) {
+      try { this.micSourceNode.disconnect(); } catch {}
+      this.micSourceNode = null;
+    }
+    if (this.inputAudioCtx) {
+      const inCtx = this.inputAudioCtx;
+      this.inputAudioCtx = null;
+      try { inCtx.close().catch(() => {}); } catch {}
+    }
+    if (this.outputAudioCtx) {
+      this.setOutputDucking(false);
+      try {
+        if (this.playerWorkletNode) {
+          this.playerWorkletNode.port.postMessage({ type: 'clear' });
+          this.playerWorkletNode.disconnect();
+        }
+      } catch {}
+      this.playerWorkletNode = null;
+      this.workletReady = false;
+      const outCtx = this.outputAudioCtx;
+      this.outputAudioCtx = null;
+      try { outCtx.close().catch(() => {}); } catch {}
+    }
+    this.activeSources.forEach((src) => {
+      try { src.stop(); } catch {}
+    });
+    this.activeSources = [];
+    this.nextStartTime = 0;
+  }
+
   async connect() {
     if (this.isActivated && this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) return;
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      try {
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        oldWs.close();
+      } catch {}
+    }
+    this.teardownAudio();
     this.isActivated = true;
     this.setState('connecting');
 
     try {
-      this.ws = new WebSocket('ws://127.0.0.1:3000/live');
-      this.ws.binaryType = 'blob';
+      const socket = new WebSocket('ws://127.0.0.1:3000/live');
+      this.ws = socket;
+      socket.binaryType = 'blob';
 
-      this.ws.onopen = async () => {
+      socket.onopen = async () => {
         console.log('[Meera Live] Connected to backend WebSocket');
         try {
-          if (!this.isActivated) return;
+          if (!this.isActivated || this.ws !== socket) return;
+          this.reconnectAttempts = 0;
+          this.teardownAudio();
 
           const AudioContextClass = window.AudioContext || window.webkitAudioContext;
           if (!AudioContextClass) throw new Error('Web Audio API not supported');
@@ -127,9 +192,12 @@ class MeeraLiveClient {
           this.inputAudioCtx = new AudioContextClass({ sampleRate: 16000 });
           this.outputAudioCtx = new AudioContextClass({ latencyHint: 'playback' });
 
-          const audioResumes = Promise.all([
-            this.inputAudioCtx.state === 'suspended' ? this.inputAudioCtx.resume().catch(() => {}) : Promise.resolve(),
-            this.outputAudioCtx.state === 'suspended' ? this.outputAudioCtx.resume().catch(() => {}) : Promise.resolve()
+          const audioResumes = Promise.race([
+            Promise.all([
+              this.inputAudioCtx.state === 'suspended' ? this.inputAudioCtx.resume().catch(() => {}) : Promise.resolve(),
+              this.outputAudioCtx.state === 'suspended' ? this.outputAudioCtx.resume().catch(() => {}) : Promise.resolve()
+            ]),
+            new Promise((r) => setTimeout(r, 900))
           ]);
 
           this.outputGainNode = this.outputAudioCtx.createGain();
@@ -137,59 +205,64 @@ class MeeraLiveClient {
           this.playerWorkletNode = null;
           this.workletReady = false;
 
-          // Load playback worklet AND acquire user mic stream IN PARALLEL to eliminate 1-2s startup mic delay.
-          const workletTask = this.outputAudioCtx.audioWorklet
-            ? (async () => {
+          // Acquire mic stream without stalling on outputAudioCtx resume/worklet setup.
+          if (this.outputAudioCtx.audioWorklet) {
+            void (async () => {
+              try {
+                await audioResumes;
+                if (!this.isActivated || this.ws !== socket || !this.outputAudioCtx) return;
+                await this.outputAudioCtx.audioWorklet.addModule('./pcm-player-worklet.js');
+                if (!this.isActivated || this.ws !== socket || !this.outputAudioCtx || this.playerWorkletNode) return;
+                this.playerWorkletNode = new AudioWorkletNode(this.outputAudioCtx, 'meera-pcm-player', {
+                  numberOfInputs: 0,
+                  numberOfOutputs: 1,
+                  outputChannelCount: [1]
+                });
+                this.playerWorkletNode.connect(this.outputGainNode);
+                this.playerWorkletNode.port.onmessage = (ev) => {
+                  const d = ev.data;
+                  if (!d) return;
+                  if (typeof d.prebufferSec === 'number') {
+                    this._learnedPrebufferSec = d.prebufferSec;
+                    try { localStorage.setItem('meera.prebufferSec.v2', String(d.prebufferSec)); } catch {}
+                  }
+                  if (typeof d.resumePrebufferSec === 'number') {
+                    this._learnedResumePrebufferSec = d.resumePrebufferSec;
+                    try { localStorage.setItem('meera.resumePrebufferSec.v2', String(d.resumePrebufferSec)); } catch {}
+                  }
+                  if (d.type === 'underrun') {
+                    this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
+                  } else if (d.type === 'drained') {
+                    if (!this.serverTurnActive && this.currentState === 'speaking') {
+                      this.echoGraceUntil = Date.now() + 420;
+                      this._pendingPcmByte = null;
+                      this.setOutputDucking(false);
+                      this.setState('listening');
+                    }
+                  }
+                };
                 try {
-                  await audioResumes;
-                  await this.outputAudioCtx.audioWorklet.addModule('./pcm-player-worklet.js');
-                  if (!this.isActivated || !this.outputAudioCtx) return;
-                  this.playerWorkletNode = new AudioWorkletNode(this.outputAudioCtx, 'meera-pcm-player', {
-                    numberOfInputs: 0,
-                    numberOfOutputs: 1,
-                    outputChannelCount: [1]
+                  this.playerWorkletNode.port.postMessage({
+                    type: 'config',
+                    prebufferSec: this._learnedPrebufferSec,
+                    resumePrebufferSec: this._learnedResumePrebufferSec
                   });
-                  this.playerWorkletNode.connect(this.outputGainNode);
-                  this.playerWorkletNode.port.onmessage = (ev) => {
-                    const d = ev.data;
-                    if (!d) return;
-                    if (typeof d.prebufferSec === 'number') {
-                      this._learnedPrebufferSec = d.prebufferSec;
-                      try { localStorage.setItem('meera.prebufferSec.v2', String(d.prebufferSec)); } catch {}
-                    }
-                    if (typeof d.resumePrebufferSec === 'number') {
-                      this._learnedResumePrebufferSec = d.resumePrebufferSec;
-                      try { localStorage.setItem('meera.resumePrebufferSec.v2', String(d.resumePrebufferSec)); } catch {}
-                    }
-                    if (d.type === 'underrun') {
-                      this.sendDiag('worklet_underrun', { count: d.count, prebufferMs: d.prebufferMs });
-                    } else if (d.type === 'drained') {
-                      if (!this.serverTurnActive && this.currentState === 'speaking') {
-                        this.echoGraceUntil = Date.now() + 420;
-                        this._pendingPcmByte = null;
-                        this.setOutputDucking(false);
-                        this.setState('listening');
-                      }
-                    }
-                  };
-                  try {
-                    this.playerWorkletNode.port.postMessage({
-                      type: 'config',
-                      prebufferSec: this._learnedPrebufferSec,
-                      resumePrebufferSec: this._learnedResumePrebufferSec
-                    });
-                  } catch {}
-                  this.workletReady = true;
-                  this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
-                } catch (wkErr) {
-                  this.workletReady = false;
-                  this.playerWorkletNode = null;
-                  this.sendDiag('audio_player_mode', { mode: 'fallback_buffer_source', err: wkErr?.message || String(wkErr) });
-                }
-              })()
-            : audioResumes;
+                } catch {}
+                this.workletReady = true;
+                this.sendDiag('audio_player_mode', { mode: 'worklet', outputRate: this.outputAudioCtx.sampleRate });
+              } catch (wkErr) {
+                this.workletReady = false;
+                this.playerWorkletNode = null;
+                this.sendDiag('audio_player_mode', { mode: 'fallback_buffer_source', err: wkErr?.message || String(wkErr) });
+              }
+            })();
+          }
 
           const micTask = (async () => {
+            await Promise.race([
+              this.inputAudioCtx.state === 'suspended' ? this.inputAudioCtx.resume().catch(() => {}) : Promise.resolve(),
+              new Promise((r) => setTimeout(r, 800))
+            ]);
             try {
               try {
                 return await navigator.mediaDevices.getUserMedia({
@@ -198,12 +271,12 @@ class MeeraLiveClient {
                     sampleRate: 16000,
                     echoCancellation: true,
                     noiseSuppression: true,
-                    autoGainControl: true
+                    autoGainControl: false
                   }
                 });
               } catch {
                 return await navigator.mediaDevices.getUserMedia({
-                  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+                  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false }
                 });
               }
             } catch (e) {
@@ -212,9 +285,9 @@ class MeeraLiveClient {
             }
           })();
 
-          const [, stream] = await Promise.all([workletTask, micTask]);
+          const stream = await micTask;
 
-          if (!this.isActivated || !this.inputAudioCtx || !this.outputAudioCtx) {
+          if (!this.isActivated || this.ws !== socket || !this.inputAudioCtx || !this.outputAudioCtx) {
             stream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
             return;
           }
@@ -255,21 +328,20 @@ class MeeraLiveClient {
 
             // Buffer startup speech captured while Gemini Live is still connecting so first words are never lost.
             if (this.currentState === 'connecting') {
-              const connectThresh = Math.max(0.009, Math.min(0.020, this._noiseFloorRms * 2.0));
+              const connectThresh = Math.max(0.017, Math.min(0.036, this._noiseFloorRms * 2.8));
               if (rms >= connectThresh || this._speechHoldFrames > 0) {
                 if (rms >= connectThresh) this._speechHoldFrames = 3;
                 else this._speechHoldFrames--;
                 this._preConnectAudioQueue.push({ samples: new Float32Array(inputData), isSpeech: true });
                 if (this._preConnectAudioQueue.length > 36) this._preConnectAudioQueue.shift();
-              } else if (rms > 0.0005 && rms < 0.012) {
-                this._noiseFloorRms = Math.max(0.003, Math.min(0.010, this._noiseFloorRms * 0.94 + rms * 0.06));
+              } else if (rms > 0.0005 && rms < 0.018) {
+                this._noiseFloorRms = Math.max(0.003, Math.min(0.013, this._noiseFloorRms * 0.94 + rms * 0.06));
               }
               return;
             }
 
             // Real-Time Interruption (Barge-In) & Echo-Tail Guard:
-            // Protect only while audio is actually playing/streaming (or within brief decay grace)
-            // so tool pauses never block the user's microphone mid-conversation.
+            // Prioritize close-mic speech and ignore distant background voices / room noise.
             const hasQueuedAudio = this.workletReady
               ? (this.currentState === 'speaking')
               : (this.activeSources.length > 0);
@@ -281,14 +353,14 @@ class MeeraLiveClient {
               isAudioStreaming ||
               Date.now() < this.echoGraceUntil;
 
-            const bargeInRmsThreshold = Math.max(0.045, this._noiseFloorRms * 3.8);
-            const strongBargeInThreshold = Math.max(0.065, bargeInRmsThreshold * 1.45);
+            const bargeInRmsThreshold = Math.max(0.072, this._noiseFloorRms * 5.2);
+            const strongBargeInThreshold = Math.max(0.105, bargeInRmsThreshold * 1.45);
             let bargeInPreToSend = null;
             if (isEchoProtected) {
               if (this._bargeInHoldFrames > 0) {
                 if (rms >= bargeInRmsThreshold) {
-                  this._bargeInHoldFrames = Math.max(this._bargeInHoldFrames, 12);
-                } else if (rms >= 0.026) {
+                  this._bargeInHoldFrames = Math.max(this._bargeInHoldFrames, 10);
+                } else if (rms >= 0.042) {
                   this._bargeInHoldFrames--;
                 } else {
                   this._bargeInHoldFrames = Math.max(0, this._bargeInHoldFrames - 2);
@@ -297,11 +369,11 @@ class MeeraLiveClient {
                   this.setOutputDucking(false);
                 }
               } else if (rms >= bargeInRmsThreshold) {
-                this._bargeInStreak += (rms >= strongBargeInThreshold ? 2 : 1);
-                if (this._bargeInStreak >= 4) {
-                  // Sustained ~192-256ms close-mic user speech detected -> allow deliberate barge-in & duck speaker
+                this._bargeInStreak += (rms >= strongBargeInThreshold && this._bargeInStreak > 0 ? 2 : 1);
+                if (this._bargeInStreak >= 5) {
+                  // Sustained ~256-320ms close-mic user speech detected -> allow deliberate barge-in & duck speaker
                   this._bargeInStreak = 0;
-                  this._bargeInHoldFrames = 12;
+                  this._bargeInHoldFrames = 10;
                   bargeInPreToSend = this._bargeInPreFrames;
                   this._bargeInPreFrames = [];
                   this.setOutputDucking(true);
@@ -315,7 +387,7 @@ class MeeraLiveClient {
                   return;
                 }
               } else {
-                // Strict reset prevents intermittent speaker peaks from accumulating into false self-interruption
+                // Strict reset prevents intermittent speaker/distant peaks from accumulating into false interruption
                 this._bargeInStreak = 0;
                 this._bargeInPreFrames = [];
                 return;
@@ -327,17 +399,16 @@ class MeeraLiveClient {
               if (this._isOutputDucked) this.setOutputDucking(false);
             }
 
-            // While listening, use a gentle adaptive gate (0.009..0.022 RMS) with 2-frame pre-buffer (128ms)
-            // so soft Hindi/English syllables are preserved intact (preventing ASR hallucinations) and
-            // speech-end releases quickly (2 frames = 128ms) for snappy Gemini VAD turnaround.
+            // While listening, gate out distant low-RMS room voices (autoGainControl=false keeps real distance dropoff)
+            // while preserving near-mic Hindi/English onset via a 2-frame pre-buffer.
             let frameToSend = inputData;
             let preFramesToSend = [];
             if (!isEchoProtected) {
-              const speechThreshold = Math.max(0.009, Math.min(0.022, this._noiseFloorRms * 2.1));
-              const strongOnsetThreshold = Math.max(0.015, speechThreshold * 1.4);
+              const speechThreshold = Math.max(0.017, Math.min(0.038, this._noiseFloorRms * 3.0));
+              const strongOnsetThreshold = Math.max(0.026, speechThreshold * 1.45);
               if (rms >= strongOnsetThreshold) {
-                this._speechAttackStreak = Math.min(2, this._speechAttackStreak + 2);
-                if (this._speechAttackStreak >= 2 || this._speechHoldFrames > 0) {
+                this._speechAttackStreak = Math.min(3, this._speechAttackStreak + 2);
+                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
                   if (this._speechHoldFrames === 0 && this._preSpeechFrames.length > 0) {
                     preFramesToSend = this._preSpeechFrames;
                   }
@@ -350,7 +421,7 @@ class MeeraLiveClient {
                 }
               } else if (rms >= speechThreshold) {
                 this._speechAttackStreak++;
-                if (this._speechAttackStreak >= 2 || this._speechHoldFrames > 0) {
+                if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
                   if (this._speechHoldFrames === 0 && this._preSpeechFrames.length > 0) {
                     preFramesToSend = this._preSpeechFrames;
                   }
@@ -368,10 +439,10 @@ class MeeraLiveClient {
                 if (this._speechHoldFrames > 0) {
                   this._speechHoldFrames--;
                 } else {
-                  if (rms > 0.0005 && rms < 0.012) {
+                  if (rms > 0.0005 && rms < 0.018) {
                     this._noiseFloorRms = Math.max(
                       0.003,
-                      Math.min(0.010, this._noiseFloorRms * 0.94 + rms * 0.06)
+                      Math.min(0.013, this._noiseFloorRms * 0.94 + rms * 0.06)
                     );
                   }
                   frameToSend = new Float32Array(inputData.length);
@@ -396,7 +467,9 @@ class MeeraLiveClient {
             this.sendPcmFrame(frameToSend, isActiveSpeechFrame);
           };
 
-          this.setState('listening');
+          if (this.isActivated && this.ws === socket && this.currentState === 'connecting') {
+            this.setState('listening');
+          }
         } catch (audioErr) {
           console.error('[Meera Live] Audio initialization failed:', audioErr);
           this.onError(`Audio error: ${audioErr.message}`);
@@ -404,7 +477,8 @@ class MeeraLiveClient {
         }
       };
 
-      this.ws.onmessage = async (event) => {
+      socket.onmessage = async (event) => {
+        if (this.ws !== socket) return;
         try {
           const rawText = typeof event.data === 'string' ? event.data : await event.data.text();
           const msg = JSON.parse(rawText);
@@ -527,17 +601,21 @@ class MeeraLiveClient {
         }
       };
 
-      this.ws.onerror = (err) => {
+      socket.onerror = (err) => {
+        if (this.ws !== socket) return;
         console.error('[Meera Live] WebSocket transport error:', err);
         // Let onclose perform the reconnect. Calling disconnect here clears
         // isActivated and prevents the retry path from ever running.
         this.setState('disconnected');
       };
 
-      this.ws.onclose = () => {
+      socket.onclose = () => {
+        if (this.ws !== socket) return;
         console.log('[Meera Live] WebSocket closed');
         this.ws = null;
+        this.teardownAudio();
         if (this.isActivated) {
+          this.setState('disconnected');
           this.reconnectAttempts++;
           const delay = Math.min(5000, 450 * Math.pow(1.5, this.reconnectAttempts - 1));
           console.log(`[Meera Live] Reconnecting in ${(delay / 1000).toFixed(1)}s (attempt ${this.reconnectAttempts})...`);
@@ -559,24 +637,8 @@ class MeeraLiveClient {
 
   handleToolCall(msg) {
     const { callId, name, args } = msg;
-    console.log(`[Meera Live] Tool call triggered: ${name}`, args);
-
-    if (name === 'browserOpen' || name === 'openWebsite') {
-      let url = args?.url || 'https://youtube.com';
-      if (!url.startsWith('http://') && !url.startsWith('https://')) url = 'https://' + url;
-      try { window.open(url, '_blank'); } catch {}
-      this.sendToolResponse(callId, name, { result: `Opened ${url} in your browser.` });
-    } else if (name === 'browserSearch') {
-      const q = args?.query || '';
-      let url = `https://www.google.com/search?q=${encodeURIComponent(q)}`;
-      if (q.toLowerCase().includes('youtube') || q.toLowerCase().includes('video')) {
-        url = `https://www.youtube.com/results?search_query=${encodeURIComponent(q.replace(/youtube|search|find|play/gi, '').trim() || q)}`;
-      }
-      try { window.open(url, '_blank'); } catch {}
-      this.sendToolResponse(callId, name, { result: `Searching for "${q}" in your browser.` });
-    } else {
-      this.sendToolResponse(callId, name, { error: `Tool ${name} is handled locally.` });
-    }
+    console.log(`[Meera Live] Tool call forwarded: ${name}`, args);
+    this.sendToolResponse(callId, name, { error: `Tool ${name} is handled locally.` });
   }
 
   sendDiag(eventName, detail = {}) {
@@ -602,7 +664,7 @@ class MeeraLiveClient {
     if (this._isOutputDucked === nextDucked) return;
     this._isOutputDucked = nextDucked;
     if (!this.outputGainNode || !this.outputAudioCtx) return;
-    const targetGain = nextDucked ? 0.16 : 1.0;
+    const targetGain = nextDucked ? 0.24 : 1.0;
     try {
       const now = this.outputAudioCtx.currentTime;
       this.outputGainNode.gain.setTargetAtTime(targetGain, now, nextDucked ? 0.015 : 0.04);
@@ -720,52 +782,17 @@ class MeeraLiveClient {
     this.setState('disconnected');
 
     if (this.ws) {
-      try { this.ws.close(); } catch {}
+      const oldWs = this.ws;
       this.ws = null;
-    }
-    if (this.micStream) {
-      this.micStream.getTracks().forEach((track) => { try { track.stop(); } catch {} });
-      this.micStream = null;
-    }
-    if (this.micProcessorNode) {
-      try { this.micProcessorNode.disconnect(); } catch {}
-      this.micProcessorNode = null;
-    }
-    if (this.micMuteNode) {
-      try { this.micMuteNode.disconnect(); } catch {}
-      this.micMuteNode = null;
-    }
-    if (this.micFilterNode) {
-      try { this.micFilterNode.disconnect(); } catch {}
-      this.micFilterNode = null;
-    }
-    if (this.micSourceNode) {
-      try { this.micSourceNode.disconnect(); } catch {}
-      this.micSourceNode = null;
-    }
-    if (this.inputAudioCtx) {
-      try { this.inputAudioCtx.close(); } catch {}
-      this.inputAudioCtx = null;
-    }
-    if (this.outputAudioCtx) {
-      this.setOutputDucking(false);
       try {
-        if (this.playerWorkletNode) {
-          this.playerWorkletNode.port.postMessage({ type: 'clear' });
-          this.playerWorkletNode.disconnect();
-        }
+        oldWs.onopen = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        oldWs.close();
       } catch {}
-      this.playerWorkletNode = null;
-      this.workletReady = false;
-      try { this.outputAudioCtx.close(); } catch {}
-      this.outputAudioCtx = null;
     }
-
-    this.activeSources.forEach((src) => {
-      try { src.stop(); } catch {}
-    });
-    this.activeSources = [];
-    this.nextStartTime = 0;
+    this.teardownAudio();
     this._pendingPcmByte = null;
     this.serverTurnActive = false;
     this._lastAudioChunkAt = 0;

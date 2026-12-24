@@ -14,6 +14,9 @@
         },
         "title": {
           "type": "STRING"
+        },
+        "duration": {
+          "type": "INTEGER"
         }
       },
       "required": [
@@ -400,9 +403,6 @@
         "y": {
           "type": "INTEGER"
         },
-        "smooth": {
-          "type": "BOOLEAN"
-        },
         "pattern": {
           "type": "STRING",
           "description": "'point' (default), 'sweep', 'circle', 'random', or 'stop' (halts continuous sweep)."
@@ -426,10 +426,10 @@
       "type": "OBJECT",
       "properties": {
         "x": {
-          "type": "STRING"
+          "type": "NUMBER"
         },
         "y": {
-          "type": "STRING"
+          "type": "NUMBER"
         },
         "button": {
           "type": "STRING"
@@ -662,9 +662,6 @@
       "properties": {
         "filter": {
           "type": "STRING"
-        },
-        "include_background": {
-          "type": "BOOLEAN"
         }
       }
     }
@@ -845,12 +842,32 @@
   },
   {
     "name": "search_youtube",
-    "description": "Searches for a video, artist, or song on YouTube and opens the results page in the browser.",
+    "description": "Searches for a video, artist, or song on YouTube and plays the top matching video directly in the user's browser (or opens search results if results_only=true).",
     "parameters": {
       "type": "OBJECT",
       "properties": {
         "query": {
           "type": "STRING"
+        },
+        "results_only": {
+          "type": "BOOLEAN",
+          "description": "Set true ONLY if the user explicitly asks to see YouTube search results without auto-playing."
+        }
+      },
+      "required": [
+        "query"
+      ]
+    }
+  },
+  {
+    "name": "play_youtube_video",
+    "description": "Finds and directly plays the top matching song, bhajan, or video on YouTube inside the user's browser.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "query": {
+          "type": "STRING",
+          "description": "Song, artist, bhajan, or video query to search and play on YouTube."
         }
       },
       "required": [
@@ -993,6 +1010,10 @@
         "modifier": {
           "type": "STRING",
           "description": "Speed adjustment: 'slower', 'faster', or 'default'."
+        },
+        "over": {
+          "type": "STRING",
+          "description": "Optional target element/panel name to hover the cursor over before scrolling (e.g. 'chat list', 'sidebar', 'Code')."
         }
       }
     }
@@ -1091,6 +1112,152 @@
       "required": [
         "query"
       ]
+    }
+  },
+  {
+    "name": "browser_open",
+    "description": "Opens or navigates to a website/URL in MEERA's visible interactive browser (with persistent login profile) for multi-step web automation, clicking, form filling, and reading.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "url": {
+          "type": "STRING",
+          "description": "Website URL or name (e.g. 'https://github.com', 'youtube', 'amazon.in')."
+        },
+        "new_tab": {
+          "type": "BOOLEAN",
+          "description": "Open in a new browser tab if true (default false)."
+        }
+      },
+      "required": ["url"]
+    }
+  },
+  {
+    "name": "browser_read",
+    "description": "Extracts structured DOM interactive elements ([#1], [#2]...), Accessibility Tree outline, open tabs, and readable text from the active MEERA Browser page.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "include_ax_tree": {
+          "type": "BOOLEAN",
+          "description": "Include summarized Accessibility Tree (default true)."
+        },
+        "max_text_chars": {
+          "type": "INTEGER",
+          "description": "Maximum readable text characters to extract (default 2600)."
+        },
+        "max_elements": {
+          "type": "INTEGER",
+          "description": "Maximum indexed interactive elements to list (default 110)."
+        }
+      }
+    }
+  },
+  {
+    "name": "browser_click",
+    "description": "Clicks any link, button, tab, checkbox, or menu item in MEERA Browser by #element_id (from browser_read) or visible label/text. Refuses high-risk checkout/delete/sign-out actions unless confirm_risky=true.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "element_id": {
+          "type": "INTEGER",
+          "description": "Numeric element ID [#N] returned by browser_read."
+        },
+        "target": {
+          "type": "STRING",
+          "description": "Visible text, aria-label, or button name if element_id is omitted."
+        },
+        "double_click": {
+          "type": "BOOLEAN",
+          "description": "Set true to double-click."
+        },
+        "confirm_risky": {
+          "type": "BOOLEAN",
+          "description": "Set true ONLY after Sourabh confirms risky actions like buy, pay, delete, or sign out."
+        }
+      }
+    }
+  },
+  {
+    "name": "browser_type",
+    "description": "Types into any search box, text input, editor, or selects a <select> dropdown option in MEERA Browser by #element_id or field name/placeholder (blocks password fields for safety).",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "element_id": {
+          "type": "INTEGER",
+          "description": "Numeric element ID [#N] from browser_read."
+        },
+        "field": {
+          "type": "STRING",
+          "description": "Field placeholder, label, or aria-label if element_id is omitted."
+        },
+        "text": {
+          "type": "STRING",
+          "description": "Text to type or dropdown option to pick."
+        },
+        "clear": {
+          "type": "BOOLEAN",
+          "description": "Clear existing field value before typing (default true)."
+        },
+        "press_enter": {
+          "type": "BOOLEAN",
+          "description": "Press Enter after typing (default false)."
+        }
+      },
+      "required": ["text"]
+    }
+  },
+  {
+    "name": "browser_action",
+    "description": "Controls scrolling, keyboard keys, tabs, history, waiting, and deep text/link extraction in MEERA Browser.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "kind": {
+          "type": "STRING",
+          "description": "Action kind: 'scroll', 'key', 'tabs', 'wait', 'back', 'forward', 'reload', or 'extract'."
+        },
+        "direction": {
+          "type": "STRING",
+          "description": "For kind='scroll': 'down', 'up', 'top', or 'bottom'."
+        },
+        "amount": {
+          "type": "INTEGER",
+          "description": "Scroll pixel distance (default 560)."
+        },
+        "key": {
+          "type": "STRING",
+          "description": "For kind='key': 'Enter', 'Tab', 'Escape', 'PageDown', 'PageUp', 'ArrowDown', 'ArrowUp', 'Backspace'."
+        },
+        "tab_action": {
+          "type": "STRING",
+          "description": "For kind='tabs': 'list', 'switch', 'new', or 'close'."
+        },
+        "tab_query": {
+          "type": "STRING",
+          "description": "Tab number, title substring, URL substring, or URL for new tab."
+        },
+        "text": {
+          "type": "STRING",
+          "description": "Text to wait for when kind='wait'."
+        }
+      },
+      "required": ["kind"]
+    }
+  },
+  {
+    "name": "browser_switch_tab",
+    "description": "Instantly switches to an already-open Chrome, Microsoft Edge, Brave, or MEERA Browser tab matching a site or title (e.g. 'github', 'youtube', 'gmail') via Windows UIA.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "query": {
+          "type": "STRING",
+          "description": "Site name, domain, or tab title substring (e.g. 'github', 'youtube')."
+        }
+      },
+      "required": ["query"]
     }
   }
 ]
