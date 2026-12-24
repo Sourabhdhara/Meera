@@ -188,18 +188,60 @@ export function parsePilotPlannerSteps(raw: string): { thought: string; steps: P
   }
 }
 
-function buildCompactUiaDigest(elements: UIElement[], sw: number, sh: number, texts?: string[]): string {
+function uiaElementFingerprint(el: UIElement): string {
+  const label = (el.name || el.auto_id || "").replace(/\s+/g, " ").trim().toLowerCase().slice(0, 40);
+  return `${el.type}|${label}|${Math.round(el.cx / 18)}|${Math.round(el.cy / 18)}`;
+}
+
+function tokenizeTitle(s: string): string[] {
+  return String(s || "")
+    .toLowerCase()
+    .split(/[^a-z0-9\u0900-\u097F]+/)
+    .filter((w) => w.length >= 3 && !["window", "running", "app", "the", "and", "for", "with"].includes(w));
+}
+
+function sharesMeaningfulToken(a: string, b: string): boolean {
+  const ta = tokenizeTitle(a);
+  const tb = new Set(tokenizeTitle(b));
+  return ta.some((t) => tb.has(t));
+}
+
+function findElementAtPoint(elements: UIElement[], cx: number, cy: number): { exact?: UIElement; nearest?: UIElement; dist?: number } {
+  const fg = elements.filter((e) => !e.is_taskbar && e.bounds.width > 0 && e.bounds.height > 0);
+  const containing = fg
+    .filter((e) => cx >= e.bounds.x && cx <= e.bounds.x + e.bounds.width && cy >= e.bounds.y && cy <= e.bounds.y + e.bounds.height)
+    .sort((a, b) => (a.bounds.width * a.bounds.height) - (b.bounds.width * b.bounds.height));
+  if (containing.length > 0) return { exact: containing[0] };
+
+  let nearest: UIElement | undefined;
+  let minDist = Infinity;
+  for (const e of fg) {
+    const d = Math.hypot(e.cx - cx, e.cy - cy);
+    if (d < minDist) {
+      minDist = d;
+      nearest = e;
+    }
+  }
+  return nearest && minDist <= 70 ? { nearest, dist: Math.round(minDist) } : {};
+}
+
+function buildCompactUiaDigest(elements: UIElement[], sw: number, sh: number, texts?: string[], newIds?: Set<number>): string {
   const valid = elements.filter((el) => {
     if (!el.is_enabled) return false;
     if (el.bounds.width <= 1 || el.bounds.height <= 1) return false;
     if (el.cx < 0 || el.cy < 0 || el.cx > sw || el.cy > sh) return false;
     return Boolean(el.name?.trim() || el.type === "Edit" || el.type === "ComboBox" || el.type === "Button" || el.is_taskbar);
   });
-  const fgEls = valid.filter((el) => !el.is_taskbar && el.class_name !== "Shell_TrayWnd").slice(0, 40);
+  const allFg = valid.filter((el) => !el.is_taskbar && el.class_name !== "Shell_TrayWnd");
+  if (newIds && newIds.size > 0) {
+    allFg.sort((a, b) => Number(newIds.has(b.id)) - Number(newIds.has(a.id)));
+  }
+  const fgEls = allFg.slice(0, 40);
   const trayEls = valid.filter((el) => el.is_taskbar || el.class_name === "Shell_TrayWnd").slice(0, 24);
   const fmt = (el: UIElement) => {
+    const tag = newIds?.has(el.id) ? "[NEW] " : "";
     const label = (el.name || "(icon/unlabeled badge)").replace(/\s+/g, " ").slice(0, 46);
-    return `[${el.id}] ${el.type} "${label}" @(${el.cx},${el.cy})`;
+    return `${tag}[${el.id}] ${el.type} "${label}" @(${el.cx},${el.cy})`;
   };
   const sections: string[] = [];
   if (fgEls.length > 0) sections.push("FOREGROUND CONTROLS:\n" + fgEls.map(fmt).join("\n"));
@@ -250,10 +292,25 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
   let lastSig = "";
   let repeatedSigCount = 0;
   let stallWarning = "";
-  let prevWinTitle = "";
-  let prevUiaCount = -1;
-  let prevWasClick = false;
   let forceSomNext = false;
+  let workingWinTitle = opts.appOrWindow?.trim() || "";
+  let noChangeClickStreak = 0;
+  let prevSnapshot: {
+    hwnd: number;
+    title: string;
+    elementKeys: Set<string>;
+    textsSig: string;
+  } | null = null;
+  let lastClickInfo: {
+    action: string;
+    label: string;
+    cx: number;
+    cy: number;
+    wasTaskbar: boolean;
+    sourceWinTitle: string;
+    sourceHwnd: number;
+  } | null = null;
+  let lastStepSwitchedWindow = false;
 
   opts.onLog?.("DESKTOP_PILOT_STARTED", {
     id: token.id,
@@ -266,16 +323,20 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
 
   const runPromise = (async (): Promise<DesktopPilotResult> => {
   try {
+    // Warm up persistent cursor HUD & UIA daemons in parallel while focusing/launching the target app
+    void inputEng.warmupPointerHud();
+    void uiaEng.warmup();
+
     if (opts.appOrWindow && opts.appOrWindow.trim()) {
       const target = opts.appOrWindow.trim();
       const focusRes = await winEng.focus(target);
       if (focusRes.ok) {
         history.push(`Pre-step focus_window("${target}") -> focused`);
-        await sleep(350);
+        await sleep(220);
       } else {
         const launchRes = sysEng.launch(target);
         history.push(`Pre-step launch_app("${target}") -> ${launchRes.ok ? "launched" : (launchRes.error || "failed")}`);
-        await sleep(1100);
+        await sleep(950);
       }
     }
 
@@ -293,7 +354,8 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         };
       }
 
-      if (await uiaEng.hasVisiblePasswordField()) {
+      let uiaData = await uiaEng.getForegroundElements();
+      if (uiaData.ok && uiaData.elements.some((e) => e.is_password)) {
         opts.onLog?.("DESKTOP_PILOT_PASSWORD_BLOCKED", { id: token.id, step: stepsExecuted + 1 });
         return {
           ok: false,
@@ -304,36 +366,126 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         };
       }
 
-      const [dims, uiaData] = await Promise.all([
-        screenEng.getDimensions(),
-        uiaEng.getForegroundElements()
-      ]);
-      const sw = dims.width || 1920;
-      const sh = dims.height || 1080;
-      const winTitle = uiaData.title || "(Unknown Foreground Window)";
-      const fgOnlyCount = (uiaData.elements || []).filter((e) => !e.is_taskbar).length;
+      let winTitle = uiaData.title || "(Unknown Foreground Window)";
 
-      // Check whether the previous click changed foreground UI; if not, auto-enable Set-of-Marks badges
-      if (prevWasClick && prevWinTitle) {
-        const uiChanged = winTitle !== prevWinTitle || Math.abs(fgOnlyCount - prevUiaCount) >= 2;
+      // Dynamic Window-Focus Self-Check: if an in-window action unexpectedly knocked focus onto an unrelated background window, auto-recover focus!
+      if (prevSnapshot && !lastClickInfo?.wasTaskbar && !lastStepSwitchedWindow) {
+        const expectedRef = workingWinTitle || prevSnapshot.title;
+        const driftedHwnd = prevSnapshot.hwnd > 0 && uiaData.hwnd > 0 && uiaData.hwnd !== prevSnapshot.hwnd;
+        const driftedTitle = Boolean(expectedRef) && !sharesMeaningfulToken(expectedRef, winTitle);
+        const goalExpectsCurrent = sharesMeaningfulToken(goal, winTitle) || (lastClickInfo ? sharesMeaningfulToken(lastClickInfo.label, winTitle) : false);
+
+        if (driftedHwnd && driftedTitle && !goalExpectsCurrent) {
+          const openWins = await winEng.listWindows().catch(() => []);
+          const targetStillOpen = openWins.find((w) =>
+            (expectedRef && sharesMeaningfulToken(expectedRef, w.title)) ||
+            (opts.appOrWindow && sharesMeaningfulToken(opts.appOrWindow, w.title))
+          );
+          if (targetStillOpen) {
+            const slippedToTitle = winTitle;
+            const refQuery = targetStillOpen.title || expectedRef;
+            const refRes = await winEng.focus(refQuery).catch(() => ({ ok: false }));
+            if (refRes.ok) {
+              await sleep(200);
+              const refreshed = await uiaEng.getForegroundElements();
+              if (refreshed.ok) uiaData = refreshed;
+              winTitle = uiaData.title || winTitle;
+              opts.onLog?.("DESKTOP_PILOT_FOCUS_RECOVERED", {
+                id: token.id,
+                step: stepsExecuted,
+                slippedTo: slippedToTitle,
+                recoveredTo: winTitle
+              });
+              history.push(`Auto-recovery: last step slipped focus to '${slippedToTitle}'; restored foreground focus to '${winTitle}'.`);
+              stallWarning =
+                `FOCUS RECOVERY: Your last action ${lastClickInfo ? `${lastClickInfo.action} ('${lastClickInfo.label}') at (${lastClickInfo.cx},${lastClickInfo.cy}) ` : ""}` +
+                `missed the target window and slipped focus to '${slippedToTitle}'. Focus was restored to "${winTitle}". ` +
+                `Do NOT repeat those coordinates — use exact click_mark [N] or click_uia [id]!`;
+              forceSomNext = true;
+            }
+          }
+        }
+      }
+
+      if (uiaData.hwnd > 0 && uiaData.title && (!workingWinTitle || lastStepSwitchedWindow || (lastClickInfo?.wasTaskbar) || sharesMeaningfulToken(workingWinTitle, uiaData.title))) {
+        workingWinTitle = uiaData.title;
+      }
+
+      let sw = uiaData.screen_width || 0;
+      let sh = uiaData.screen_height || 0;
+      if (!sw || !sh) {
+        const dims = await screenEng.getDimensions();
+        sw = dims.width || 1920;
+        sh = dims.height || 1080;
+      }
+
+      const curFgEls = (uiaData.elements || []).filter((e) => !e.is_taskbar);
+      const curKeys = new Set(curFgEls.map(uiaElementFingerprint));
+      const curTextsSig = (uiaData.texts || []).slice(0, 15).join("|");
+      const newElementIds = new Set<number>();
+
+      // Dynamic Post-Click Change & Hit Verification
+      if (prevSnapshot) {
+        for (const el of curFgEls) {
+          if (!prevSnapshot.elementKeys.has(uiaElementFingerprint(el))) {
+            newElementIds.add(el.id);
+          }
+        }
+      }
+
+      if (lastClickInfo && prevSnapshot) {
+        let removedCount = 0;
+        for (const oldKey of prevSnapshot.elementKeys) {
+          if (!curKeys.has(oldKey)) removedCount++;
+        }
+        const hwndChanged = uiaData.hwnd > 0 && prevSnapshot.hwnd > 0 && uiaData.hwnd !== prevSnapshot.hwnd;
+        const titleChanged = winTitle !== prevSnapshot.title;
+        const textChanged = curTextsSig !== prevSnapshot.textsSig;
+        const uiChanged = hwndChanged || titleChanged || newElementIds.size > 0 || removedCount > 0 || textChanged;
+
         if (!uiChanged) {
+          noChangeClickStreak++;
           forceSomNext = true;
+          const hit = findElementAtPoint(uiaData.elements || [], lastClickInfo.cx, lastClickInfo.cy);
+          const hitDesc = hit.exact
+            ? `on [${hit.exact.id}] ${hit.exact.type} "${hit.exact.name || "(unlabeled)"}"`
+            : hit.nearest
+              ? `empty/gap (${hit.dist}px from [${hit.nearest.id}] ${hit.nearest.type} "${hit.nearest.name || "(unlabeled)"}")`
+              : `no interactive UIA control at that point`;
+
+          let openWinNote = "";
+          if (noChangeClickStreak >= 2 || (workingWinTitle && !sharesMeaningfulToken(workingWinTitle, winTitle))) {
+            const openWins = await winEng.listWindows().catch(() => []);
+            if (openWins.length > 0) {
+              openWinNote = ` | OPEN WINDOWS: ${openWins.slice(0, 6).map((w) => `"${w.title}"`).join(", ")}`;
+            }
+          }
+
           if (!stallWarning) {
             stallWarning =
-              `Last click did NOT open any new popup/window (still "${winTitle}"). ` +
-              `Every interactive control now has a crisp red Set-of-Marks badge [N] on its TOP-LEFT corner — pick action="click_mark" with exact mark_id!`;
+              `SELF-CHECK (${noChangeClickStreak} click(s) with no UI change): ` +
+              `1) WINDOW: Active foreground is "${winTitle}"${workingWinTitle ? ` (working app: "${workingWinTitle}")` : ""}${openWinNote}. ` +
+              `2) CLICK HIT: Last ${lastClickInfo.action} "${lastClickInfo.label}" at (${lastClickInfo.cx},${lastClickInfo.cy}) landed ${hitDesc}, and NOTHING changed on screen. ` +
+              `3) ACTION: Check you are in the right window first (call focus_window if needed). Otherwise do NOT click the same spot — pick an exact Set-of-Marks badge [N] (click_mark) or uia_id, or try double_click / hotkey / scroll.`;
           }
         } else {
+          noChangeClickStreak = 0;
           forceSomNext = false;
         }
-      } else {
+      } else if (!stallWarning) {
         forceSomNext = false;
       }
-      prevWinTitle = winTitle;
-      prevUiaCount = fgOnlyCount;
-      prevWasClick = false;
 
-      const somElements = filterClickableSomElements(uiaData.elements || [], sw);
+      prevSnapshot = {
+        hwnd: uiaData.hwnd,
+        title: winTitle,
+        elementKeys: curKeys,
+        textsSig: curTextsSig
+      };
+      lastClickInfo = null;
+      lastStepSwitchedWindow = false;
+
+      const somElements = filterClickableSomElements(uiaData.elements || [], sw, newElementIds);
       const unnamedCount = somElements.filter((e) => !e.name?.trim()).length;
       const useSom = somElements.length > 0 && (forceSomNext || unnamedCount > 0 || /icon|tray|settings|wi-?fi|sound|volume|bluetooth/i.test(goal));
 
@@ -364,7 +516,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         };
       }
 
-      const uiaDigest = buildCompactUiaDigest(uiaData.elements || [], sw, sh, uiaData.texts);
+      const uiaDigest = buildCompactUiaDigest(uiaData.elements || [], sw, sh, uiaData.texts, newElementIds);
       const recentHistText = history.length > 0 ? history.slice(-6).map((h, i) => `${i + 1}. ${h}`).join("\n") : "(none yet)";
       const resumeVerifyBlock =
         cycle === 1 && resumeCp
@@ -569,7 +721,15 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
           }
           const btn = plan.action === "right_click" ? "right" : "left";
           const clicks = plan.action === "double_click" ? 2 : 1;
-          prevWasClick = true;
+          lastClickInfo = {
+            action: plan.action,
+            label: stepLabel,
+            cx: coords.cx,
+            cy: coords.cy,
+            wasTaskbar: Boolean(targetUiaEl?.is_taskbar),
+            sourceWinTitle: winTitle,
+            sourceHwnd: uiaData.hwnd
+          };
           const clickRes = await inputEng.click(coords.cx, coords.cy, btn, clicks, true, {
             label: `Pilot ${stepsExecuted}/${maxSteps}: ${stepLabel}`.slice(0, 48),
             bounds: coords.bounds
@@ -584,9 +744,9 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
             };
           }
           outcome = clickRes.ok ? `clicked (${coords.cx},${coords.cy})` : (clickRes.result || "click failed");
-          await sleep(parsedBatch.steps.length > 1 ? 260 : 520);
+          await sleep(parsedBatch.steps.length > 1 ? 120 : 240);
         } else if (plan.action === "type_text" || plan.action === "paste_text") {
-          prevWasClick = false;
+          lastClickInfo = null;
           const coords = resolveClickCoords();
           if (coords) {
             const focusClick = await inputEng.click(coords.cx, coords.cy, "left", 1, true, {
@@ -596,7 +756,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
             if (focusClick.aborted) {
               return { ok: false, status: "aborted_by_user", stepsExecuted, summary: "Desktop Pilot aborted by user.", history };
             }
-            await sleep(160);
+            await sleep(80);
           }
           const payload = String(plan.text || "");
           if (!payload) {
@@ -608,9 +768,10 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
             ? await inputEng.pasteText(payload)
             : await inputEng.typeText(payload);
           outcome = typeRes.ok ? `entered "${payload.slice(0, 40)}"` : (typeRes.result || "input blocked/failed");
-          await sleep(360);
+          await sleep(160);
         } else if (plan.action === "hotkey") {
-          prevWasClick = false;
+          lastClickInfo = null;
+          lastStepSwitchedWindow = /win|alt\+tab|alt\+f4/i.test(String(plan.text || ""));
           const keys = String(plan.text || "").trim();
           if (!keys) {
             stallWarning = "hotkey requires 'text' like 'ctrl+l' or 'enter'.";
@@ -618,10 +779,10 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
           }
           const hkRes = await inputEng.pressHotkey(keys);
           outcome = hkRes.ok ? `hotkey "${keys}"` : (hkRes.result || "hotkey failed");
-          await sleep(450);
+          await sleep(220);
           stopBatch = true;
         } else if (plan.action === "scroll") {
-          prevWasClick = false;
+          lastClickInfo = null;
           let overEl = typeof plan.over_uia_id === "number"
             ? (uiaData.elements || []).find((e) => e.id === plan.over_uia_id)
             : undefined;
@@ -631,30 +792,32 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
           }
           if (overEl) {
             await inputEng.moveMouse(overEl.cx, overEl.cy, { label: `Hover ${overEl.name || "area"}`.slice(0, 40), state: "moving" });
-            await sleep(120);
+            await sleep(60);
           }
           const clicks = Number.isFinite(plan.scroll_clicks) ? Number(plan.scroll_clicks) : -4;
           const scRes = await inputEng.scroll(clicks);
           outcome = scRes.ok ? `scrolled ${clicks}${overEl ? ` over "${overEl.name || overEl.id}"` : ""}` : "scroll failed";
-          await sleep(420);
+          await sleep(180);
         } else if (plan.action === "launch_app") {
-          prevWasClick = false;
+          lastClickInfo = null;
+          lastStepSwitchedWindow = true;
           const appName = String(plan.text || "").trim();
           const lRes = sysEng.launch(appName);
           outcome = lRes.ok ? `launched "${appName}"` : (lRes.error || "launch failed");
-          await sleep(1200);
+          await sleep(1000);
           stopBatch = true;
         } else if (plan.action === "focus_window") {
-          prevWasClick = false;
+          lastClickInfo = null;
+          lastStepSwitchedWindow = true;
           const query = String(plan.text || "").trim();
           const fRes = await winEng.focus(query);
           outcome = fRes.ok ? `focused "${query}"` : (fRes.error || "focus failed");
-          await sleep(450);
+          await sleep(240);
           stopBatch = true;
         } else if (plan.action === "wait") {
-          prevWasClick = false;
-          await sleep(900);
-          outcome = "waited 900ms";
+          lastClickInfo = null;
+          await sleep(700);
+          outcome = "waited 700ms";
           stopBatch = true;
         } else {
           stallWarning = `Unsupported action '${plan.action}'. Use one of the documented actions.`;

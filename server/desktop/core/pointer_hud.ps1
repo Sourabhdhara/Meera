@@ -26,6 +26,10 @@ public class MeeraHudWin32 {
     [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
     [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
     [DllImport("user32.dll")] public static extern void mouse_event(uint f, int x, int y, uint d, int e);
+    [DllImport("user32.dll")] public static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
 
     [StructLayout(LayoutKind.Sequential)]
     public struct POINT { public int X; public int Y; }
@@ -69,8 +73,8 @@ public class MeeraHudWin32 {
             double ctrlX = (startX + targetX) / 2.0 + (nx * arcAmp);
             double ctrlY = (startY + targetY) / 2.0 + (ny * arcAmp);
 
-            int steps = 20;
-            int totalMs = (int)Math.Min(420.0, Math.Max(260.0, 260.0 + dist * 0.12));
+            int steps = 16;
+            int totalMs = (int)Math.Min(320.0, Math.Max(200.0, 200.0 + dist * 0.10));
             int sleepMs = Math.Max(10, totalMs / steps);
 
             long escT1 = 0;
@@ -163,6 +167,48 @@ public class MeeraHudWin32 {
                 "\",\"state\":\"" + endState + "\",\"dur\":\"" + sec + "\",\"linger\":" + lingerMs + "}";
             LineQueue.Enqueue(json);
             WriteStdoutLine("HUD_CLICK_DONE:" + (reqId ?? "") + ":" + res);
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    public static void SendHotkeyAsync(string reqId, int[] codes, bool[] ext) {
+        Thread t = new Thread(() => {
+            string status = "OK";
+            try {
+                IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+                if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+                for (int i = 0; i < codes.Length; i++) {
+                    uint fl = (ext != null && i < ext.Length && ext[i]) ? 1u : 0u;
+                    keybd_event((byte)codes[i], 0, fl, UIntPtr.Zero);
+                }
+                Thread.Sleep(25);
+                for (int i = codes.Length - 1; i >= 0; i--) {
+                    uint fl = (ext != null && i < ext.Length && ext[i]) ? 3u : 2u;
+                    keybd_event((byte)codes[i], 0, fl, UIntPtr.Zero);
+                }
+                if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+            } catch {
+                status = "ERROR";
+            }
+            WriteStdoutLine("HUD_CMD_DONE:" + (reqId ?? "") + ":" + status);
+        });
+        t.IsBackground = true;
+        t.Start();
+    }
+
+    public static void ScrollAsync(string reqId, int bursts, int amount) {
+        Thread t = new Thread(() => {
+            string status = "OK";
+            try {
+                for (int i = 0; i < bursts; i++) {
+                    mouse_event(0x0800, 0, 0, unchecked((uint)amount), 0);
+                    if (i + 1 < bursts) Thread.Sleep(10);
+                }
+            } catch {
+                status = "ERROR";
+            }
+            WriteStdoutLine("HUD_CMD_DONE:" + (reqId ?? "") + ":" + status);
         });
         t.IsBackground = true;
         t.Start();
@@ -506,6 +552,34 @@ function Invoke-HudCommand([string]$jsonLine) {
             $script:isShowing = $false
             Clear-TrailEffects
             $window.Hide()
+            return
+        }
+        if ($c.cmd -eq "clipboard_set") {
+            $reqId = [string]$c.reqId
+            try {
+                if ($c.clear) {
+                    [System.Windows.Forms.Clipboard]::Clear()
+                } else {
+                    $bytes = [System.Convert]::FromBase64String([string]$c.b64)
+                    $str = [System.Text.Encoding]::UTF8.GetString($bytes)
+                    [System.Windows.Forms.Clipboard]::SetText($str)
+                }
+                [MeeraHudWin32]::WriteStdoutLine("HUD_CMD_DONE:" + $reqId + ":OK")
+            } catch {
+                [MeeraHudWin32]::WriteStdoutLine("HUD_CMD_DONE:" + $reqId + ":ERROR")
+            }
+            return
+        }
+        if ($c.cmd -eq "hotkey") {
+            $reqId = [string]$c.reqId
+            [int[]]$codes = @($c.codes | ForEach-Object { [int]$_ })
+            [bool[]]$ext = @($c.ext | ForEach-Object { [bool]$_ })
+            [MeeraHudWin32]::SendHotkeyAsync($reqId, $codes, $ext)
+            return
+        }
+        if ($c.cmd -eq "scroll") {
+            $reqId = [string]$c.reqId
+            [MeeraHudWin32]::ScrollAsync($reqId, [int]$c.bursts, [int]$c.amount)
             return
         }
         if ($c.cmd -eq "show" -or $c.cmd -eq "glide_click") {

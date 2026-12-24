@@ -217,7 +217,7 @@ public class WinDesktopManager {
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
         t.Join();
-        return true;
+        return GetForegroundWindow() == target;
     }
 
     public static bool Minimize(string query, out string foundTitle) {
@@ -429,7 +429,11 @@ export class WindowEngine {
       return { ok: true, result: `Successfully brought window '${matched || titleQuery}' to foreground.` };
     }
 
-    return { ok: false, error: `Window matching '${titleQuery}' not found or could not be activated.` };
+    const openWins = await this.listWindows().catch(() => []);
+    const winHint = openWins.length > 0
+      ? ` Currently open windows: ${openWins.slice(0, 8).map((w) => `"${w.title}"`).join(", ")}.`
+      : "";
+    return { ok: false, error: `Window matching '${titleQuery}' not found or could not be activated.${winHint}` };
   }
 
   public async minimize(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {

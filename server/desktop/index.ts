@@ -10,7 +10,7 @@ export { ScreenEngine } from "./core/screen";
 export { ScriptEngine } from "./core/script";
 export { CompanionEngine } from "./core/companion";
 export { NetworkEngine } from "./core/network";
-export { UIAutomationEngine, type UIElement } from "./core/uia";
+export { UIAutomationEngine, shutdownUiaDaemon, type UIElement } from "./core/uia";
 export { BrowserEngine, getSharedBrowserEngine, shutdownBrowserEngine, type BrowserInteractiveElement, type BrowserTabInfo } from "./core/browser";
 export { filterClickableSomElements, resolveUiaThenOcrTarget, type UnifiedPerceptionMatch } from "./core/perception";
 export { BaseTool } from "./base";

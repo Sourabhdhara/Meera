@@ -36,6 +36,8 @@ export interface ForegroundUIAData {
   hwnd: number;
   title: string;
   class_name: string;
+  screen_width?: number;
+  screen_height?: number;
   elements: UIElement[];
   texts?: string[];
   result?: string;
@@ -51,210 +53,29 @@ export interface UIAMatchResult {
   score?: number;
 }
 
-const UIA_FOREGROUND_PS = `
+const UIA_DAEMON_PS = `
 $ProgressPreference = 'SilentlyContinue';
+$ErrorActionPreference = 'SilentlyContinue';
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 
-Add-Type @"
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-using System.Threading;
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase -ErrorAction SilentlyContinue
 
-public class WinUiaCore {
-    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
-    [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop);
-    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
-    [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
-    [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
-    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
-    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-    [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
-    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+$refAsm = @(
+    "Accessibility",
+    ([System.Windows.Automation.AutomationElement].Assembly.Location),
+    ([System.Windows.Automation.ControlType].Assembly.Location),
+    ([System.Windows.Rect].Assembly.Location)
+) | Where-Object { $_ } | Select-Object -Unique
 
-    private static bool IsSelfOrShellWindow(IntPtr hWnd, string winTitle, string winCls) {
-        if (string.IsNullOrWhiteSpace(winTitle)) return true;
-        if (winCls == "Progman" || winCls == "WorkerW" || winCls == "Shell_TrayWnd" || winCls == "Default IME" || winCls == "MSCTFIME UI") return true;
-        if ((GetWindowLong(hWnd, -20) & 0x80) != 0) return true; // WS_EX_TOOLWINDOW (overlays / HUD)
-        string tl = winTitle.Trim().ToLowerInvariant();
-        if (tl == "meera" || tl.StartsWith("meera companion") || tl.StartsWith("meera -")) return true;
-        return false;
-    }
-
-    public static IntPtr DetectForegroundWindow(out string title, out string className, out uint pid) {
-        SetProcessDPIAware();
-        IntPtr result = IntPtr.Zero;
-        string t = "";
-        string c = "";
-        uint p = 0;
-
-        Thread th = new Thread(() => {
-            IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
-            if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
-
-            IntPtr fg = GetForegroundWindow();
-            if (fg != IntPtr.Zero && IsWindowVisible(fg) && !IsIconic(fg)) {
-                var sb = new StringBuilder(256);
-                GetWindowText(fg, sb, 256);
-                string fgTitle = sb.ToString().Trim();
-                var csb = new StringBuilder(128);
-                GetClassName(fg, csb, 128);
-                string fgCls = csb.ToString();
-                if (!IsSelfOrShellWindow(fg, fgTitle, fgCls)) {
-                    result = fg;
-                    t = fgTitle;
-                    c = fgCls;
-                    GetWindowThreadProcessId(fg, out p);
-                    if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
-                    return;
-                }
-            }
-
-            if (hDesk != IntPtr.Zero) {
-                EnumDesktopWindows(hDesk, (hWnd, lParam) => {
-                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
-                    var sb = new StringBuilder(256);
-                    GetWindowText(hWnd, sb, 256);
-                    string winTitle = sb.ToString().Trim();
-                    var csb = new StringBuilder(128);
-                    GetClassName(hWnd, csb, 128);
-                    string winCls = csb.ToString();
-                    if (IsSelfOrShellWindow(hWnd, winTitle, winCls)) return true;
-
-                    result = hWnd;
-                    t = winTitle;
-                    c = winCls;
-                    GetWindowThreadProcessId(hWnd, out p);
-                    return false;
-                }, IntPtr.Zero);
-                CloseDesktop(hDesk);
-            }
-        });
-
-        th.SetApartmentState(ApartmentState.STA);
-        th.Start();
-        th.Join();
-
-        title = t;
-        className = c;
-        pid = p;
-        return result;
-    }
-}
-"@ -ErrorAction SilentlyContinue
-
-$title = ""
-$cls = ""
-[uint32]$pidVal = 0
-$hwnd = [WinUiaCore]::DetectForegroundWindow([ref]$title, [ref]$cls, [ref]$pidVal)
-
-if ($hwnd -eq [IntPtr]::Zero) {
-    Write-Output '{"hwnd":0,"title":"","elements":[]}'
-    exit 0
-}
-
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction SilentlyContinue
-
-$root = $null
-try {
-    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
-} catch {
-    Write-Output '{"hwnd":0,"title":"","elements":[]}'
-    exit 0
-}
-
-if (-not $root) {
-    Write-Output '{"hwnd":0,"title":"","elements":[]}'
-    exit 0
-}
-
-if (-not $title) {
-    try { $title = $root.Current.Name } catch {}
-}
-
-$cond = [System.Windows.Automation.Condition]::TrueCondition
-$scope = [System.Windows.Automation.TreeScope]::Descendants
-
-$rawElements = $null
-try {
-    $rawElements = $root.FindAll($scope, $cond)
-} catch {
-    [PSCustomObject]@{ hwnd = $hwnd.ToInt64(); title = [string]$title; elements = @() } | ConvertTo-Json -Compress
-    exit 0
-}
-
-$interactiveTypes = @(
-    "Button", "Edit", "ComboBox", "CheckBox", "RadioButton", 
-    "MenuItem", "Menu", "Hyperlink", "TabItem", "ListItem", 
-    "SplitButton", "ToolBar", "Slider", "TreeItem"
-)
-
-$outItems = @()
-$outTexts = @()
-$isBrowser = ($cls -eq "Chrome_WidgetWin_1")
-$idx = 1
-
-foreach ($el in $rawElements) {
-    try {
-        $c = $el.Current
-        if ($c.IsOffscreen) { continue }
-        
-        $w = [int]$c.BoundingRectangle.Width
-        $h = [int]$c.BoundingRectangle.Height
-        if ($w -le 0 -or $h -le 0) { continue }
-
-        $type = $c.ControlType.ProgrammaticName -replace "ControlType.", ""
-        $name = [string]($c.Name -replace '[\\x00-\\x1F]', ' ')
-        $name = $name.Trim()
-        $autoId = [string]($c.AutomationId -replace '[\\x00-\\x1F]', ' ')
-        $autoId = $autoId.Trim()
-        $clsName = [string]($c.ClassName -replace '[\\x00-\\x1F]', ' ')
-        $clsName = $clsName.Trim()
-
-        if (-not $isBrowser -and $type -eq "Text" -and $name -and $name.Length -le 120 -and ($name -match '[A-Za-z0-9]') -and ($outTexts -notcontains $name) -and $outTexts.Count -lt 15) {
-            $outTexts += $name
-        }
-
-        if ($type -eq "Document" -and $isBrowser) { continue }
-
-        if ($name -or $autoId -or ($type -in $interactiveTypes)) {
-            $x = [int]$c.BoundingRectangle.X
-            $y = [int]$c.BoundingRectangle.Y
-            $cx = [int]($x + ($w / 2.0))
-            $cy = [int]($y + ($h / 2.0))
-
-            $outItems += [PSCustomObject]@{
-                id = $idx
-                name = $name
-                type = $type
-                auto_id = $autoId
-                class_name = $clsName
-                is_enabled = [bool]$c.IsEnabled
-                is_password = [bool]$c.IsPassword
-                is_taskbar = $false
-                x = $x
-                y = $y
-                w = $w
-                h = $h
-                cx = $cx
-                cy = $cy
-            }
-            $idx++
-        }
-    } catch {}
-}
-
-# Also scan Windows Taskbar + System Tray (Shell_TrayWnd via MSAA Accessibility)
-# so taskbar apps and tiny tray icons (Volume/Speaker, Wi-Fi/Network, Action Center, Clock)
-# always have exact pixel coordinates even when another app is in foreground!
-try {
-    Add-Type -ReferencedAssemblies "Accessibility" @"
+Add-Type -ReferencedAssemblies $refAsm @"
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Windows;
+using System.Windows.Automation;
 using Accessibility;
 
 public class MsaaTrayReader {
@@ -326,52 +147,316 @@ public class MsaaTrayReader {
         return list;
     }
 }
+
+public class WinUiaCore {
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+    [DllImport("user32.dll")] public static extern bool SetThreadDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr hDesktop);
+    [DllImport("user32.dll")] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] public static extern int GetClassName(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
+    [DllImport("user32.dll")] public static extern bool EnumDesktopWindows(IntPtr hDesktop, EnumWindowsProc lpfn, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern int GetSystemMetrics(int nIndex);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    private static readonly HashSet<string> InteractiveTypes = new HashSet<string> {
+        "Button", "Edit", "ComboBox", "CheckBox", "RadioButton",
+        "MenuItem", "Menu", "Hyperlink", "TabItem", "ListItem",
+        "SplitButton", "ToolBar", "Slider", "TreeItem"
+    };
+
+    private static bool IsSelfOrShellWindow(IntPtr hWnd, string winTitle, string winCls) {
+        if (string.IsNullOrWhiteSpace(winTitle)) return true;
+        if (winCls == "Progman" || winCls == "WorkerW" || winCls == "Shell_TrayWnd" || winCls == "Default IME" || winCls == "MSCTFIME UI") return true;
+        if ((GetWindowLong(hWnd, -20) & 0x80) != 0) return true; // WS_EX_TOOLWINDOW (overlays / HUD)
+        string tl = winTitle.Trim().ToLowerInvariant();
+        if (tl == "meera" || tl.StartsWith("meera companion") || tl.StartsWith("meera -")) return true;
+        return false;
+    }
+
+    public static IntPtr DetectForegroundWindow(out string title, out string className, out uint pid) {
+        SetProcessDPIAware();
+        IntPtr result = IntPtr.Zero;
+        string t = "";
+        string c = "";
+        uint p = 0;
+
+        Thread th = new Thread(() => {
+            IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+            if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+
+            IntPtr fg = GetForegroundWindow();
+            if (fg != IntPtr.Zero && IsWindowVisible(fg) && !IsIconic(fg)) {
+                var sb = new StringBuilder(256);
+                GetWindowText(fg, sb, 256);
+                string fgTitle = sb.ToString().Trim();
+                var csb = new StringBuilder(128);
+                GetClassName(fg, csb, 128);
+                string fgCls = csb.ToString();
+                if (!IsSelfOrShellWindow(fg, fgTitle, fgCls)) {
+                    result = fg;
+                    t = fgTitle;
+                    c = fgCls;
+                    GetWindowThreadProcessId(fg, out p);
+                    if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+                    return;
+                }
+            }
+
+            if (hDesk != IntPtr.Zero) {
+                EnumDesktopWindows(hDesk, (hWnd, lParam) => {
+                    if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+                    var sb = new StringBuilder(256);
+                    GetWindowText(hWnd, sb, 256);
+                    string winTitle = sb.ToString().Trim();
+                    var csb = new StringBuilder(128);
+                    GetClassName(hWnd, csb, 128);
+                    string winCls = csb.ToString();
+                    if (IsSelfOrShellWindow(hWnd, winTitle, winCls)) return true;
+
+                    result = hWnd;
+                    t = winTitle;
+                    c = winCls;
+                    GetWindowThreadProcessId(hWnd, out p);
+                    return false;
+                }, IntPtr.Zero);
+                CloseDesktop(hDesk);
+            }
+        });
+
+        th.SetApartmentState(ApartmentState.STA);
+        th.Start();
+        th.Join();
+
+        title = t;
+        className = c;
+        pid = p;
+        return result;
+    }
+
+    private static string CleanCtrl(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        StringBuilder sb = new StringBuilder(s.Length);
+        for (int i = 0; i < s.Length; i++) {
+            char ch = s[i];
+            sb.Append(ch < 32 ? ' ' : ch);
+        }
+        return sb.ToString().Trim();
+    }
+
+    private static bool HasAlphaNum(string s) {
+        for (int i = 0; i < s.Length; i++) {
+            char c = s[i];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+        }
+        return false;
+    }
+
+    private static void AppendJsonStr(StringBuilder sb, string s) {
+        sb.Append((char)34);
+        if (!string.IsNullOrEmpty(s)) {
+            for (int i = 0; i < s.Length; i++) {
+                char ch = s[i];
+                if (ch == (char)92 || ch == (char)34) {
+                    sb.Append((char)92);
+                    sb.Append(ch);
+                } else if (ch >= 32) {
+                    sb.Append(ch);
+                } else {
+                    sb.Append(' ');
+                }
+            }
+        }
+        sb.Append((char)34);
+    }
+
+    public static string ScanJson() {
+        SetProcessDPIAware();
+        int sw = Math.Max(400, GetSystemMetrics(0));
+        int sh = Math.Max(300, GetSystemMetrics(1));
+        string title = "";
+        string cls = "";
+        uint pidVal = 0;
+        IntPtr hwnd = DetectForegroundWindow(out title, out cls, out pidVal);
+
+        var texts = new List<string>(16);
+        var sb = new StringBuilder(16384);
+        var elemsSb = new StringBuilder(12288);
+        elemsSb.Append('[');
+        bool firstEl = true;
+        int idx = 1;
+
+        if (hwnd != IntPtr.Zero) {
+            try {
+                AutomationElement root = AutomationElement.FromHandle(hwnd);
+                if (root != null) {
+                    if (string.IsNullOrEmpty(title)) {
+                        try { title = root.Current.Name ?? ""; } catch {}
+                    }
+                    AutomationElementCollection rawElements = null;
+                    try {
+                        rawElements = root.FindAll(TreeScope.Descendants, Condition.TrueCondition);
+                    } catch {}
+
+                    if (rawElements != null) {
+                        bool isBrowser = (cls == "Chrome_WidgetWin_1");
+                        for (int i = 0; i < rawElements.Count; i++) {
+                            try {
+                                AutomationElement el = rawElements[i];
+                                var c = el.Current;
+                                if (c.IsOffscreen) continue;
+                                Rect br = c.BoundingRectangle;
+                                if (double.IsInfinity(br.Width) || double.IsInfinity(br.Height) || double.IsNaN(br.Width) || double.IsNaN(br.Height)) continue;
+                                int w = (int)br.Width;
+                                int h = (int)br.Height;
+                                if (w <= 0 || h <= 0) continue;
+
+                                string prog = c.ControlType != null ? (c.ControlType.ProgrammaticName ?? "") : "";
+                                string type = prog.StartsWith("ControlType.") ? prog.Substring(12) : prog;
+                                string name = CleanCtrl(c.Name);
+                                string autoId = CleanCtrl(c.AutomationId);
+                                string clsName = CleanCtrl(c.ClassName);
+
+                                if (!isBrowser && type == "Text" && !string.IsNullOrEmpty(name) && name.Length <= 120 && texts.Count < 15 && HasAlphaNum(name) && !texts.Contains(name)) {
+                                    texts.Add(name);
+                                }
+                                if (type == "Document" && isBrowser) continue;
+
+                                if (!string.IsNullOrEmpty(name) || !string.IsNullOrEmpty(autoId) || InteractiveTypes.Contains(type)) {
+                                    int x = (int)br.X;
+                                    int y = (int)br.Y;
+                                    int cx = (int)(x + (w / 2.0));
+                                    int cy = (int)(y + (h / 2.0));
+                                    if (!firstEl) elemsSb.Append(',');
+                                    firstEl = false;
+                                    elemsSb.Append("{\\"id\\":"); elemsSb.Append(idx);
+                                    elemsSb.Append(",\\"name\\":"); AppendJsonStr(elemsSb, name);
+                                    elemsSb.Append(",\\"type\\":"); AppendJsonStr(elemsSb, type);
+                                    elemsSb.Append(",\\"auto_id\\":"); AppendJsonStr(elemsSb, autoId);
+                                    elemsSb.Append(",\\"class_name\\":"); AppendJsonStr(elemsSb, clsName);
+                                    elemsSb.Append(",\\"is_enabled\\":"); elemsSb.Append(c.IsEnabled ? "true" : "false");
+                                    elemsSb.Append(",\\"is_password\\":"); elemsSb.Append(c.IsPassword ? "true" : "false");
+                                    elemsSb.Append(",\\"is_taskbar\\":false");
+                                    elemsSb.Append(",\\"x\\":"); elemsSb.Append(x);
+                                    elemsSb.Append(",\\"y\\":"); elemsSb.Append(y);
+                                    elemsSb.Append(",\\"w\\":"); elemsSb.Append(w);
+                                    elemsSb.Append(",\\"h\\":"); elemsSb.Append(h);
+                                    elemsSb.Append(",\\"cx\\":"); elemsSb.Append(cx);
+                                    elemsSb.Append(",\\"cy\\":"); elemsSb.Append(cy);
+                                    elemsSb.Append('}');
+                                    idx++;
+                                }
+                            } catch {}
+                        }
+                    }
+                }
+            } catch {}
+        }
+
+        try {
+            List<MsaaTrayReader.TrayEntry> trayEntries = MsaaTrayReader.Scan();
+            for (int i = 0; i < trayEntries.Count; i++) {
+                var te = trayEntries[i];
+                string cleanTe = CleanCtrl(te.name);
+                if (string.IsNullOrEmpty(cleanTe)) continue;
+                if (cleanTe == "User Promoted Notification Area" || cleanTe == "Running applications") continue;
+                if (!firstEl) elemsSb.Append(',');
+                firstEl = false;
+                elemsSb.Append("{\\"id\\":"); elemsSb.Append(idx);
+                elemsSb.Append(",\\"name\\":"); AppendJsonStr(elemsSb, cleanTe);
+                elemsSb.Append(",\\"type\\":"); AppendJsonStr(elemsSb, te.kind);
+                elemsSb.Append(",\\"auto_id\\":"); AppendJsonStr(elemsSb, "tray_" + idx);
+                elemsSb.Append(",\\"class_name\\":\\"Shell_TrayWnd\\"");
+                elemsSb.Append(",\\"is_enabled\\":true,\\"is_password\\":false,\\"is_taskbar\\":true");
+                elemsSb.Append(",\\"x\\":"); elemsSb.Append(te.x);
+                elemsSb.Append(",\\"y\\":"); elemsSb.Append(te.y);
+                elemsSb.Append(",\\"w\\":"); elemsSb.Append(te.w);
+                elemsSb.Append(",\\"h\\":"); elemsSb.Append(te.h);
+                elemsSb.Append(",\\"cx\\":"); elemsSb.Append(te.cx);
+                elemsSb.Append(",\\"cy\\":"); elemsSb.Append(te.cy);
+                elemsSb.Append('}');
+                idx++;
+            }
+        } catch {}
+
+        elemsSb.Append(']');
+        string cleanTitle = CleanCtrl(title);
+        long hwndVal = hwnd != IntPtr.Zero ? hwnd.ToInt64() : 0;
+
+        sb.Append("{\\"hwnd\\":"); sb.Append(hwndVal);
+        sb.Append(",\\"title\\":"); AppendJsonStr(sb, cleanTitle);
+        sb.Append(",\\"class_name\\":"); AppendJsonStr(sb, cls);
+        sb.Append(",\\"screen_width\\":"); sb.Append(sw);
+        sb.Append(",\\"screen_height\\":"); sb.Append(sh);
+        sb.Append(",\\"texts\\":[");
+        for (int i = 0; i < texts.Count; i++) {
+            if (i > 0) sb.Append(',');
+            AppendJsonStr(sb, texts[i]);
+        }
+        sb.Append("],\\"elements\\":");
+        sb.Append(elemsSb.ToString());
+        sb.Append('}');
+        return sb.ToString();
+    }
+}
 "@ -ErrorAction SilentlyContinue
 
-    $trayEntries = [MsaaTrayReader]::Scan()
-    foreach ($te in $trayEntries) {
-        $cleanTeName = $te.name.Trim()
-        if (-not $cleanTeName) { continue }
-        # Skip pure container summaries if already broken down into smaller icons
-        if ($cleanTeName -match '^User Promoted Notification Area$|^Running applications$') { continue }
-        $outItems += [PSCustomObject]@{
-            id = $idx
-            name = $cleanTeName
-            type = $te.kind
-            auto_id = ("tray_" + $idx)
-            class_name = "Shell_TrayWnd"
-            is_enabled = $true
-            is_password = $false
-            is_taskbar = $true
-            x = [int]$te.x
-            y = [int]$te.y
-            w = [int]$te.w
-            h = [int]$te.h
-            cx = [int]$te.cx
-            cy = [int]$te.cy
-        }
-        $idx++
-    }
-} catch {}
+[WinUiaCore]::SetProcessDPIAware() | Out-Null
 
-$cleanTitle = ($title -replace '[\\x00-\\x1F"]', ' ').Trim()
-$payload = [PSCustomObject]@{
-    hwnd = $hwnd.ToInt64()
-    title = $cleanTitle
-    class_name = $cls
-    texts = $outTexts
-    elements = $outItems
+function Invoke-ForegroundScan {
+    return [WinUiaCore]::ScanJson()
 }
 
-$payload | ConvertTo-Json -Compress -Depth 4
+[Console]::Out.WriteLine("UIA_READY")
+[Console]::Out.Flush()
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $trimmed = $line.Trim()
+    if (-not $trimmed) { continue }
+
+    $cmdObj = $null
+    try { $cmdObj = $trimmed | ConvertFrom-Json } catch { continue }
+    if (-not $cmdObj) { continue }
+
+    $cmd = [string]$cmdObj.cmd
+    $reqId = [string]$cmdObj.reqId
+
+    if ($cmd -eq "quit") { break }
+
+    if ($cmd -eq "focused_is_password") {
+        $isPw = $false
+        try {
+            $f = [System.Windows.Automation.AutomationElement]::FocusedElement
+            if ($f -and $f.Current.IsPassword) { $isPw = $true }
+        } catch {}
+        $out = if ($isPw) { '{"is_password":true}' } else { '{"is_password":false}' }
+        [Console]::Out.WriteLine("UIA_RES:" + $reqId + ":" + $out)
+        [Console]::Out.Flush()
+        continue
+    }
+
+    if ($cmd -eq "scan") {
+        $json = '{"hwnd":0,"title":"","class_name":"","screen_width":1920,"screen_height":1080,"texts":[],"elements":[]}'
+        try { $json = Invoke-ForegroundScan } catch {}
+        [Console]::Out.WriteLine("UIA_RES:" + $reqId + ":" + $json)
+        [Console]::Out.Flush()
+    }
+}
 `;
 
 let cachedUiaPsFile: string | null = null;
-function getUiaScriptPath(): string {
+function getUiaDaemonPath(): string {
   if (cachedUiaPsFile && fs.existsSync(cachedUiaPsFile)) return cachedUiaPsFile;
-  const trimmed = UIA_FOREGROUND_PS.trim();
+  const trimmed = UIA_DAEMON_PS.trim();
   const hash = crypto.createHash("sha1").update(trimmed).digest("hex").slice(0, 10);
-  const filePath = path.join(os.tmpdir(), `meera_uia_fg_${hash}.ps1`);
+  const filePath = path.join(os.tmpdir(), `meera_uia_daemon_${hash}.ps1`);
   if (!fs.existsSync(filePath)) {
     fs.writeFileSync(filePath, trimmed, "utf8");
   }
@@ -379,104 +464,237 @@ function getUiaScriptPath(): string {
   return filePath;
 }
 
-export class UIAutomationEngine {
-  public async getForegroundElements(): Promise<ForegroundUIAData> {
-    return new Promise((resolve) => {
-      const psFile = getUiaScriptPath();
-      const child = spawn("powershell.exe", [
-        "-NoProfile",
-        "-NonInteractive",
-        "-ExecutionPolicy", "Bypass",
-        "-File", psFile
-      ], {
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"]
-      });
+let sharedUiaProc: ReturnType<typeof spawn> | null = null;
+let sharedUiaReady = false;
+let sharedUiaStartPromise: Promise<boolean> | null = null;
+let sharedUiaReqSeq = 0;
+const pendingUiaReqs = new Map<string, (jsonPayload: string) => void>();
 
-      let stdout = "";
-      const timeout = setTimeout(() => {
-        try { child.kill(); } catch {}
-        resolve({ ok: false, hwnd: 0, title: "", class_name: "", elements: [], error: "UI Automation timeout" });
-      }, 5000);
+function flushPendingUiaReqs(fallbackPayload: string) {
+  for (const [, cb] of pendingUiaReqs) {
+    try { cb(fallbackPayload); } catch {}
+  }
+  pendingUiaReqs.clear();
+}
 
-      child.stdout.on("data", (d) => { stdout += d.toString(); });
+export function ensureUiaDaemon(): Promise<boolean> {
+  if (sharedUiaProc && !sharedUiaProc.killed && sharedUiaReady) {
+    return Promise.resolve(true);
+  }
+  if (sharedUiaStartPromise) return sharedUiaStartPromise;
 
-      child.on("close", (code) => {
-        clearTimeout(timeout);
-        try {
-          const sanitized = stdout.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "").trim();
-          const parsed = JSON.parse(sanitized);
-          const rawElements = Array.isArray(parsed.elements) ? parsed.elements : (parsed.elements ? [parsed.elements] : []);
+  const psFile = getUiaDaemonPath();
+  sharedUiaStartPromise = new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      sharedUiaStartPromise = null;
+      resolve(ok);
+    };
 
-          const elements: UIElement[] = rawElements.map((el: any, idx: number) => ({
-            id: Number(el.id || idx + 1),
-            name: String(el.name || ""),
-            type: String(el.type || "Element"),
-            auto_id: el.auto_id ? String(el.auto_id) : undefined,
-            class_name: el.class_name ? String(el.class_name) : undefined,
-            is_enabled: el.is_enabled !== false,
-            is_password: Boolean(el.is_password),
-            is_taskbar: Boolean(el.is_taskbar),
-            bounds: {
-              x: Math.round(Number(el.x || 0)),
-              y: Math.round(Number(el.y || 0)),
-              width: Math.round(Number(el.w || 0)),
-              height: Math.round(Number(el.h || 0))
-            },
-            cx: Math.round(Number(el.cx || 0)),
-            cy: Math.round(Number(el.cy || 0))
-          }));
+    try {
+      registerUiaExitHook();
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Sta", "-ExecutionPolicy", "Bypass", "-File", psFile],
+        { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] }
+      );
+      sharedUiaProc = child;
+      sharedUiaReady = false;
 
-          const texts = Array.isArray(parsed.texts) ? parsed.texts.map((t: any) => String(t)) : [];
-          resolve({
-            ok: true,
-            hwnd: Number(parsed.hwnd || 0),
-            title: String(parsed.title || ""),
-            class_name: String(parsed.class_name || ""),
-            elements,
-            texts,
-            result: `Discovered ${elements.length} interactive UI elements in foreground window '${parsed.title || "Window"}'.`
-          });
-        } catch (err: any) {
-          resolve({
-            ok: false,
-            hwnd: 0,
-            title: "",
-            class_name: "",
-            elements: [],
-            error: `Failed to parse UI elements: ${err?.message || err}`
-          });
+      const timer = setTimeout(() => {
+        if (!settled) {
+          if (sharedUiaProc === child) {
+            sharedUiaProc = null;
+            sharedUiaReady = false;
+          }
+          try { if (!child.killed) child.kill(); } catch {}
+          finish(false);
+        }
+      }, 8000);
+
+      let stdoutBuf = "";
+      child.stdout?.on("data", (d) => {
+        stdoutBuf += d.toString("utf8");
+        let nlIdx = stdoutBuf.indexOf("\n");
+        while (nlIdx !== -1) {
+          const line = stdoutBuf.slice(0, nlIdx).trim();
+          stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+          if (line === "UIA_READY") {
+            if (!sharedUiaReady) {
+              clearTimeout(timer);
+              sharedUiaReady = true;
+              finish(true);
+            }
+          } else if (line.startsWith("UIA_RES:")) {
+            const rest = line.slice("UIA_RES:".length);
+            const sep = rest.indexOf(":");
+            if (sep > 0) {
+              const reqId = rest.slice(0, sep);
+              const payload = rest.slice(sep + 1);
+              const cb = pendingUiaReqs.get(reqId);
+              if (cb) {
+                pendingUiaReqs.delete(reqId);
+                try { cb(payload); } catch {}
+              }
+            }
+          }
+          nlIdx = stdoutBuf.indexOf("\n");
         }
       });
 
-      child.on("error", (err) => {
-        clearTimeout(timeout);
-        resolve({ ok: false, hwnd: 0, title: "", class_name: "", elements: [], error: err.message });
+      child.on("close", () => {
+        clearTimeout(timer);
+        if (sharedUiaProc === child) {
+          sharedUiaProc = null;
+          sharedUiaReady = false;
+          flushPendingUiaReqs("");
+        }
+        finish(false);
       });
+
+      child.on("error", () => {
+        clearTimeout(timer);
+        if (sharedUiaProc === child) {
+          sharedUiaProc = null;
+          sharedUiaReady = false;
+          flushPendingUiaReqs("");
+        }
+        finish(false);
+      });
+
+      child.unref();
+    } catch {
+      finish(false);
+    }
+  });
+
+  return sharedUiaStartPromise;
+}
+
+export function shutdownUiaDaemon(): void {
+  flushPendingUiaReqs("");
+  const proc = sharedUiaProc;
+  sharedUiaProc = null;
+  sharedUiaReady = false;
+  sharedUiaStartPromise = null;
+  if (!proc) return;
+  try {
+    if (!proc.killed && proc.stdin?.writable) {
+      proc.stdin.write("{\"cmd\":\"quit\"}\n");
+    }
+  } catch {}
+  try {
+    if (!proc.killed) proc.kill();
+  } catch {}
+}
+
+let uiaExitHookRegistered = false;
+function registerUiaExitHook(): void {
+  if (uiaExitHookRegistered) return;
+  uiaExitHookRegistered = true;
+  process.once("exit", () => shutdownUiaDaemon());
+}
+
+async function sendUiaDaemonRequest(cmd: "scan" | "focused_is_password", timeoutMs: number): Promise<string | null> {
+  const ready = await ensureUiaDaemon();
+  if (!ready || !sharedUiaProc || sharedUiaProc.killed || !sharedUiaProc.stdin?.writable) {
+    return null;
+  }
+  const reqId = `${Date.now()}_${++sharedUiaReqSeq}`;
+  const line = JSON.stringify({ cmd, reqId }) + "\n";
+
+  return new Promise<string | null>((resolve) => {
+    const timer = setTimeout(() => {
+      pendingUiaReqs.delete(reqId);
+      // Force-recycle stalled UIA daemon so next call doesn't get stuck behind it
+      shutdownUiaDaemon();
+      resolve(null);
+    }, timeoutMs);
+
+    pendingUiaReqs.set(reqId, (payload) => {
+      clearTimeout(timer);
+      resolve(payload || null);
     });
+
+    try {
+      sharedUiaProc!.stdin!.write(line);
+    } catch {
+      clearTimeout(timer);
+      pendingUiaReqs.delete(reqId);
+      resolve(null);
+    }
+  });
+}
+
+export class UIAutomationEngine {
+  public async warmup(): Promise<boolean> {
+    return ensureUiaDaemon();
+  }
+
+  public async getForegroundElements(): Promise<ForegroundUIAData> {
+    const rawJson = await sendUiaDaemonRequest("scan", 5500);
+    if (!rawJson) {
+      return { ok: false, hwnd: 0, title: "", class_name: "", elements: [], error: "UI Automation daemon unavailable or timed out" };
+    }
+    try {
+      const sanitized = rawJson.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, "").trim();
+      const parsed = JSON.parse(sanitized);
+      const rawElements = Array.isArray(parsed.elements) ? parsed.elements : (parsed.elements ? [parsed.elements] : []);
+
+      const elements: UIElement[] = rawElements.map((el: any, idx: number) => ({
+        id: Number(el.id || idx + 1),
+        name: String(el.name || ""),
+        type: String(el.type || "Element"),
+        auto_id: el.auto_id ? String(el.auto_id) : undefined,
+        class_name: el.class_name ? String(el.class_name) : undefined,
+        is_enabled: el.is_enabled !== false,
+        is_password: Boolean(el.is_password),
+        is_taskbar: Boolean(el.is_taskbar),
+        bounds: {
+          x: Math.round(Number(el.x || 0)),
+          y: Math.round(Number(el.y || 0)),
+          width: Math.round(Number(el.w || 0)),
+          height: Math.round(Number(el.h || 0))
+        },
+        cx: Math.round(Number(el.cx || 0)),
+        cy: Math.round(Number(el.cy || 0))
+      }));
+
+      const texts = Array.isArray(parsed.texts) ? parsed.texts.map((t: any) => String(t)) : [];
+      return {
+        ok: true,
+        hwnd: Number(parsed.hwnd || 0),
+        title: String(parsed.title || ""),
+        class_name: String(parsed.class_name || ""),
+        screen_width: Number(parsed.screen_width || 0) || undefined,
+        screen_height: Number(parsed.screen_height || 0) || undefined,
+        elements,
+        texts,
+        result: `Discovered ${elements.length} interactive UI elements in foreground window '${parsed.title || "Window"}'.`
+      };
+    } catch (err: any) {
+      return {
+        ok: false,
+        hwnd: 0,
+        title: "",
+        class_name: "",
+        elements: [],
+        error: `Failed to parse UI elements: ${err?.message || err}`
+      };
+    }
   }
 
   public async isFocusedElementPassword(): Promise<boolean> {
-    const ps = `
-      $ProgressPreference = 'SilentlyContinue';
-      Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes -ErrorAction SilentlyContinue
-      try {
-        $f = [System.Windows.Automation.AutomationElement]::FocusedElement
-        if ($f -and $f.Current.IsPassword) { Write-Output "TRUE" } else { Write-Output "FALSE" }
-      } catch { Write-Output "FALSE" }
-    `;
-    return new Promise((resolve) => {
-      const encoded = Buffer.from(ps, "utf16le").toString("base64");
-      const child = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded], {
-        windowsHide: true,
-        stdio: ["ignore", "pipe", "pipe"]
-      });
-      let out = "";
-      const t = setTimeout(() => { try { child.kill(); } catch {} resolve(false); }, 2000);
-      child.stdout.on("data", (d) => { out += d.toString(); });
-      child.on("close", () => { clearTimeout(t); resolve(out.trim().toUpperCase() === "TRUE"); });
-      child.on("error", () => { clearTimeout(t); resolve(false); });
-    });
+    const rawJson = await sendUiaDaemonRequest("focused_is_password", 1800);
+    if (!rawJson) return false;
+    try {
+      const parsed = JSON.parse(rawJson);
+      return Boolean(parsed.is_password);
+    } catch {
+      return false;
+    }
   }
 
   public async hasVisiblePasswordField(): Promise<boolean> {

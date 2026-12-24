@@ -90,8 +90,9 @@ export function ensurePointerHudDaemon(): Promise<boolean> {
               sharedHudReady = true;
               finish(true);
             }
-          } else if (line.startsWith("HUD_CLICK_DONE:")) {
-            const rest = line.slice("HUD_CLICK_DONE:".length);
+          } else if (line.startsWith("HUD_CLICK_DONE:") || line.startsWith("HUD_CMD_DONE:")) {
+            const prefixLen = line.startsWith("HUD_CLICK_DONE:") ? "HUD_CLICK_DONE:".length : "HUD_CMD_DONE:".length;
+            const rest = line.slice(prefixLen);
             const sep = rest.indexOf(":");
             if (sep > 0) {
               const reqId = rest.slice(0, sep);
@@ -215,13 +216,46 @@ export class InputEngine {
     });
   }
 
+  private async sendHudCmd(payloadObj: Record<string, any>, timeoutMs: number = 2500): Promise<string | null> {
+    const ready = await ensurePointerHudDaemon();
+    if (!ready || !sharedHudProc || sharedHudProc.killed || !sharedHudProc.stdin?.writable) {
+      return null;
+    }
+    const reqId = `${Date.now()}_${++sharedHudReqSeq}`;
+    const line = JSON.stringify({ ...payloadObj, reqId }) + "\n";
+    return new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        pendingHudClicks.delete(reqId);
+        resolve(null);
+      }, timeoutMs);
+      pendingHudClicks.set(reqId, (res) => {
+        clearTimeout(timer);
+        resolve(res);
+      });
+      try {
+        sharedHudProc!.stdin!.write(line);
+      } catch {
+        clearTimeout(timer);
+        pendingHudClicks.delete(reqId);
+        resolve(null);
+      }
+    });
+  }
+
   public async clipboardSet(text: string): Promise<{ ok: boolean; result: string; error?: string }> {
     const safeText = String(text ?? "");
     if (!safeText) {
-      await this.runPowerShell(`Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue; [System.Windows.Forms.Clipboard]::Clear()`);
+      const fastClear = await this.sendHudCmd({ cmd: "clipboard_set", clear: true }, 1800);
+      if (fastClear !== "OK") {
+        await this.runPowerShell(`Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue; [System.Windows.Forms.Clipboard]::Clear()`);
+      }
       return { ok: true, result: "Cleared clipboard (empty text)." };
     }
     const encoded = Buffer.from(safeText, "utf8").toString("base64");
+    const fastRes = await this.sendHudCmd({ cmd: "clipboard_set", b64: encoded }, 2000);
+    if (fastRes === "OK") {
+      return { ok: true, result: `Copied ${safeText.length} characters to clipboard.` };
+    }
     const ps = `
       $ProgressPreference = 'SilentlyContinue';
       Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
@@ -344,6 +378,12 @@ export class InputEngine {
     }
 
     const extendedVks = new Set([0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x2D, 0x2E, 0x5B, 0x5C, 0xA3, 0xA5]);
+    const extFlags = codes.map((c) => extendedVks.has(c));
+    const fastHk = await this.sendHudCmd({ cmd: "hotkey", codes, ext: extFlags }, 1800);
+    if (fastHk === "OK") {
+      return { ok: true, result: `Successfully pressed hardware key combo '${keys}' (${codes.map(c => "0x" + c.toString(16).toUpperCase()).join("+")}).` };
+    }
+
     const downCalls = codes.map(c => `[WinKb]::keybd_event(${c}, 0, ${extendedVks.has(c) ? 1 : 0}, [UIntPtr]::Zero)`).join("\r\n");
     const upCalls = [...codes].reverse().map(c => `[WinKb]::keybd_event(${c}, 0, ${extendedVks.has(c) ? 3 : 2}, [UIntPtr]::Zero)`).join("\r\n");
 
@@ -824,6 +864,16 @@ export class InputEngine {
     // Send micro-bursts of smooth wheel events
     const bursts = Math.max(1, Math.min(8, Math.round(effectiveUnits / 60)));
     const amountPerBurst = Math.round(effectiveUnits / bursts) * dirSign;
+
+    const fastScroll = await this.sendHudCmd({ cmd: "scroll", bursts, amount: amountPerBurst }, 1800);
+    if (fastScroll === "OK") {
+      return {
+        ok: true,
+        direction: this.currentScrollDirection,
+        speed_percent: this.currentScrollSpeedPercent,
+        result: `Scrolled ${this.currentScrollDirection} at ${this.currentScrollSpeedPercent}% speed (total delta: ${effectiveUnits} units).`
+      };
+    }
 
     const ps = `
       Add-Type @"

@@ -5,9 +5,9 @@ import { ScreenEngine } from "./screen";
  * Shared Set-of-Marks filter used by both click_by_vision and Desktop Pilot so
  * badge numbering and eligible UIA/MSAA controls stay identical across modes.
  */
-export function filterClickableSomElements(elements: UIElement[], screenWidth: number): UIElement[] {
+export function filterClickableSomElements(elements: UIElement[], screenWidth: number, newIds?: Set<number>): UIElement[] {
   const sw = screenWidth || 1920;
-  return (elements || [])
+  const filtered = (elements || [])
     .filter((el) =>
       el.is_enabled &&
       el.bounds.width > 2 &&
@@ -16,8 +16,11 @@ export function filterClickableSomElements(elements: UIElement[], screenWidth: n
       !(el.type === "Pane" && !el.is_taskbar && !el.name) &&
       el.type !== "Text" &&
       el.type !== "Window"
-    )
-    .slice(0, 150);
+    );
+  if (newIds && newIds.size > 0) {
+    filtered.sort((a, b) => Number(newIds.has(b.id)) - Number(newIds.has(a.id)));
+  }
+  return filtered.slice(0, 150);
 }
 
 export interface UnifiedPerceptionMatch {
