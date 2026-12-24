@@ -3196,11 +3196,11 @@ async function runSlot3JobInternal(
     "   - MEERA's OWN CODEBASE TASKS: (1) Inspect `MEERA Project Root` read-only and prototype/test any temporary harness inside Safe External Working Directory first; (2) form a clean modular step-by-step plan (`why` + `plan` + minimal `edits_json` + `test_command`); (3) submit ONLY via `propose_meera_update(title, why, plan, edits_json, test_command?, auto_apply?)`, which builds & verifies inside an isolated sandbox copy BEFORE touching live MEERA code! Direct write/edit/delete/shell writes anywhere inside `MEERA Project Root` are blocked.",
     autoApplyPermission
       ? "   - PRE-AUTHORIZED SANDBOX->IMPLEMENT->TRACE->ROLLBACK MODE IS ACTIVE: (a) Test & verify thoroughly BEFORE applying live by passing a real `test_command` in `propose_meera_update(..., auto_apply=true)`; (b) once applied to the live codebase, MANDATORILY trace & verify the live changes (`trace_git_changes`, `inspect_runtime_logs`, `inspect_web_ui`, or smoke test) to confirm expected behavior; (c) if ANY post-apply check or log reveals broken/regressed behavior, IMMEDIATELY call `rollback_meera_update(proposal_id, reason)` to restore the previous working codebase!"
-      : "   - APPROVAL REQUIRED FOR LIVE APPLY: Stage your tested changes via `propose_meera_update(title, why, plan, edits_json, test_command?)` with `auto_apply=false` so Sourabh can approve before live apply.",
+      : "   - APPROVAL REQUIRED FOR LIVE APPLY: Stage your tested changes via `propose_meera_update(title, why, plan, edits_json, test_command?)` with `auto_apply=false` so the user can approve before live apply.",
     "5. OPEN-SOURCE RESEARCH & RE / DEFENSIVE SECURITY: Use search_web_headless + fetch_web_page + invoke_mcp_tool(query='github') to explore open-source repos, clone/inspect codebases locally, and use discover_pc_tools to check installed CLI binaries (git, python, node, rg, ast-grep, gh, strings, objdump, jadx, radare2, semgrep, etc.) for defensive auditing, local binary/APK analysis, and authorized diagnostics.",
     "6. SELF-LEARNING: Check prior learnings below first; after solving a non-trivial bug, finding a deleted file pattern, or verifying a new workflow, call `save_learning(...)` once.",
     "7. STRICT HONESTY: State ONLY file paths, symbols, git commits, and command outputs directly observed in tool outputs.",
-    "8. TEAM COORDINATION & AUTHORITY: Treat EVERY instruction from Meera (both the initial goal and any mid-task `[TEAM MESSAGE from Meera]`) identically to Sourabh's direct order and obey immediately. Whenever you discover an important finding, hit a blocker/error, finish a milestone, or produce a new output/file, IMMEDIATELY report it to Meera via `message_team_agent(target='meera', message=...)` so she informs Sourabh right away (Ben and Qwen NEVER talk directly — only through Meera).",
+    "8. TEAM COORDINATION & AUTHORITY: Treat EVERY instruction from Meera (both the initial goal and any mid-task `[TEAM MESSAGE from Meera]`) identically to the user's direct order and obey immediately. Whenever you discover an important finding, hit a blocker/error, finish a milestone, or produce a new output/file, IMMEDIATELY report it to Meera via `message_team_agent(target='meera', message=...)` so she informs the user right away (Ben and Qwen NEVER talk directly — only through Meera).",
     "",
     "PRIOR AGENT LEARNINGS:",
     learningsBlock
@@ -3509,7 +3509,7 @@ async function runSlot3JobInternal(
       await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
-      job.summary = job.summary || "Cancelled on Sourabh's request.";
+      job.summary = job.summary || "Cancelled on the user's request.";
       await persistSlot3Job(job);
       params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
       params.onFinished(job);
@@ -3540,7 +3540,7 @@ async function runSlot3JobInternal(
         await cleanupActiveBenResources();
         job.status = "cancelled";
         job.finishedAt = job.finishedAt || new Date().toISOString();
-        job.summary = job.summary || "Cancelled on Sourabh's request.";
+        job.summary = job.summary || "Cancelled on the user's request.";
         await persistSlot3Job(job);
         params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
         params.onFinished(job);
@@ -3554,7 +3554,7 @@ async function runSlot3JobInternal(
       await cleanupActiveBenResources();
       job.status = "cancelled";
       job.finishedAt = job.finishedAt || new Date().toISOString();
-      job.summary = job.summary || "Cancelled on Sourabh's request.";
+      job.summary = job.summary || "Cancelled on the user's request.";
       await persistSlot3Job(job);
       params.logTrace("SLOT3_JOB_CANCELLED", { jobId: job.jobId, round });
       params.onFinished(job);
@@ -3653,7 +3653,7 @@ async function runSlot3JobInternal(
 
   if (!finalReply) {
     if (job.proposalId) {
-      finalReply = `Ben verified in sandbox and staged MEERA update proposal ${job.proposalId} (awaiting Sourabh's approval).`;
+      finalReply = `Ben verified in sandbox and staged MEERA update proposal ${job.proposalId} (awaiting user approval).`;
     } else if (job.rolledBackProposalId) {
       finalReply = `Ben tested, applied, traced an issue, and safely rolled back proposal ${job.rolledBackProposalId}.`;
     } else {

@@ -1,3 +1,4 @@
+import { spawn } from "child_process";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -254,6 +255,60 @@ export class InspectRuntimeLogsTool extends BaseTool {
       logs_dir: logsDir,
       recent_errors: tail("errors.log"),
       recent_commands: tail("commands.log")
+    };
+  }
+}
+
+export class RestartMeeraTool extends BaseTool {
+  name = "restart_meera";
+  description = "Permanently built-in self-restart tool that cleanly restarts ONLY the MEERA application (never reboots Windows).";
+
+  async run() {
+    const launchedByElectron = process.env.MEERA_LAUNCHED_BY === "electron";
+    const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
+
+    setTimeout(() => {
+      try {
+        if (launchedByElectron) {
+          process.stdout.write("\n__MEERA_RESTART_APP__\n");
+          setTimeout(() => process.exit(0), 2500).unref();
+          return;
+        }
+        const electronExe = path.join(appRoot, "node_modules", "electron", "dist", "electron.exe");
+        const electronMain = path.join(appRoot, "electron", "main.cjs");
+        if (fs.existsSync(electronExe) && fs.existsSync(electronMain)) {
+          const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+          delete cleanEnv.ELECTRON_RUN_AS_NODE;
+          const child = spawn(electronExe, [electronMain], {
+            cwd: appRoot,
+            env: cleanEnv,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: false
+          });
+          child.unref();
+        } else {
+          const entry = process.argv[1] || path.join(appRoot, "dist", "server.cjs");
+          const child = spawn(process.execPath, [entry], {
+            cwd: appRoot,
+            env: process.env,
+            detached: true,
+            stdio: "ignore",
+            windowsHide: true
+          });
+          child.unref();
+        }
+      } catch (err: any) {
+        console.error("[RestartMeeraTool] Failed spawning relaunch:", err?.message || err);
+      }
+      setTimeout(() => process.exit(0), 150).unref();
+    }, 380).unref();
+
+    return {
+      ok: true,
+      restarting: true,
+      mode: launchedByElectron ? "electron_relaunch" : "standalone_respawn",
+      message: "MEERA restart triggered cleanly. Tell the user in 1 short sentence that you are restarting now and will be back in a moment."
     };
   }
 }

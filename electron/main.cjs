@@ -114,6 +114,8 @@ function startBackend() {
         if (/^https?:\/\//i.test(targetUrl)) {
           shell.openExternal(targetUrl).catch((err) => console.warn('[Electron] shell.openExternal failed:', err?.message || err));
         }
+      } else if (line.trim() === '__MEERA_RESTART_APP__') {
+        restartApp();
       } else {
         process.stdout.write(`[Server] ${line}\n`);
       }
@@ -190,6 +192,29 @@ function stopBackend() {
     } catch (_) {}
     serverProcess = null;
   }
+}
+
+function restartApp() {
+  if (isQuitting) return;
+  isQuitting = true;
+  console.log('[Electron] Cleanly restarting MEERA...');
+  if (typeof stopScreenVision === 'function') {
+    try { stopScreenVision(); } catch (_) {}
+  }
+  if (studyBoardWin && !studyBoardWin.isDestroyed()) {
+    try { studyBoardWin.destroy(); } catch (_) {}
+  }
+  stopBackend();
+  try {
+    app.releaseSingleInstanceLock();
+  } catch (_) {}
+  const launchArgs = process.argv.slice(1).filter((a) => a !== '--startup');
+  app.relaunch(
+    app.isPackaged
+      ? {}
+      : { args: launchArgs.length > 0 ? launchArgs : [path.join(APP_ROOT, 'electron', 'main.cjs')] }
+  );
+  app.exit(0);
 }
 
 // --- Companion Window ------------------------------------------------------

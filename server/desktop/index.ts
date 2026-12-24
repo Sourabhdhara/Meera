@@ -33,7 +33,8 @@ import {
   SystemStatusTool,
   EnableAutoStartTool,
   DisableAutoStartTool,
-  InspectRuntimeLogsTool
+  InspectRuntimeLogsTool,
+  RestartMeeraTool
 } from "./tools/tools_system";
 
 import {
@@ -206,7 +207,8 @@ const toolsList: BaseTool[] = [
   new BrowserActionTool(),
   new BrowserSwitchTabTool(),
   new GetCurrentTimeTool(),
-  new InspectRuntimeLogsTool()
+  new InspectRuntimeLogsTool(),
+  new RestartMeeraTool()
 ];
 
 const toolRegistry = new Map<string, BaseTool>();

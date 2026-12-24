@@ -1259,5 +1259,13 @@
       },
       "required": ["query"]
     }
+  },
+  {
+    "name": "restart_meera",
+    "description": "Permanently built-in self-restart tool. Cleanly restarts ONLY the MEERA application (flushes database, stops MCP children, and relaunches MEERA). Call whenever the user explicitly asks MEERA to restart or relaunch herself (e.g. 'khud ko restart karo', 'Meera restart karo'). NEVER call Restart-Computer or shutdown for this.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {}
+    }
   }
 ]

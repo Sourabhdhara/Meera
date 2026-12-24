@@ -236,7 +236,11 @@ function ensureGoogleWorkspaceDeps() {
   try {
     console.log("[postinstall] Installing Google_Workspace_MCP dependencies...");
     const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-    execFileSync(npmCmd, ["install", "--omit=dev"], { cwd: gwDir, stdio: "inherit" });
+    execFileSync(npmCmd, ["install", "--omit=dev", "--legacy-peer-deps", "--no-audit", "--no-fund"], {
+      cwd: gwDir,
+      stdio: "inherit",
+      shell: process.platform === "win32"
+    });
   } catch (err) {
     console.warn("[postinstall] Failed to install Google_Workspace_MCP deps (run manually):", err?.message || err);
   }

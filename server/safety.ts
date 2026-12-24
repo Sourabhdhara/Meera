@@ -312,8 +312,8 @@ export function classifyDestructiveToolCall(toolName: string, args: Record<strin
         summary: "shutdown, reboot, or log off the Windows PC",
         extraWarning:
           "CRITICAL WARNING: This shuts down or restarts the ENTIRE Windows computer (NOT just MEERA app)! " +
-          "If Sourabh asked you to restart YOURSELF ('khud ko restart karo' / 'Meera restart karo'), DO NOT use Restart-Computer or shutdown — call run_automation_script(name='RestartMeera') instead! " +
-          "Only ask Sourabh to confirm if he literally wants to reboot or shut down Windows itself."
+          "If the user asked you to restart YOURSELF ('khud ko restart karo' / 'Meera restart karo'), DO NOT use Restart-Computer or shutdown — call restart_meera() instead! " +
+          "Only ask the user to confirm if they literally want to reboot or shut down Windows itself."
       };
     }
     const hasDeleteCmd =

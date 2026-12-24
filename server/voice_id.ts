@@ -4,7 +4,7 @@
  *
  * Features:
  * - 100% offline local speaker embedding via onnxruntime-node (no cloud API / zero quota).
- * - Owner lock: only the enrolled owner (Sourabh) can trigger MEERA by default.
+ * - Owner lock: only the enrolled owner can trigger MEERA by default.
  * - Multi-speaker relation registry: enroll family/friends (e.g. "Mummy", "Didi")
  *   from the immediately preceding voice clip or current utterance.
  * - Default policy for relations & unknown voices: MEERA blocks their audio from
@@ -475,7 +475,7 @@ class VoiceIdManager {
 
   /**
    * Returns a candidate embedding for enrolling a relation while actively filtering out:
-   * - the owner's voice (so Sourabh's "ye meri Didi hai" never poisons Didi's voiceprint)
+   * - the owner's voice (so the owner's "ye meri Didi hai" never poisons Didi's voiceprint)
    * - any other already-enrolled relation's voice (so Mummy's voice never mixes into Didi)
    * Also checks sliding 1.2s windows inside long clips to extract only the pure new speaker.
    */
@@ -764,7 +764,7 @@ class VoiceIdManager {
     return l2Normalize(rawOut);
   }
 
-  async enrollOwner(audio16k: Float32Array, name = "Sourabh"): Promise<{ ok: boolean; samples?: number; error?: string }> {
+  async enrollOwner(audio16k: Float32Array, name = "Owner"): Promise<{ ok: boolean; samples?: number; error?: string }> {
     try {
       const speechSec = estimateSpeechSeconds(audio16k);
       if (speechSec < MIN_SPEECH_SECONDS) {
@@ -793,7 +793,7 @@ class VoiceIdManager {
         const n = this.store.owner.samples;
         const blended = emb.map((v, i) => (this.store.owner!.embedding[i] * n + v) / (n + 1));
         this.store.owner = {
-          name: String(name || this.store.owner.name).trim() || "Sourabh",
+          name: String(name || this.store.owner.name).trim() || "Owner",
           relation: "owner",
           samples: n + 1,
           embedding: l2Normalize(blended),
@@ -801,7 +801,7 @@ class VoiceIdManager {
         };
       } else {
         this.store.owner = {
-          name: String(name || "Sourabh").trim() || "Sourabh",
+          name: String(name || "Owner").trim() || "Owner",
           relation: "owner",
           samples: 1,
           embedding: emb,
