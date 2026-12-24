@@ -213,14 +213,19 @@ export class SystemEngine {
     });
   }
 
-  public refreshCatalog(): void {
-    if (this.catalogLoaded) return;
-    // Start Menu misses traditional Win32 programs. Include the standard
-    // per-user and machine uninstall registry hives so Control Panel apps can
-    // also be found by name.
+  public invalidateInstalledAppsCatalog(): void {
+    this.catalogLoaded = false;
+    this.installedAppsCatalog = {};
+  }
+
+  private async fetchInstalledAppsLive(): Promise<Array<{ name: string; appId: string; kind: "uwp" | "win32"; packageFamilyName?: string }>> {
     const catalogScript = `
-      $items = @();
-      Get-StartApps | ForEach-Object { $items += [pscustomobject]@{ Name = $_.Name; AppID = $_.AppID } };
+      $items = New-Object 'System.Collections.Generic.List[object]';
+      Get-StartApps -ErrorAction SilentlyContinue | ForEach-Object {
+        if ($_.Name -and $_.AppID) {
+          $items.Add([pscustomobject]@{ Name = [string]$_.Name; AppID = [string]$_.AppID; Kind = 'start' })
+        }
+      };
       $uninstallPaths = @(
         'HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
         'HKLM:\\Software\\Wow6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*',
@@ -229,29 +234,53 @@ export class SystemEngine {
       Get-ItemProperty $uninstallPaths -ErrorAction SilentlyContinue |
         Where-Object { $_.DisplayName -and $_.DisplayName.Trim() } |
         ForEach-Object {
-          $uninstall = if ($_.UninstallString) { $_.UninstallString } elseif ($_.QuietUninstallString) { $_.QuietUninstallString } else { '' };
-          $items += [pscustomobject]@{ Name = $_.DisplayName; AppID = $uninstall }
-        };
-      $items | Sort-Object Name -Unique | ConvertTo-Json -Compress
-    `;
-    this.runPowerShell(catalogScript, 8000).then(({ ok, stdout }) => {
-      if (ok && stdout) {
-        try {
-          const raw = JSON.parse(stdout);
-          const list = Array.isArray(raw) ? raw : [raw];
-          for (const item of list) {
-            if (item?.Name && item?.AppID) {
-              const key = String(item.Name).trim().toLowerCase();
-              const val = String(item.AppID).trim();
-              if (!this.installedAppsCatalog[key] || isStartAppsAppId(val)) {
-                this.installedAppsCatalog[key] = val;
-              }
-            }
+          $uninstall = if ($_.UninstallString) { [string]$_.UninstallString } elseif ($_.QuietUninstallString) { [string]$_.QuietUninstallString } else { '' };
+          if ($uninstall) {
+            $items.Add([pscustomobject]@{ Name = [string]$_.DisplayName; AppID = $uninstall; Kind = 'win32' })
           }
-          this.catalogLoaded = true;
-        } catch {}
+        };
+      $items | ConvertTo-Json -Compress
+    `;
+    const { ok, stdout } = await this.runPowerShell(catalogScript, 10000);
+    if (!ok || !stdout) return [];
+    let list: any[] = [];
+    try {
+      const raw = JSON.parse(stdout);
+      list = Array.isArray(raw) ? raw : [raw];
+    } catch {
+      return [];
+    }
+
+    const nextCatalog: Record<string, string> = {};
+    const deduped = new Map<string, { name: string; appId: string; kind: "uwp" | "win32"; packageFamilyName?: string }>();
+    for (const item of list) {
+      const name = String(item?.Name || "").trim();
+      const val = String(item?.AppID || "").trim();
+      if (!name || !val) continue;
+      const key = name.toLowerCase();
+      const isUwp = item?.Kind === "start" && isStartAppsAppId(val) && val.includes("!");
+      const pfn = isUwp ? val.split("!")[0] : undefined;
+      if (!nextCatalog[key] || isStartAppsAppId(val)) {
+        nextCatalog[key] = val;
       }
-    }).catch(() => {});
+      const prev = deduped.get(key);
+      if (!prev || (isUwp && prev.kind !== "uwp") || (val.toLowerCase().includes("uninstall") && prev.kind === "win32")) {
+        deduped.set(key, {
+          name,
+          appId: val,
+          kind: isUwp ? "uwp" : "win32",
+          packageFamilyName: pfn
+        });
+      }
+    }
+    this.installedAppsCatalog = nextCatalog;
+    this.catalogLoaded = true;
+    return Array.from(deduped.values()).sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  public refreshCatalog(): void {
+    if (this.catalogLoaded) return;
+    void this.fetchInstalledAppsLive().catch(() => {});
   }
 
   public launch(appName: string, args: string[] = []): { ok: boolean; result?: string; error?: string } {
@@ -489,6 +518,157 @@ export class SystemEngine {
       count: matches.length,
       matches: matches.slice(0, 15),
       summary: found ? `Found ${matches.length} matching installed app(s) for '${query}'.` : `No installed app found matching '${query}'.`
+    };
+  }
+
+  public async findInstalledAppAsync(query: string): Promise<{ found: boolean; count: number; matches: any[]; summary: string }> {
+    const liveApps = await this.fetchInstalledAppsLive();
+    const q = query.toLowerCase().trim();
+    const qNorm = q.replace(/[\s\-_]/g, "");
+    const matches = liveApps
+      .filter((a) => {
+        const nl = a.name.toLowerCase();
+        const nn = nl.replace(/[\s\-_]/g, "");
+        return nl.includes(q) || q.includes(nl) || (qNorm.length >= 3 && (nn.includes(qNorm) || qNorm.includes(nn)));
+      })
+      .map((a) => ({
+        name: a.name,
+        appId: a.appId,
+        kind: a.kind,
+        ...(a.packageFamilyName ? { packageFamilyName: a.packageFamilyName } : {})
+      }));
+    const found = matches.length > 0;
+    return {
+      found,
+      count: matches.length,
+      matches: matches.slice(0, 15),
+      summary: found
+        ? `Live check found ${matches.length} matching installed app(s) for '${query}'.`
+        : `Live check confirmed no installed app matches '${query}'.`
+    };
+  }
+
+  public async uninstallApplication(rawName: string): Promise<{
+    ok: boolean;
+    verified_removed: boolean;
+    app?: string;
+    method?: string;
+    package_family_name?: string;
+    result?: string;
+    error?: string;
+  }> {
+    const clean = String(rawName || "").trim();
+    if (!clean) return { ok: false, verified_removed: false, error: "Application name is required." };
+
+    const liveApps = await this.fetchInstalledAppsLive();
+    const q = clean.toLowerCase();
+    const qNorm = q.replace(/[\s\-_]/g, "");
+    const scored = liveApps
+      .map((a) => {
+        const nl = a.name.toLowerCase();
+        const nn = nl.replace(/[\s\-_]/g, "");
+        let score = 0;
+        if (nl === q || (qNorm.length >= 3 && nn === qNorm)) score = 100;
+        else if (nl.startsWith(q) || (qNorm.length >= 3 && nn.startsWith(qNorm))) score = 80;
+        else if (nl.includes(q) || (qNorm.length >= 3 && nn.includes(qNorm))) score = 50;
+        if (score > 0 && a.kind === "uwp") score += 5;
+        return { app: a, score };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score);
+
+    if (scored.length === 0) {
+      return {
+        ok: false,
+        verified_removed: false,
+        error: `No installed application matching '${clean}' was found in live Start Menu or Uninstall Registry.`
+      };
+    }
+
+    const target = scored[0].app;
+    if (target.kind === "uwp" && target.packageFamilyName) {
+      const pfnSafe = target.packageFamilyName.replace(/'/g, "''");
+      const psRemove = `
+        $pfn = '${pfnSafe}'
+        $pkgs = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -eq $pfn })
+        if ($pkgs.Count -eq 0) {
+          Write-Output 'NOT_IN_APPX'
+          exit 0
+        }
+        try {
+          foreach ($pkg in $pkgs) {
+            Remove-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop
+          }
+          Start-Sleep -Milliseconds 450
+          $left = @(Get-AppxPackage -ErrorAction SilentlyContinue | Where-Object { $_.PackageFamilyName -eq $pfn })
+          if ($left.Count -eq 0) {
+            Write-Output 'REMOVED_VERIFIED'
+          } else {
+            Write-Output ('STILL_PRESENT|' + $left.Count)
+          }
+        } catch {
+          Write-Output ('ERR|' + $_.Exception.Message)
+        }
+      `;
+      const res = await this.runPowerShell(psRemove, 30000);
+      this.invalidateInstalledAppsCatalog();
+      if (res.stdout.includes("REMOVED_VERIFIED")) {
+        return {
+          ok: true,
+          verified_removed: true,
+          app: target.name,
+          method: "appx_exact_pfn",
+          package_family_name: target.packageFamilyName,
+          result: `Uninstalled '${target.name}' (${target.packageFamilyName}) and verified it is no longer installed.`
+        };
+      }
+      if (res.stdout.includes("STILL_PRESENT")) {
+        return {
+          ok: false,
+          verified_removed: false,
+          app: target.name,
+          package_family_name: target.packageFamilyName,
+          error: `Tried to remove '${target.name}' (${target.packageFamilyName}), but Windows still reports it installed.`
+        };
+      }
+      if (res.stdout.includes("NOT_IN_APPX")) {
+        return {
+          ok: false,
+          verified_removed: false,
+          app: target.name,
+          package_family_name: target.packageFamilyName,
+          error: `Start Menu listed '${target.name}' (${target.packageFamilyName}), but Get-AppxPackage found no matching package.`
+        };
+      }
+      const errDetail = res.stdout.startsWith("ERR|") ? res.stdout.slice(4) : (res.stderr || res.stdout || "Unknown error");
+      return {
+        ok: false,
+        verified_removed: false,
+        app: target.name,
+        package_family_name: target.packageFamilyName,
+        error: `Failed to uninstall '${target.name}': ${errDetail}`
+      };
+    }
+
+    // Win32 UninstallString fallback: launch official uninstaller safely without hanging forever
+    const uStr = target.appId.trim();
+    if (!uStr || isStartAppsAppId(uStr)) {
+      return {
+        ok: false,
+        verified_removed: false,
+        app: target.name,
+        error: `Found '${target.name}', but it has no direct UninstallString or Appx PackageFamilyName. Use Desktop Pilot via Settings -> Apps.`
+      };
+    }
+    const env = cleanDesktopEnv();
+    spawn("cmd.exe", ["/c", "start", "", uStr], { detached: true, stdio: "ignore", env }).unref();
+    this.invalidateInstalledAppsCatalog();
+    return {
+      ok: true,
+      verified_removed: false,
+      app: target.name,
+      method: "win32_uninstaller_launched",
+      result: `Launched official uninstaller for '${target.name}'. Complete any confirmation prompt if shown, then re-check with find_installed_application.`
     };
   }
 

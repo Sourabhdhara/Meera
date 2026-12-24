@@ -654,6 +654,7 @@ class VoiceIdManager {
     const last = this.getLastHeardSpeaker();
     return {
       modelDownloaded: this.isModelDownloaded(),
+      modelDownloading: Boolean(this.downloading),
       modelPath: VOICE_ID_MODEL_PATH,
       runtimeLoaded: Boolean(this.session),
       lastLoadError: this.lastLoadError,
@@ -744,7 +745,10 @@ class VoiceIdManager {
   }
 
   async warmup(): Promise<void> {
-    if (!this.isModelDownloaded()) return;
+    if (!this.isModelDownloaded()) {
+      const dl = await this.ensureModelDownloaded();
+      if (!dl.ok) return;
+    }
     try {
       await this.ensureSession();
     } catch { }

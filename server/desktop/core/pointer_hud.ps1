@@ -320,28 +320,37 @@ $actionChip = $window.FindName("ActionChip")
 $chipStep  = $window.FindName("ChipStep")
 $chipLabel = $window.FindName("ChipLabel")
 
-# Reusable 32-particle sprinkle/sparkle pool (zero runtime allocations at 70 FPS)
+# Reusable 64-particle rocket-thruster sprinkle/sparkle pool (zero runtime allocations at 70 FPS)
 $script:rng = New-Object System.Random
 $script:sparkleColors = @(
+    [System.Windows.Media.Color]::FromRgb(255, 255, 255), # Hot White Core Spark
+    [System.Windows.Media.Color]::FromRgb(253, 224, 71),  # Rocket Gold Ember (#FDE047)
     [System.Windows.Media.Color]::FromRgb(244, 114, 182), # Rose (#F472B6)
     [System.Windows.Media.Color]::FromRgb(192, 132, 252), # Electric Violet (#C084FC)
     [System.Windows.Media.Color]::FromRgb(232, 121, 249), # Orchid (#E879F9)
-    [System.Windows.Media.Color]::FromRgb(253, 230, 138), # Warm Gold Sparkle (#FDE68A)
-    [System.Windows.Media.Color]::FromRgb(248, 250, 252)  # Crisp Starlight (#F8FAFC)
+    [System.Windows.Media.Color]::FromRgb(56, 189, 248)   # Plasma Cyan (#38BDF8)
 )
 $script:particles = @()
-for ($pi = 0; $pi -lt 32; $pi++) {
+for ($pi = 0; $pi -lt 64; $pi++) {
     $col = $script:sparkleColors[$pi % $script:sparkleColors.Count]
     $brush = New-Object System.Windows.Media.SolidColorBrush($col)
     if (($pi % 3) -eq 0) {
         # 4-point twinkle sparkle star
         $shape = New-Object System.Windows.Shapes.Polygon
-        $shape.Points = [System.Windows.Media.PointCollection]::Parse("0,-5.5 1.4,-1.4 5.5,0 1.4,1.4 0,5.5 -1.4,1.4 -5.5,0 -1.4,-1.4")
+        $shape.Points = [System.Windows.Media.PointCollection]::Parse("0,-6.5 1.5,-1.5 6.5,0 1.5,1.5 0,6.5 -1.5,1.5 -6.5,0 -1.5,-1.5")
+        $shape.Fill = $brush
+    } elseif (($pi % 5) -eq 0) {
+        # Rocket streak ember
+        $shape = New-Object System.Windows.Shapes.Rectangle
+        $shape.Width = 10.0
+        $shape.Height = 2.6
+        $shape.RadiusX = 1.3
+        $shape.RadiusY = 1.3
         $shape.Fill = $brush
     } else {
         # Glowing stardust sprinkle dot
         $shape = New-Object System.Windows.Shapes.Ellipse
-        $sz = if (($pi % 2) -eq 0) { 5.5 } else { 4.0 }
+        $sz = if (($pi % 2) -eq 0) { 5.8 } else { 3.8 }
         $shape.Width = $sz
         $shape.Height = $sz
         $shape.Fill = $brush
@@ -438,10 +447,10 @@ function Start-ClickBurst([double]$x, [double]$y) {
     $script:rippleX = $x
     $script:rippleY = $y
     $clickRipple.Visibility = [System.Windows.Visibility]::Visible
-    for ($i = 0; $i -lt 8; $i++) {
-        $ang = ($i * ([Math]::PI * 2.0 / 8.0)) + ($script:rng.NextDouble() * 0.35)
-        $spd = 48.0 + $script:rng.NextDouble() * 52.0
-        New-SparkleParticle $x $y ([Math]::Cos($ang) * $spd) ([Math]::Sin($ang) * $spd) (0.32 + $script:rng.NextDouble() * 0.18) (0.85 + $script:rng.NextDouble() * 0.45)
+    for ($i = 0; $i -lt 14; $i++) {
+        $ang = ($i * ([Math]::PI * 2.0 / 14.0)) + ($script:rng.NextDouble() * 0.3)
+        $spd = 65.0 + $script:rng.NextDouble() * 90.0
+        New-SparkleParticle $x $y ([Math]::Cos($ang) * $spd) ([Math]::Sin($ang) * $spd) (0.36 + $script:rng.NextDouble() * 0.24) (0.85 + $script:rng.NextDouble() * 0.55)
     }
 }
 
@@ -512,19 +521,31 @@ function Update-DartPosition {
         $dx = $px - $script:prevDartX
         $dy = $py - $script:prevDartY
         $dist = [Math]::Sqrt(($dx * $dx) + ($dy * $dy))
-        if ($dist -ge 2.2) {
-            $count = if ($dist -gt 14.0) { 2 } else { 1 }
+        if ($dist -ge 1.8) {
+            $count = if ($dist -gt 24.0) { 5 } elseif ($dist -gt 12.0) { 4 } else { 2 }
             $nx = $dx / $dist
             $ny = $dy / $dist
+            $baseAngleDeg = [Math]::Atan2(-$ny, -$nx) * (180.0 / [Math]::PI)
             for ($s = 0; $s -lt $count; $s++) {
-                $jitterX = ($script:rng.NextDouble() - 0.5) * 10.0
-                $jitterY = ($script:rng.NextDouble() - 0.5) * 10.0
-                # Emit slightly behind cursor dart tip with soft outward drift
-                $sx = $px + (4.0 - ($nx * 4.0)) + $jitterX
-                $sy = $py + (6.0 - ($ny * 4.0)) + $jitterY
-                $vx = (-$nx * (18.0 + $script:rng.NextDouble() * 26.0)) + ($script:rng.NextDouble() - 0.5) * 28.0
-                $vy = (-$ny * (18.0 + $script:rng.NextDouble() * 26.0)) + ($script:rng.NextDouble() - 0.5) * 24.0 - 8.0
-                New-SparkleParticle $sx $sy $vx $vy (0.34 + $script:rng.NextDouble() * 0.24) (0.7 + $script:rng.NextDouble() * 0.55)
+                # Interpolate seamlessly along motion path so fast glides leave a continuous rocket stream
+                $frac = if ($count -gt 1) { [double]$s / [double]($count - 1) } else { 0.5 }
+                $bx = $script:prevDartX + ($dx * $frac)
+                $by = $script:prevDartY + ($dy * $frac)
+                # Fan particles backwards in a tight rocket-exhaust cone
+                $spread = ($script:rng.NextDouble() - 0.5) * 0.85
+                $cosS = [Math]::Cos($spread); $sinS = [Math]::Sin($spread)
+                $exX = (-$nx * $cosS) - (-$ny * $sinS)
+                $exY = (-$nx * $sinS) + (-$ny * $cosS)
+                $spd = 55.0 + ($script:rng.NextDouble() * 95.0)
+                $sx = $bx + 3.0 - ($nx * 4.0) + (($script:rng.NextDouble() - 0.5) * 5.0)
+                $sy = $by + 4.0 - ($ny * 4.0) + (($script:rng.NextDouble() - 0.5) * 5.0)
+                New-SparkleParticle $sx $sy ($exX * $spd) ($exY * $spd) (0.34 + $script:rng.NextDouble() * 0.28) (0.65 + $script:rng.NextDouble() * 0.65)
+                $lastP = $script:particles[($script:poolCursor - 1 + $script:particles.Count) % $script:particles.Count]
+                if ($lastP.Shape -is [System.Windows.Shapes.Rectangle]) {
+                    $lastP.Rot = $baseAngleDeg + (($script:rng.NextDouble() - 0.5) * 24.0)
+                    $lastP.VRot = 0.0
+                    $lastP.RotTf.Angle = $lastP.Rot
+                }
             }
         }
     }

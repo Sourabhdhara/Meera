@@ -1774,6 +1774,7 @@ async function startServer() {
   app.post("/api/voice-id/download-model", async (_req, res) => {
     const out = await voiceIdManager.ensureModelDownloaded();
     if (!out.ok) return res.status(500).json(out);
+    await voiceIdManager.warmup();
     res.json({ ...out, status: voiceIdManager.getStatus() });
   });
 
@@ -2573,10 +2574,10 @@ async function startServer() {
       const createGeminiClient = (key: string) => new GoogleGenAI({
         apiKey: key
       });
-      /** Shared Gemini Vision helper for click_by_vision and take_screenshot with key pool fallback and timeout guard. */
+      /** Shared Gemini Vision/Text helper for Pilot, click_by_vision, and take_screenshot with key pool fallback and total deadline guard. */
       const runGeminiVisionPrompt = async (
         promptText: string,
-        imgBuf: Buffer,
+        imgBuf: Buffer | null,
         mimeType: string,
         fallbackKey: string,
         timeoutMs: number = 8500
@@ -2586,29 +2587,31 @@ async function startServer() {
         if (candidateKeys.length === 0) {
           throw new Error("No Gemini API key available for vision request.");
         }
+        const deadline = Date.now() + Math.max(timeoutMs + 2500, 10000);
         const visionModels = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
         let lastErr: any = null;
         for (const vModel of visionModels) {
-          const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, "meera:vision", true);
+          const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, imgBuf ? "meera:vision" : "meera:pilot_text", true);
           for (const vKey of (rankedKeys.length ? rankedKeys : candidateKeys)) {
+            const remaining = deadline - Date.now();
+            if (remaining < 1800) {
+              throw lastErr || new Error(`Vision/Text deadline exceeded (${timeoutMs}ms)`);
+            }
+            const attemptTimeout = Math.min(timeoutMs, remaining);
             const vAi = createGeminiClient(vKey);
             let timer: NodeJS.Timeout | undefined;
             try {
+              const parts: any[] = [{ text: promptText }];
+              if (imgBuf) {
+                parts.push({ inlineData: { mimeType, data: imgBuf.toString("base64") } });
+              }
               const resp: any = await Promise.race([
                 vAi.models.generateContent({
                   model: vModel,
-                  contents: [
-                    {
-                      role: "user",
-                      parts: [
-                        { text: promptText },
-                        { inlineData: { mimeType, data: imgBuf.toString("base64") } }
-                      ]
-                    }
-                  ]
+                  contents: [{ role: "user", parts }]
                 }),
                 new Promise((_, reject) => {
-                  timer = setTimeout(() => reject(new Error(`Vision timeout after ${timeoutMs}ms`)), timeoutMs);
+                  timer = setTimeout(() => reject(new Error(`${imgBuf ? "Vision" : "Text"} timeout after ${attemptTimeout}ms`)), attemptTimeout);
                 })
               ]);
               if (timer) clearTimeout(timer);
@@ -2623,7 +2626,7 @@ async function startServer() {
             }
           }
         }
-        throw lastErr || new Error("Vision request failed across all models/keys.");
+        throw lastErr || new Error("Vision/Text request failed across all models/keys.");
       };
       let ai = createGeminiClient(apiKey);
       let workerAi: GoogleGenAI | null = !workerApiKey
@@ -4034,6 +4037,7 @@ async function startServer() {
         launch_application: "APPS/WIN",
         close_application: "APPS/WIN",
         find_installed_application: "APPS/WIN",
+        uninstall_application: "APPS/WIN",
         open_path_or_file: "APPS/WIN",
         list_open_windows: "APPS/WIN",
         focus_window: "APPS/WIN",
@@ -4522,7 +4526,7 @@ async function startServer() {
                         action: { type: Type.STRING, enum: ["run", "stop"], description: "Default 'run'; pass 'stop' if the user asks to halt Pilot mid-run." },
                         goal: { type: Type.STRING, description: "End-to-end GUI goal to complete (e.g. 'Open Spotify and play Liked Songs' or 'Turn on Night Light in Windows Settings')." },
                         app_or_window: { type: Type.STRING, description: "Optional app or window title to focus/launch first (e.g. 'spotify', 'settings', 'chrome')." },
-                        max_steps: { type: Type.INTEGER, description: "Max Observe->Act steps (default 10, max 15)." },
+                        max_steps: { type: Type.INTEGER, description: "Max Observe->Act steps (default 18 for multi-step/multi-app goals, max 25)." },
                         resume: { type: Type.BOOLEAN, description: "True to verify the last Pilot checkpoint on screen and continue from there (or restart cleanly if screen state changed)." }
                       }
                     }
@@ -6183,7 +6187,9 @@ async function startServer() {
                             return;
                           }
                           const rawApp = typeof args.app_or_window === "string" ? args.app_or_window.trim() : undefined;
-                          const maxSteps = args.max_steps !== undefined ? Number(args.max_steps) : 10;
+                          const isMultiItemGoal = /\b(?:and|then|aur|phir|after\s+that|one\s+by\s+one)\b|,/i.test(goal);
+                          const defaultSteps = isMultiItemGoal ? 20 : 14;
+                          const maxSteps = args.max_steps !== undefined ? Number(args.max_steps) : defaultSteps;
                           const shouldResume = shouldAutoResumePilotCheckpoint(lastPilotCheckpoint, goal, args.resume);
                           const resumeCheckpoint = shouldResume ? lastPilotCheckpoint : null;
                           const effectiveGoal = resumeCheckpoint && /\b(?:continue|resume|aage|wahi|previous)\b/i.test(goal) && goal.split(/\s+/).length <= 8
@@ -6196,7 +6202,7 @@ async function startServer() {
                             appOrWindow,
                             maxSteps,
                             resumeCheckpoint,
-                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 9500),
+                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 8500),
                             onProgress: (ev) => {
                               if (clientWs.readyState === WebSocket.OPEN) {
                                 clientWs.send(JSON.stringify({
@@ -6233,8 +6239,21 @@ async function startServer() {
                               resumed_from_checkpoint: Boolean(resumeCheckpoint),
                               checkpoint_saved: Boolean(lastPilotCheckpoint)
                             },
-                            { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                            { scheduling: FunctionResponseScheduling.SILENT, willContinue: false }
                           );
+                          if (result.status !== "superseded" && !isClientClosed) {
+                            const statusMsg =
+                              result.status === "completed"
+                                ? `[DESKTOP_PILOT_UPDATE] status=completed steps=${result.stepsExecuted} | Summary: "${result.summary}". Proactively tell the user aloud RIGHT NOW in 1 short natural sentence that Desktop Pilot finished (only state what summary confirms).`
+                                : result.status === "ask_user" || result.status === "needs_user_confirmation" || result.status === "blocked_password"
+                                  ? `[DESKTOP_PILOT_NEEDS_USER] status="${result.status}" steps=${result.stepsExecuted} | Message: "${result.summary}". Immediately inform the user aloud RIGHT NOW in 1 short natural sentence and ask what they want to do next.`
+                                  : result.status === "max_steps_reached"
+                                    ? `[DESKTOP_PILOT_PAUSED] status=max_steps_reached steps=${result.stepsExecuted} | Summary: "${result.summary}". Immediately tell the user aloud RIGHT NOW in 1 short natural sentence that Pilot paused partway and ask if they want to continue.`
+                                    : result.status === "aborted_by_user"
+                                      ? `[DESKTOP_PILOT_STOPPED] status=aborted_by_user steps=${result.stepsExecuted}. Tell the user aloud in 1 short sentence that Pilot stopped.`
+                                      : `[DESKTOP_PILOT_ERROR] status="${result.status}" steps=${result.stepsExecuted} | Summary: "${result.summary}". Tell the user aloud RIGHT NOW in 1 short sentence what went wrong.`;
+                            deliverToVoiceWhenIdle(`pilot_status_${Date.now()}`, statusMsg, false);
+                          }
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, status: "error", error: err?.message || String(err) });
                         }

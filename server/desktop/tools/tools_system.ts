@@ -28,15 +28,32 @@ export class CloseAppTool extends BaseTool {
 
 export class FindInstalledAppTool extends BaseTool {
   name = "find_installed_application";
-  description = "Checks whether an application, game, or program is installed on the computer. Searches Windows Start Menu, Windows Store packages, Registry, and PATH.";
+  description = "Live-checks whether an application, game, or program is currently installed on the computer. Always performs a fresh query of Windows Start Menu (Get-StartApps) and Uninstall Registry.";
 
   async run(args: { app_name: string }) {
-    const res = this.system.findInstalledApp(args.app_name);
+    const res = await this.system.findInstalledAppAsync(args.app_name);
     return {
       result: res.summary,
       installed: res.found,
       count: res.count,
       matches: res.matches
+    };
+  }
+}
+
+export class UninstallAppTool extends BaseTool {
+  name = "uninstall_application";
+  description = "Uninstalls an installed Windows Store/UWP app by resolving its display name to the exact PackageFamilyName (never wildcard-guessing) and live-verifies removal, or launches the official Win32 uninstaller.";
+
+  async run(args: { app_name: string }) {
+    const res = await this.system.uninstallApplication(args.app_name);
+    if (!res.ok) this.fail(res.error || `Could not uninstall '${args.app_name}'.`);
+    return {
+      result: res.result,
+      app: res.app,
+      method: res.method,
+      verified_removed: res.verified_removed,
+      ...(res.package_family_name ? { package_family_name: res.package_family_name } : {})
     };
   }
 }

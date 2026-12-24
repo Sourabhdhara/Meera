@@ -28,7 +28,9 @@ public class WinDesktopManager {
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+    [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int dwProcessId);
     [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fUnknown);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
@@ -83,6 +85,11 @@ public class WinDesktopManager {
         return list;
     }
 
+    private static string NormToken(string s) {
+        if (string.IsNullOrEmpty(s)) return "";
+        return s.ToLower().Replace(" ", "").Replace("-", "").Replace("_", "");
+    }
+
     public static IntPtr FindTarget(string query, out string foundTitle, out string foundClass, out uint foundPid) {
         SetProcessDPIAware();
         IntPtr target = IntPtr.Zero;
@@ -91,8 +98,15 @@ public class WinDesktopManager {
         uint mPid = 0;
         int bestScore = 0;
         string q = query.ToLower().Trim();
+        string qNorm = NormToken(q);
         bool isSettingsQuery = (q == "settings" || q == "system settings" || q == "windows settings");
-        bool explicitIdeOrMeera = q.Contains("antigravity") || q.Contains("meera") || q.Contains("electron") || q == "code" || q == "vs code" || q == "vscode" || q.Contains("visual studio");
+        bool explicitIdeOrMeera =
+            qNorm.Contains("antigravity") ||
+            qNorm.Contains("meera") ||
+            qNorm.Contains("electron") ||
+            qNorm == "code" ||
+            qNorm == "vscode" ||
+            qNorm.Contains("visualstudio");
 
         Thread t = new Thread(() => {
             IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
@@ -114,8 +128,13 @@ public class WinDesktopManager {
                 GetWindowThreadProcessId(hWnd, out pid);
                 string proc = "";
                 try { proc = Process.GetProcessById((int)pid).ProcessName.ToLower(); } catch {}
+                string procNorm = NormToken(proc);
 
                 string lowerTitle = title.ToLower();
+                string lowerTitleNorm = NormToken(lowerTitle);
+
+                // Never match headless Puppeteer Chrome for Testing (e.g. WhatsApp MCP)
+                if (lowerTitle.Contains("google chrome for testing")) return true;
 
                 if (isSettingsQuery) {
                     bool isWinSettings = proc == "systemsettings" || (cls == "ApplicationFrameWindow" && lowerTitle == "settings");
@@ -129,22 +148,22 @@ public class WinDesktopManager {
                 }
 
                 // Never hijack IDE/MEERA windows via substring match (e.g. a file tab containing 'settings' or 'system')
-                if (!explicitIdeOrMeera && (proc == "antigravity" || proc == "electron" || proc == "meera" || lowerTitle.Contains("antigravity"))) {
+                if (!explicitIdeOrMeera && (procNorm.Contains("antigravity") || proc == "electron" || proc == "meera" || lowerTitleNorm.Contains("antigravity"))) {
                     return true;
                 }
 
                 int score = 0;
-                if (lowerTitle == q || proc == q) score = 100;
+                if (lowerTitle == q || proc == q || (qNorm.Length >= 3 && procNorm == qNorm)) score = 100;
                 else if ((q == "explorer" || q == "file explorer" || q == "files" || q == "folder" || q == "file manager") && (proc == "explorer" || cls == "CabinetWClass" || lowerTitle.Contains("file explorer"))) score = 85;
                 else if ((q == "chrome" || q == "google chrome") && (proc.Contains("chrome") || lowerTitle.Contains("chrome"))) score = 85;
                 else if ((q == "edge" || q == "msedge" || q == "microsoft edge" || q == "meera browser") && (proc == "msedge" || lowerTitle.Contains("microsoft edge") || lowerTitle.Contains("edge"))) score = 85;
-                else if ((q == "vs code" || q == "vscode" || q == "code") && (proc == "code" || lowerTitle.Contains("visual studio code"))) score = 85;
+                else if ((qNorm == "vscode" || qNorm == "code") && (proc == "code" || lowerTitle.Contains("visual studio code"))) score = 85;
                 else if (q == "cmd" && (proc == "cmd" || lowerTitle.Contains("cmd.exe"))) score = 85;
                 else if (q == "terminal" && (proc.Contains("terminal") || lowerTitle.Contains("terminal"))) score = 85;
-                else if (q == "meera" && (lowerTitle.Contains("meera") || proc.Contains("meera"))) score = 85;
-                else if (q == "antigravity" && (proc == "antigravity" || lowerTitle.Contains("antigravity"))) score = 85;
+                else if (qNorm == "meera" && (lowerTitle.Contains("meera") || proc.Contains("meera"))) score = 85;
+                else if (qNorm.Contains("antigravity") && (procNorm.Contains("antigravity") || lowerTitleNorm.Contains("antigravity"))) score = 85;
                 else if (lowerTitle.StartsWith(q + " ") || lowerTitle.EndsWith(" - " + q) || lowerTitle.EndsWith(" — " + q)) score = 60;
-                else if (lowerTitle.Contains(q) || proc.Contains(q)) score = 20;
+                else if (lowerTitle.Contains(q) || proc.Contains(q) || (qNorm.Length >= 4 && (lowerTitleNorm.Contains(qNorm) || procNorm.Contains(qNorm)))) score = 20;
 
                 if (score > bestScore) {
                     bestScore = score;
@@ -170,21 +189,86 @@ public class WinDesktopManager {
         return target;
     }
 
-    public static bool Focus(string query, out string foundTitle) {
-        string fClass;
-        uint fPid;
-        IntPtr target = FindTarget(query, out foundTitle, out fClass, out fPid);
-        if (target == IntPtr.Zero) return false;
+    public static string FindHiddenHint(string query) {
+        string found = "";
+        string q = query.ToLower().Trim();
+        string qNorm = NormToken(q);
+        if (qNorm.Length < 3) return "";
 
         Thread t = new Thread(() => {
             IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
             if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
 
-            // 1. Restore only if minimized (preserve already-maximized windows)
+            EnumDesktopWindows(hDesk, (hWnd, lParam) => {
+                if (IsWindowVisible(hWnd)) return true;
+                var sb = new StringBuilder(512);
+                GetWindowText(hWnd, sb, 512);
+                string title = sb.ToString().Trim();
+                if (string.IsNullOrEmpty(title)) return true;
+
+                var csb = new StringBuilder(256);
+                GetClassName(hWnd, csb, 256);
+                string cls = csb.ToString();
+                if (cls == "Progman" || cls == "WorkerW" || cls == "Shell_TrayWnd" || title == "Default IME" || title == "MSCTFIME UI") return true;
+
+                string lowerTitle = title.ToLower();
+                if (lowerTitle.Contains("google chrome for testing")) return true;
+
+                uint pid;
+                GetWindowThreadProcessId(hWnd, out pid);
+                string proc = "";
+                try { proc = Process.GetProcessById((int)pid).ProcessName.ToLower(); } catch {}
+                string procNorm = NormToken(proc);
+                string lowerTitleNorm = NormToken(lowerTitle);
+
+                bool isChromeMatch = (q == "chrome" || q == "google chrome") && (proc == "chrome" || lowerTitle.Contains("google chrome"));
+                bool isEdgeMatch = (q == "edge" || q == "msedge" || q == "microsoft edge") && (proc == "msedge" || lowerTitle.Contains("microsoft edge"));
+                if (isChromeMatch || isEdgeMatch || lowerTitleNorm.Contains(qNorm) || procNorm.Contains(qNorm)) {
+                    found = title;
+                    return false;
+                }
+                return true;
+            }, IntPtr.Zero);
+
+            if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+        });
+
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        return found;
+    }
+
+    public static string FocusStatus(string query, out string foundTitle, out string blockedByTitle) {
+        blockedByTitle = "";
+        string fClass;
+        uint fPid;
+        IntPtr target = FindTarget(query, out foundTitle, out fClass, out fPid);
+        if (target == IntPtr.Zero) {
+            string hidden = FindHiddenHint(query);
+            if (!string.IsNullOrEmpty(hidden)) {
+                foundTitle = hidden;
+                return "HIDDEN";
+            }
+            return "NOT_FOUND";
+        }
+
+        string fgTitleOut = "";
+        bool focused = false;
+
+        Thread t = new Thread(() => {
+            IntPtr hDesk = OpenInputDesktop(0, false, 0x01FF);
+            if (hDesk != IntPtr.Zero) SetThreadDesktop(hDesk);
+
+            // 1. Restore only if minimized (preserve already-maximized windows).
+            // NEVER call ShowWindow(target, 5 / SW_SHOW) from a hidden PowerShell process (windowsHide:true):
+            // Windows substitutes STARTUPINFO.wShowWindow (SW_HIDE=0) for SW_SHOW on the first call and hides the target window!
             if (IsIconic(target)) {
                 ShowWindow(target, 9); // SW_RESTORE
+            } else if (!IsWindowVisible(target)) {
+                ShowWindowAsync(target, 5); // SW_SHOW (async skips parent STARTUPINFO.wShowWindow)
             }
-            ShowWindow(target, 5); // SW_SHOW
+            ShowWindow(target, 8); // SW_SHOWNA (never triggers SW_HIDE substitution)
 
             // 2. Attach thread input to current foreground thread
             IntPtr fgWnd = GetForegroundWindow();
@@ -198,7 +282,8 @@ public class WinDesktopManager {
                 AttachThreadInput(curThread, fgThread, true);
             }
 
-            // 3. Lift Windows SetForegroundWindow lock by pulsing ALT key
+            // 3. Lift Windows SetForegroundWindow lock
+            AllowSetForegroundWindow(-1);
             keybd_event(0x12, 0, 0, 0); // ALT down
             keybd_event(0x12, 0, 2, 0); // ALT up
 
@@ -206,9 +291,26 @@ public class WinDesktopManager {
             BringWindowToTop(target);
             SetForegroundWindow(target);
             SwitchToThisWindow(target, true);
+            Thread.Sleep(60);
+
+            if (GetForegroundWindow() != target) {
+                ShowWindow(target, 9); // SW_RESTORE
+                BringWindowToTop(target);
+                SetForegroundWindow(target);
+                SwitchToThisWindow(target, true);
+                Thread.Sleep(80);
+            }
 
             if (fgThread != 0 && fgThread != curThread) {
                 AttachThreadInput(curThread, fgThread, false);
+            }
+
+            IntPtr afterFg = GetForegroundWindow();
+            focused = (afterFg == target);
+            if (!focused && afterFg != IntPtr.Zero) {
+                var fgsb = new StringBuilder(256);
+                GetWindowText(afterFg, fgsb, 256);
+                fgTitleOut = fgsb.ToString().Trim();
             }
 
             if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
@@ -217,7 +319,15 @@ public class WinDesktopManager {
         t.SetApartmentState(ApartmentState.STA);
         t.Start();
         t.Join();
-        return GetForegroundWindow() == target;
+
+        if (focused) return "OK";
+        blockedByTitle = fgTitleOut;
+        return "BLOCKED";
+    }
+
+    public static bool Focus(string query, out string foundTitle) {
+        string blockedBy;
+        return FocusStatus(query, out foundTitle, out blockedBy) == "OK";
     }
 
     public static bool Minimize(string query, out string foundTitle) {
@@ -396,13 +506,39 @@ export class WindowEngine {
       ${WIN_DESKTOP_MANAGER_CS}
       $q = '${psSingleQ}'
       $found = ""
-      $ok = [WinDesktopManager]::Focus($q, [ref]$found)
-      if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
+      $blockedBy = ""
+      $status = [WinDesktopManager]::FocusStatus($q, [ref]$found, [ref]$blockedBy)
+      "$status|$found|$blockedBy"
     `;
     const primaryRes = await this.runPowerShell(primaryPs, 5000);
     if (primaryRes.stdout.startsWith("OK|")) {
-      const matched = primaryRes.stdout.slice(3).trim();
+      const matched = primaryRes.stdout.slice(3).split("|")[0]?.trim();
       return { ok: true, result: `Successfully brought window '${matched || titleQuery}' to foreground.` };
+    }
+    if (primaryRes.stdout.startsWith("BLOCKED|")) {
+      const parts = primaryRes.stdout.split("|");
+      const matched = parts[1]?.trim() || titleQuery;
+      const blockedBy = parts[2]?.trim() || "another window";
+      // Quick AppActivate attempt on exact matched title before reporting honest foreground lock
+      const actSafe = matched.replace(/'/g, "''");
+      const actRes = await this.runPowerShell(
+        `$ws = New-Object -ComObject WScript.Shell; if ($ws.AppActivate('${actSafe}')) { "FAST_OK" } else { "NO" }`,
+        1500
+      );
+      if (actRes.stdout.startsWith("FAST_OK")) {
+        return { ok: true, result: `Successfully brought window '${matched}' to foreground.` };
+      }
+      return {
+        ok: false,
+        error: `Window '${matched}' IS OPEN (not closed), and was restored, but Windows kept '${blockedBy}' in front. Do NOT kill, close, or relaunch it.`
+      };
+    }
+    if (primaryRes.stdout.startsWith("HIDDEN|")) {
+      const hiddenTitle = primaryRes.stdout.split("|")[1]?.trim() || titleQuery;
+      return {
+        ok: false,
+        error: `Window '${hiddenTitle}' is running in a hidden/background state (WS_VISIBLE=0, NOT closed). Do NOT kill it blindly.`
+      };
     }
 
     // Fallback: quick AppActivate for simple foregroundable windows.
@@ -444,14 +580,27 @@ export class WindowEngine {
       $q = '${psSingleQ}'
       $found = ""
       $ok = [WinDesktopManager]::Minimize($q, [ref]$found)
-      if ($ok) { "OK|" + $found } else { "NOT_FOUND" }
+      if ($ok) {
+        "OK|" + $found
+      } else {
+        $hidden = [WinDesktopManager]::FindHiddenHint($q)
+        if ($hidden) { "HIDDEN|" + $hidden } else { "NOT_FOUND" }
+      }
     `;
     const res = await this.runPowerShell(ps, 5000);
     if (res.stdout.startsWith("OK|")) {
       const matched = res.stdout.slice(3).trim();
       return { ok: true, result: `Minimized window '${matched || titleQuery}'.` };
     }
-    return { ok: false, error: `Window matching '${titleQuery}' not found.` };
+    if (res.stdout.startsWith("HIDDEN|")) {
+      const hiddenTitle = res.stdout.slice(7).trim();
+      return { ok: false, error: `Window '${hiddenTitle}' is already hidden/in background (WS_VISIBLE=0, NOT closed).` };
+    }
+    const openWins = await this.listWindows().catch(() => []);
+    const winHint = openWins.length > 0
+      ? ` Currently open windows: ${openWins.slice(0, 8).map((w) => `"${w.title}"`).join(", ")}.`
+      : "";
+    return { ok: false, error: `Window matching '${titleQuery}' not found.${winHint}` };
   }
 
   public async maximize(titleQuery: string): Promise<{ ok: boolean; result?: string; error?: string }> {

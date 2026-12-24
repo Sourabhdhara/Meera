@@ -34,6 +34,7 @@ export interface PilotPlanDecision {
   y_norm?: number;
   label?: string;
   text?: string;
+  clear?: boolean;
   scroll_clicks?: number;
   reason?: string;
   needs_confirmation?: boolean;
@@ -156,6 +157,7 @@ function normalizeStepObject(rawObj: any, defaultThought = ""): PilotPlanDecisio
     y_norm: numOrUndef(rawObj.y_norm),
     label: typeof rawObj.label === "string" ? rawObj.label.slice(0, 48) : undefined,
     text: typeof rawObj.text === "string" ? rawObj.text : undefined,
+    clear: typeof rawObj.clear === "boolean" ? rawObj.clear : undefined,
     scroll_clicks: numOrUndef(rawObj.scroll_clicks),
     reason: typeof rawObj.reason === "string" ? rawObj.reason.slice(0, 300) : undefined,
     needs_confirmation: Boolean(rawObj.needs_confirmation)
@@ -241,7 +243,8 @@ function buildCompactUiaDigest(elements: UIElement[], sw: number, sh: number, te
   const fmt = (el: UIElement) => {
     const tag = newIds?.has(el.id) ? "[NEW] " : "";
     const label = (el.name || "(icon/unlabeled badge)").replace(/\s+/g, " ").slice(0, 46);
-    return `${tag}[${el.id}] ${el.type} "${label}" @(${el.cx},${el.cy})`;
+    const valPart = el.value && !el.is_password ? ` val="${el.value.replace(/\s+/g, " ").slice(0, 40)}"` : "";
+    return `${tag}[${el.id}] ${el.type} "${label}"${valPart} @(${el.cx},${el.cy})`;
   };
   const sections: string[] = [];
   if (fgEls.length > 0) sections.push("FOREGROUND CONTROLS:\n" + fgEls.map(fmt).join("\n"));
@@ -277,7 +280,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
   };
   activePilotToken = token;
 
-  const maxSteps = Math.max(2, Math.min(15, Number(opts.maxSteps) || 10));
+  const maxSteps = Math.max(2, Math.min(25, Number(opts.maxSteps) || 18));
   const inputEng = new InputEngine();
   const uiaEng = new UIAutomationEngine();
   const screenEng = new ScreenEngine();
@@ -293,6 +296,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
   let repeatedSigCount = 0;
   let stallWarning = "";
   let forceSomNext = false;
+  let consecutiveWaitCount = 0;
   let workingWinTitle = opts.appOrWindow?.trim() || "";
   let noChangeClickStreak = 0;
   let prevSnapshot: {
@@ -550,14 +554,14 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         `5. NEVER close or send Alt+F4 / Ctrl+W to MEERA's own window! If foreground window is 'MEERA' while closing another app that already disappeared, return action="done".\n` +
         `6. NEVER click destructive/payment/purchase/delete-forever/shutdown buttons — return action="ask_user" with needs_confirmation=true.\n` +
         `7. STRICT GOAL SCOPE: Do ONLY what the GOAL explicitly asks — NEVER click Install, Get, Download, Send, Submit, or extra actions unless explicitly requested in GOAL! As soon as the exact requested state (e.g. search results / page open) is visible, return action="done" immediately.\n` +
-        `8. CHECK EXISTING TEXT BEFORE TYPING: Look at the input/search box in the screenshot first — if old text is already inside it, clear it (hotkey "ctrl+a", then type_text) instead of typing on top of old text.\n` +
+        `8. AUTO-CLEAR ON TYPE: Input/search box existing text is shown as val="..." in VISIBLE UI ELEMENTS. 'type_text' and 'paste_text' automatically clear existing text (Ctrl+A + Backspace) before typing — do NOT waste extra hotkey turns clearing unless you want to append (pass "clear": false).\n` +
         `9. VERIFY BEFORE DONE: For uninstall/install/delete goals, wait/check on screen that the action actually completed (e.g. item disappeared from the list or progress started) before returning action="done".\n` +
         `Respond ONLY with valid JSON:\n` +
-        `{"thought":"...","actions":[{"action":"click_mark|click_uia|click_vision|double_click|right_click|type_text|paste_text|hotkey|scroll|launch_app|focus_window|wait|done|ask_user","mark_id":number,"uia_id":number,"over_uia_id":number,"over":"panel","x_norm":0-1000,"y_norm":0-1000,"label":"short HUD label","text":"...","scroll_clicks":-4,"reason":"...","needs_confirmation":false}]}`;
+        `{"thought":"...","actions":[{"action":"click_mark|click_uia|click_vision|double_click|right_click|type_text|paste_text|hotkey|scroll|launch_app|focus_window|wait|done|ask_user","mark_id":number,"uia_id":number,"over_uia_id":number,"over":"panel","x_norm":0-1000,"y_norm":0-1000,"label":"short HUD label","text":"...","clear":true,"scroll_clicks":-4,"reason":"...","needs_confirmation":false}]}`;
 
       let rawPlan = "";
       try {
-        rawPlan = await opts.callVision(plannerPrompt, imgBuf, "image/jpeg", 9500);
+        rawPlan = await opts.callVision(plannerPrompt, imgBuf, "image/jpeg", 8500);
       } catch (vErr: any) {
         return {
           ok: false,
@@ -634,6 +638,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
 
         const stepLabel = plan.label || targetUiaEl?.name?.slice(0, 36) || plan.action;
         if (plan.action === "done") {
+          sysEng.invalidateInstalledAppsCatalog();
           opts.onLog?.("DESKTOP_PILOT_STEP", { id: token.id, step: stepsExecuted, action: "done", label: stepLabel, windowTitle: winTitle.slice(0, 60) });
           return {
             ok: true,
@@ -712,6 +717,8 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         let outcome = "";
         let stopBatch = false;
 
+        if (plan.action !== "wait") consecutiveWaitCount = 0;
+
         if (plan.action === "click_mark" || plan.action === "click_uia" || plan.action === "click_vision" || plan.action === "double_click" || plan.action === "right_click") {
           const coords = resolveClickCoords();
           if (!coords) {
@@ -763,6 +770,21 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
             stallWarning = `${plan.action} requires non-empty 'text'.`;
             history.push(`Step ${stepsExecuted}: empty text skipped`);
             break;
+          }
+          // Automatically clear existing text inside input/search boxes unless clear=false or password field
+          const hasNonEmptyEdit = (uiaData.elements || []).some(
+            (e) => !e.is_taskbar && !e.is_password && (e.type === "Edit" || e.type === "ComboBox") && Boolean(e.value)
+          );
+          const isTargetInput = Boolean(
+            coords ||
+            (targetUiaEl && !targetUiaEl.is_password && (targetUiaEl.type === "Edit" || targetUiaEl.type === "ComboBox" || targetUiaEl.type === "Document")) ||
+            hasNonEmptyEdit
+          );
+          if (plan.clear !== false && isTargetInput) {
+            await inputEng.pressHotkey("ctrl+a");
+            await sleep(35);
+            await inputEng.pressHotkey("backspace");
+            await sleep(35);
           }
           const typeRes = plan.action === "paste_text"
             ? await inputEng.pasteText(payload)
@@ -816,8 +838,10 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
           stopBatch = true;
         } else if (plan.action === "wait") {
           lastClickInfo = null;
-          await sleep(700);
-          outcome = "waited 700ms";
+          consecutiveWaitCount++;
+          const waitMs = consecutiveWaitCount >= 2 ? 1200 : 700;
+          await sleep(waitMs);
+          outcome = `waited ${waitMs}ms`;
           stopBatch = true;
         } else {
           stallWarning = `Unsupported action '${plan.action}'. Use one of the documented actions.`;

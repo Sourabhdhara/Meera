@@ -691,8 +691,157 @@ document.querySelector('#btn-rag-clear')?.addEventListener('click', async () => 
   }
 });
 
+async function refreshVoiceIdStatus() {
+  const statusEl = document.querySelector('#voice-id-status');
+  const dlBtn = document.querySelector('#btn-voice-id-download');
+  const toggleEl = document.querySelector('#voice-id-enabled');
+  const forgetOwnerBtn = document.querySelector('#btn-voice-id-forget-owner');
+  const listEl = document.querySelector('#voice-id-speakers-list');
+  if (!statusEl) return;
+  try {
+    const info = await request('/api/voice-id/status');
+    if (toggleEl) {
+      toggleEl.checked = Boolean(info.enabled);
+      toggleEl.disabled = !info.modelDownloaded && !info.owner;
+    }
+    if (dlBtn) {
+      if (info.modelDownloaded) {
+        dlBtn.textContent = 'Model Downloaded ✓';
+        dlBtn.disabled = true;
+      } else if (info.modelDownloading) {
+        dlBtn.textContent = 'Downloading…';
+        dlBtn.disabled = true;
+      } else {
+        dlBtn.textContent = 'Download ONNX Model (25 MB)';
+        dlBtn.disabled = false;
+      }
+    }
+    if (forgetOwnerBtn) {
+      forgetOwnerBtn.hidden = !info.owner;
+    }
+    const parts = [];
+    if (info.modelDownloaded) {
+      parts.push(info.runtimeLoaded ? 'Model ready & loaded (CPU ONNX)' : 'Model downloaded (loading on demand)');
+    } else if (info.modelDownloading) {
+      parts.push('Downloading WeSpeaker ONNX model (~25 MB)…');
+    } else {
+      parts.push('Model not downloaded yet');
+    }
+    if (info.owner) {
+      parts.push(`Owner: ${info.owner.name} (${info.owner.samples} sample${info.owner.samples === 1 ? '' : 's'})`);
+    } else {
+      parts.push('Owner: not enrolled');
+    }
+    if (Array.isArray(info.relations) && info.relations.length > 0) {
+      parts.push(`Relations: ${info.relations.length}`);
+    }
+    if (info.lastLoadError) {
+      parts.push(`Error: ${info.lastLoadError}`);
+    }
+    statusEl.textContent = parts.join(' · ');
+
+    if (listEl) {
+      const rels = Array.isArray(info.relations) ? info.relations : [];
+      if (rels.length === 0) {
+        listEl.hidden = true;
+        listEl.innerHTML = '';
+      } else {
+        listEl.hidden = false;
+        listEl.innerHTML = '';
+        for (const r of rels) {
+          const row = document.createElement('div');
+          row.className = 'slot3-item';
+          row.style.display = 'flex';
+          row.style.justifyContent = 'space-between';
+          row.style.alignItems = 'center';
+          row.style.gap = '8px';
+          const span = document.createElement('span');
+          span.textContent = `${r.name} (${r.relation}) · ${r.samples} sample${r.samples === 1 ? '' : 's'}`;
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'action vault-secondary';
+          btn.textContent = 'Forget';
+          btn.addEventListener('click', async () => {
+            btn.disabled = true;
+            try {
+              await request('/api/voice-id/forget', post({ role: 'relation', name: r.name }));
+              showFeedback(`Forgot Voice ID profile for ${r.name}.`);
+              await refreshVoiceIdStatus();
+            } catch (err) {
+              showFeedback(err?.message || 'Could not forget speaker.', true);
+              btn.disabled = false;
+            }
+          });
+          row.append(span, btn);
+          listEl.append(row);
+        }
+      }
+    }
+  } catch {
+    statusEl.textContent = 'Could not read Voice ID status (server offline).';
+  }
+}
+
+document.querySelector('#btn-voice-id-refresh')?.addEventListener('click', () => {
+  void refreshVoiceIdStatus();
+});
+
+document.querySelector('#btn-voice-id-download')?.addEventListener('click', async () => {
+  const dlBtn = document.querySelector('#btn-voice-id-download');
+  const statusEl = document.querySelector('#voice-id-status');
+  if (dlBtn) {
+    dlBtn.disabled = true;
+    dlBtn.textContent = 'Downloading…';
+  }
+  if (statusEl) statusEl.textContent = 'Downloading WeSpeaker ResNet34 ONNX model (~25 MB)…';
+  try {
+    const res = await fetch(API + '/api/voice-id/download-model', {
+      method: 'POST',
+      signal: AbortSignal.timeout(120000),
+    });
+    const body = await res.json().catch(() => null);
+    if (!res.ok || !body?.ok) {
+      throw new Error(body?.error || `Download failed (${res.status})`);
+    }
+    showFeedback('Voice ID ONNX model downloaded & loaded.');
+  } catch (err) {
+    showFeedback(err?.message || 'Voice ID model download failed.', true);
+  } finally {
+    await refreshVoiceIdStatus();
+  }
+});
+
+document.querySelector('#voice-id-enabled')?.addEventListener('change', async (event) => {
+  const el = event.currentTarget;
+  el.disabled = true;
+  try {
+    await request('/api/voice-id/toggle', post({ enabled: Boolean(el.checked) }));
+    showFeedback(el.checked ? 'Voice ID lock enabled.' : 'Voice ID lock disabled.');
+  } catch (err) {
+    showFeedback(err?.message || 'Could not toggle Voice ID.', true);
+    el.checked = !el.checked;
+  } finally {
+    await refreshVoiceIdStatus();
+  }
+});
+
+document.querySelector('#btn-voice-id-forget-owner')?.addEventListener('click', async () => {
+  const btn = document.querySelector('#btn-voice-id-forget-owner');
+  if (btn) btn.disabled = true;
+  try {
+    await request('/api/voice-id/forget', post({ role: 'owner' }));
+    showFeedback('Owner Voice ID cleared.');
+  } catch (err) {
+    showFeedback(err?.message || 'Could not clear owner Voice ID.', true);
+  } finally {
+    if (btn) btn.disabled = false;
+    await refreshVoiceIdStatus();
+  }
+});
+
 void loadSettings();
 void refreshKeySummary();
 void refreshBenLlmStatus();
 void refreshExtLlmStatus();
 void refreshRagStatus();
+void refreshVoiceIdStatus();

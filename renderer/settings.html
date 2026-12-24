@@ -141,6 +141,25 @@
           <span>UI animations<small>Enable motion and transitions</small></span>
           <input type="checkbox" class="switch" data-setting="animations" checked>
         </label>
+        <div class="vault-card" id="voice-id-card">
+          <div class="vault-head">
+            <div>
+              <strong>Local Voice ID (WeSpeaker ONNX)</strong>
+              <small>100% offline speaker recognition &amp; owner lock (~25 MB model, runs locally via onnxruntime-node).</small>
+            </div>
+          </div>
+          <label class="log-check" for="voice-id-enabled">
+            <input type="checkbox" id="voice-id-enabled">
+            <span>Enable Voice ID Lock (only answer enrolled owner unless allowed)</span>
+          </label>
+          <div class="vault-actions">
+            <button type="button" class="action" id="btn-voice-id-download">Download ONNX Model (25 MB)</button>
+            <button type="button" class="action vault-secondary" id="btn-voice-id-refresh">Refresh</button>
+            <button type="button" class="action vault-secondary" id="btn-voice-id-forget-owner" hidden>Forget Owner</button>
+          </div>
+          <small id="voice-id-status">Checking Voice ID model status…</small>
+          <div id="voice-id-speakers-list" class="slot3-list" hidden></div>
+        </div>
       </section>
       <section id="system" class="group" aria-label="System settings" hidden>
         <h2>Desktop control agent</h2>

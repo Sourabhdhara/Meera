@@ -20,6 +20,7 @@ export interface UIElement {
   class_name?: string;
   is_enabled: boolean;
   is_password?: boolean;
+  value?: string;
   bounds: {
     x: number;
     y: number;
@@ -332,6 +333,16 @@ public class WinUiaCore {
                                     int y = (int)br.Y;
                                     int cx = (int)(x + (w / 2.0));
                                     int cy = (int)(y + (h / 2.0));
+                                    string val = "";
+                                    if (!c.IsPassword && (type == "Edit" || type == "ComboBox")) {
+                                        try {
+                                            object pat;
+                                            if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && pat is ValuePattern) {
+                                                val = CleanCtrl(((ValuePattern)pat).Current.Value);
+                                                if (val.Length > 80) val = val.Substring(0, 80);
+                                            }
+                                        } catch {}
+                                    }
                                     if (!firstEl) elemsSb.Append(',');
                                     firstEl = false;
                                     elemsSb.Append("{\\"id\\":"); elemsSb.Append(idx);
@@ -341,6 +352,9 @@ public class WinUiaCore {
                                     elemsSb.Append(",\\"class_name\\":"); AppendJsonStr(elemsSb, clsName);
                                     elemsSb.Append(",\\"is_enabled\\":"); elemsSb.Append(c.IsEnabled ? "true" : "false");
                                     elemsSb.Append(",\\"is_password\\":"); elemsSb.Append(c.IsPassword ? "true" : "false");
+                                    if (!string.IsNullOrEmpty(val)) {
+                                        elemsSb.Append(",\\"value\\":"); AppendJsonStr(elemsSb, val);
+                                    }
                                     elemsSb.Append(",\\"is_taskbar\\":false");
                                     elemsSb.Append(",\\"x\\":"); elemsSb.Append(x);
                                     elemsSb.Append(",\\"y\\":"); elemsSb.Append(y);
@@ -652,6 +666,7 @@ export class UIAutomationEngine {
         is_enabled: el.is_enabled !== false,
         is_password: Boolean(el.is_password),
         is_taskbar: Boolean(el.is_taskbar),
+        value: typeof el.value === "string" && el.value ? el.value : undefined,
         bounds: {
           x: Math.round(Number(el.x || 0)),
           y: Math.round(Number(el.y || 0)),
