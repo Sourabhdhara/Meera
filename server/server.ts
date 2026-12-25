@@ -2805,6 +2805,7 @@ async function startServer() {
       let lastBenBluffNudgeAt = 0;
       let lastBenStatusBluffNudgeAt = 0;
       let lastQwenBluffNudgeAt = 0;
+      let lastPilotBluffNudgeAt = 0;
       let activeSpeechVoiceName = "Despina";
       const sessionEpisodeId = "ep_" + Math.random().toString(36).substring(2, 11);
       const sessionStartTimeIso = new Date().toISOString();
@@ -4883,6 +4884,9 @@ async function startServer() {
                       (/(?:बेन|\bben\b)/i.test(meeraSpeech) &&
                         /(?:अभी\s*(?:भी\s*)?(?:काम\s*कर\s*रहा|लगा\s*(?:हुआ\s*)?है|व्यस्त\s*है)|लगा\s*हुआ\s*है|काम\s*में\s*ही\s*लगा|शुरू\s*कर\s*रहा|बना\s*रहा\s*है|पूरा\s*(?:कंप्लीट\s*)?नहीं\s*हुआ|कंप्लीट\s*नहीं\s*हुआ|रुक\s*गया\s*(?:था|है)|कोटा\s*खत्म|फिर\s*से\s*जगा|जगा\s*दिया|still\s+(?:working|running)|not\s+(?:yet\s+)?completed?|woke\s+(?:him|ben)\s+up)/i.test(meeraSpeech) &&
                         !/(?:चेक\s*कर(?:के|ती)\s*(?:बताती|रही)|let\s+me\s+check)/i.test(meeraSpeech));
+                    const claimedInstallOrDownload =
+                      (/(?:इंस्टॉल\s*करने\s*(?:के\s*लिए\s*)?लगा\s*दिया|डाउनलोडिंग\s*(?:शुरू\s*हो\s*गई|चल\s*रही)|इंस्टॉल\s*(?:हो\s*रहा|शुरू\s*हो\s*गया)|install\s+karne\s+(?:ke\s+liye\s+)?laga\s+diya|downloading\s+(?:shuru|chal\s+rahi|has\s+started|is\s+in\s+progress)|started\s+(?:installing|downloading))/i.test(meeraSpeech) &&
+                        !/(?:नहीं\s*(?:लगाया|किया|हो\s*रहा)|didn't\s+(?:start|install)|not\s+(?:started|installing))/i.test(meeraSpeech));
 
                     const recentUserAskedBen = dialogueHistory
                       .filter((d) => d.role === "user")
@@ -4913,6 +4917,12 @@ async function startServer() {
                       const guardText = "[SYSTEM HONESTY GUARD]: You just told the user you informed/instructed Qwen WITHOUT calling 'message_team_agent(target=\"qwen\", ...)'! Immediately call message_team_agent(target=\"qwen\", message=..., mode=\"instruct\") RIGHT NOW.";
                       if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_qwen_guard", text: guardText, isWaEscalation: false });
                       else deliverToVoiceWhenIdle("honesty_qwen_guard", guardText, false);
+                    } else if (claimedInstallOrDownload && !isDesktopPilotRunning() && bluffNow - lastPilotStartAt > 120_000 && bluffNow - lastPilotBluffNudgeAt > 20_000) {
+                      lastPilotBluffNudgeAt = bluffNow;
+                      logLiveTrace("HONESTY_GUARD_PILOT_BLUFF", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 120) });
+                      const guardText = "[SYSTEM HONESTY GUARD]: You just claimed an app install/download started or is running, WITHOUT calling 'run_desktop_pilot' recently! Do NOT bluff — immediately call run_desktop_pilot(goal='Install <App> from Microsoft Store', app_or_window='Microsoft Store') RIGHT NOW, or honestly tell the user you haven't started it yet.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_pilot_guard", text: guardText, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_pilot_guard", guardText, false);
                     }
                   }
 
