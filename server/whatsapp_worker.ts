@@ -38,7 +38,8 @@ export class WhatsAppIsolatedWorker {
   private currentPromptText = "";
   private currentTurnOutputText = "";
   private pendingSyncNotes: string[] = [];
-  private groqHistory: any[] = [];
+  private groqHistoryByChat = new Map<string, any[]>();
+  private pendingQueueDepth = 0;
   private activeSessionKey = "";
   private lastClosedRetryReason: "" | "quota" | "transient" = "";
   private turnSawComplete = false;
@@ -56,13 +57,28 @@ export class WhatsAppIsolatedWorker {
     return Boolean(this.session && !this.goAwayPending);
   }
 
+  private extractChatKey(promptText: string): string {
+    const m = promptText.match(/chat_id="([^"]+)"/i) || promptText.match(/chat_id:\s*([^\s,\n)]+)/i);
+    return (m?.[1] || "__team__").trim();
+  }
+
   enqueue(promptText: string): Promise<string> {
     if (this.disposed || !promptText.trim()) return Promise.resolve("");
+    this.pendingQueueDepth++;
+    if (this.pendingQueueDepth > 1) {
+      this.deps.logTrace("WA_WORKER_QUEUED", {
+        chat_id: this.extractChatKey(promptText),
+        depth: this.pendingQueueDepth
+      });
+    }
     const run = this.queue
       .then(() => this.runTurn(promptText))
       .catch((err: any) => {
         this.deps.logError(`WA_WORKER queue error: ${err?.message || err}`);
         return "";
+      })
+      .finally(() => {
+        this.pendingQueueDepth = Math.max(0, this.pendingQueueDepth - 1);
       });
     this.queue = run;
     return run;
@@ -105,7 +121,8 @@ export class WhatsAppIsolatedWorker {
   dispose(): void {
     this.disposed = true;
     this.pendingSyncNotes = [];
-    this.groqHistory = [];
+    this.groqHistoryByChat.clear();
+    this.pendingQueueDepth = 0;
     if (this.activeTurnPostToolTimer) {
       clearTimeout(this.activeTurnPostToolTimer);
       this.activeTurnPostToolTimer = null;
@@ -343,8 +360,10 @@ export class WhatsAppIsolatedWorker {
   private async runGroqTurn(composedPrompt: string): Promise<string | null> {
     const systemInstruction = await this.deps.getSystemInstruction();
     const tools = this.deps.getToolDeclarations();
+    const chatKey = this.extractChatKey(composedPrompt);
+    const chatHistory = this.groqHistoryByChat.get(chatKey) || [];
     const turnContents: any[] = [
-      ...this.groqHistory.slice(-4),
+      ...chatHistory.slice(-4),
       { role: "user", parts: [{ text: composedPrompt }] }
     ];
     let finalText = "";
@@ -423,11 +442,17 @@ export class WhatsAppIsolatedWorker {
     if (totalToolCalls === 0) {
       this.deps.logTrace("WA_WORKER_NO_TOOL", { provider: "groq", promptPreview: composedPrompt.slice(0, 80) });
     }
-    this.groqHistory = [
-      ...this.groqHistory,
+    const updatedHistory = [
+      ...chatHistory,
       { role: "user", parts: [{ text: composedPrompt.slice(0, 700) }] },
       ...(finalText ? [{ role: "model", parts: [{ text: finalText.slice(0, 400) }] }] : [])
     ].slice(-6);
+    this.groqHistoryByChat.delete(chatKey);
+    this.groqHistoryByChat.set(chatKey, updatedHistory);
+    if (this.groqHistoryByChat.size > 25) {
+      const oldestKey = this.groqHistoryByChat.keys().next().value;
+      if (oldestKey) this.groqHistoryByChat.delete(oldestKey);
+    }
     return finalText;
   }
 
