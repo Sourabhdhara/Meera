@@ -25,13 +25,14 @@
         <h2>API configuration</h2>
         <form class="row" id="api-key-form">
           <div class="field-group">
-            <label for="key">Gemini API key or Master Key</label>
-            <input id="key" class="field" type="password" placeholder="Paste Gemini key or MEERA_KEYS_V1:..." required>
+            <label for="key">Single Gemini API key (Live Voice · ToS-safe)</label>
+            <input id="key" class="field" type="password" placeholder="Paste ONE Gemini API key (no multi-project rotation)" required>
             <small id="key-slots-summary">Checking active key setup…</small>
+            <small>Multi-project Gemini key rotation is disabled to comply with Google API Terms of Service. Use Groq (Memory/Distiller) &amp; NVIDIA NIM VL (Ben &amp; Pilot Vision) below.</small>
           </div>
           <button type="submit" class="action">Save</button>
         </form>
-        <div class="vault-card" id="multi-key-vault">
+        <div class="vault-card" id="multi-key-vault" hidden>
           <div class="vault-head">
             <div>
               <strong>Multi-Key Master Vault</strong>
@@ -57,13 +58,13 @@
         <div class="vault-card" id="ext-llm-card">
           <div class="vault-head">
             <div>
-              <strong>Optional Free Text LLM (Groq)</strong>
-              <small>Offloads Memory Consolidation, Session Diary &amp; Study Board Planner so your Gemini keys stay 100% dedicated to Voice, Qwen &amp; Ben. No credit card required.</small>
+              <strong>Free Text LLM (Groq · Qwen + Background)</strong>
+              <small>Powers Qwen (WhatsApp Handler), Memory Consolidation, Session Diary, Procedure Distiller &amp; Study Board Planner so your single Gemini key stays 100% dedicated to Live Voice.</small>
             </div>
           </div>
           <label class="vault-label" for="ext-llm-provider">Provider</label>
           <select id="ext-llm-provider" class="field">
-            <option value="none">Off (Gemini pool only)</option>
+            <option value="none">Off (Single Gemini key only)</option>
             <option value="groq">Groq (Auto / Fast Free)</option>
           </select>
           <label class="vault-label" for="ext-llm-key">Groq API Key</label>
@@ -79,14 +80,14 @@
         <div class="vault-card" id="ben-llm-card">
           <div class="vault-head">
             <div>
-              <strong>Ben Engineer Brain · NVIDIA NIM (Nemotron)</strong>
-              <small>Dedicated exclusively to Ben (Slot 3 coding/debug agent, ~40 RPM free). Does NOT alter Groq Memory/Diary/Study Board.</small>
+              <strong>Ben Engineer &amp; Pilot Vision · NVIDIA NIM (Nemotron VL)</strong>
+              <small>Dedicated to Ben (coding/debug agent) &amp; Desktop Pilot Vision (~40 RPM free, single key). Zero Gemini quota used.</small>
             </div>
           </div>
-          <label class="vault-label" for="ben-llm-provider">Ben Engine</label>
+          <label class="vault-label" for="ben-llm-provider">Ben &amp; Vision Engine</label>
           <select id="ben-llm-provider" class="field">
-            <option value="none">Off (Use Gemini Slot 3+ pool)</option>
-            <option value="nvidia">NVIDIA NIM · Nemotron (Free 40 RPM)</option>
+            <option value="none">Off (Use single Gemini key fallback)</option>
+            <option value="nvidia">NVIDIA NIM · Nemotron VL (Free 40 RPM)</option>
           </select>
           <label class="vault-label" for="ben-llm-key">NVIDIA NIM API Key</label>
           <input id="ben-llm-key" class="field" type="password" placeholder="nvapi-...">
@@ -94,7 +95,7 @@
           <input id="ben-llm-model" class="field" type="text" placeholder="nvidia/nemotron-3.5-super-vl-120b-a12b">
           <label class="log-check" for="ben-llm-primary">
             <input id="ben-llm-primary" type="checkbox" checked>
-            <span>Run Ben on NVIDIA Nemotron first (Gemini reserve pool as backup)</span>
+            <span>Run Ben &amp; Pilot Vision on NVIDIA Nemotron first (single Gemini key fallback)</span>
           </label>
           <div class="vault-actions">
             <button type="button" class="action" id="btn-ben-llm-save">Save &amp; Test</button>

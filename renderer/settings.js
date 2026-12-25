@@ -647,7 +647,7 @@ async function refreshExtLlmStatus() {
     if (modelEl && info.model) modelEl.value = info.model;
     statusEl.textContent = info.hasKey && info.provider !== 'none'
       ? `Active: ${info.provider.toUpperCase()} (${info.model})`
-      : 'Off — background tasks use Gemini reserve pool only.';
+      : 'Off — background tasks use your single Gemini key.';
   } catch {
     statusEl.textContent = 'Could not read optional LLM status.';
   }
@@ -707,8 +707,8 @@ async function refreshBenLlmStatus() {
     if (modelEl && info.model) modelEl.value = info.model;
     if (primaryEl) primaryEl.checked = info.primary !== false;
     statusEl.textContent = info.hasKey && info.provider === 'nvidia'
-      ? `Active for Ben: NVIDIA NIM (${info.model}) · ${info.primary ? 'Primary' : 'Fallback'}`
-      : 'Off — Ben uses Gemini Slot 3+ pool (or Groq fallback).';
+      ? `Active for Ben & Pilot Vision: NVIDIA NIM (${info.model}) · ${info.primary ? 'Primary' : 'Fallback'}`
+      : 'Off — Ben & Pilot Vision use your single Gemini key (or Groq fallback).';
   } catch {
     statusEl.textContent = 'Could not read Ben NVIDIA status.';
   }
@@ -734,8 +734,8 @@ document.querySelector('#btn-ben-llm-save')?.addEventListener('click', async () 
     if (keyEl) keyEl.value = '';
     showFeedback(
       res.provider === 'nvidia'
-        ? `Ben NVIDIA active: ${res.model} (${res.primary ? 'Primary' : 'Fallback'}).`
-        : 'Ben NVIDIA disabled (using Gemini pool).'
+        ? `Ben & Pilot Vision NVIDIA active: ${res.model} (${res.primary ? 'Primary' : 'Fallback'}).`
+        : 'Ben NVIDIA disabled (using single Gemini key).'
     );
     await refreshBenLlmStatus();
   } catch (err) {

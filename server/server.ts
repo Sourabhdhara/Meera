@@ -43,7 +43,9 @@ import {
   getCachedBenLlmConfig,
   normalizeBenLlmProvider,
   getBenLlmDefaultModel,
-  validateBenLlmConfig
+  validateBenLlmConfig,
+  isBenLlmConfigured,
+  callBenNvidiaVision
 } from "./ext_llm";
 import {
   loadMemories,
@@ -2638,7 +2640,7 @@ async function startServer() {
       const createGeminiClient = (key: string) => new GoogleGenAI({
         apiKey: key
       });
-      /** Shared Gemini Vision/Text helper for Pilot, click_by_vision, and take_screenshot with key pool fallback and total deadline guard. */
+      /** Shared Vision/Text helper: prefers single-key NVIDIA NIM VL (images) / Groq (text), with single Gemini key fallback (zero multi-project rotation). */
       const runGeminiVisionPrompt = async (
         promptText: string,
         imgBuf: Buffer | null,
@@ -2646,51 +2648,54 @@ async function startServer() {
         fallbackKey: string,
         timeoutMs: number = 8500
       ): Promise<string> => {
-        const visionPool = resolveBenKeyPool().apiKeys;
-        const candidateKeys = Array.from(new Set([...visionPool, fallbackKey].filter(Boolean))).slice(0, 4);
-        if (candidateKeys.length === 0) {
-          throw new Error("No Gemini API key available for vision request.");
-        }
-        const deadline = Date.now() + Math.max(timeoutMs + 2500, 10000);
-        const visionModels = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-3.8-flash"];
-        let lastErr: any = null;
-        for (const vModel of visionModels) {
-          const rankedKeys = keyMultiplexer.rankCandidates(candidateKeys, vModel, imgBuf ? "meera:vision" : "meera:pilot_text", true);
-          for (const vKey of (rankedKeys.length ? rankedKeys : candidateKeys)) {
-            const remaining = deadline - Date.now();
-            if (remaining < 1800) {
-              throw lastErr || new Error(`Vision/Text deadline exceeded (${timeoutMs}ms)`);
-            }
-            const attemptTimeout = Math.min(timeoutMs, remaining);
-            const vAi = createGeminiClient(vKey);
-            let timer: NodeJS.Timeout | undefined;
-            try {
-              const parts: any[] = [{ text: promptText }];
-              if (imgBuf) {
-                parts.push({ inlineData: { mimeType, data: imgBuf.toString("base64") } });
-              }
-              const resp: any = await Promise.race([
-                vAi.models.generateContent({
-                  model: vModel,
-                  contents: [{ role: "user", parts }]
-                }),
-                new Promise((_, reject) => {
-                  timer = setTimeout(() => reject(new Error(`${imgBuf ? "Vision" : "Text"} timeout after ${attemptTimeout}ms`)), attemptTimeout);
-                })
-              ]);
-              if (timer) clearTimeout(timer);
-              if (resp) {
-                keyMultiplexer.reportSuccess(vKey);
-                return String(resp?.text || "").trim();
-              }
-            } catch (vErr: any) {
-              if (timer) clearTimeout(timer);
-              keyMultiplexer.reportError(vKey, vModel, vErr);
-              lastErr = vErr;
-            }
+        if (imgBuf && isBenLlmConfigured()) {
+          try {
+            const nvOut = await callBenNvidiaVision({
+              prompt: promptText,
+              imgBuf,
+              mimeType,
+              timeoutMs: Math.max(timeoutMs, 10000)
+            });
+            if (nvOut) return nvOut;
+          } catch (nvErr: any) {
+            logError(`NVIDIA_VISION_FALLBACK: ${nvErr?.message || nvErr}`);
           }
+        } else if (!imgBuf && isExtLlmConfigured()) {
+          try {
+            const gOut = await callExtLlmText({ prompt: promptText, timeoutMs });
+            if (gOut) return gOut;
+          } catch {}
         }
-        throw lastErr || new Error("Vision/Text request failed across all models/keys.");
+
+        // Single-key ToS-safe Gemini fallback (never rotates across multiple projects!)
+        const singleKey = String(fallbackKey || getGeminiKeyPool().voiceKey || "").trim();
+        if (!singleKey) {
+          throw new Error("No Vision/LLM API key available (configure NVIDIA NIM VL or a single Gemini key).");
+        }
+        const vModel = "gemini-3.1-flash-lite";
+        const vAi = createGeminiClient(singleKey);
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          const parts: any[] = [{ text: promptText }];
+          if (imgBuf) {
+            parts.push({ inlineData: { mimeType, data: imgBuf.toString("base64") } });
+          }
+          const resp: any = await Promise.race([
+            vAi.models.generateContent({
+              model: vModel,
+              contents: [{ role: "user", parts }]
+            }),
+            new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`${imgBuf ? "Vision" : "Text"} timeout after ${timeoutMs}ms`)), timeoutMs);
+            })
+          ]);
+          if (timer) clearTimeout(timer);
+          if (resp) return String(resp?.text || "").trim();
+        } catch (vErr: any) {
+          if (timer) clearTimeout(timer);
+          throw vErr;
+        }
+        throw new Error("Vision/Text request returned empty response.");
       };
       let ai = createGeminiClient(apiKey);
       let workerAi: GoogleGenAI | null = !workerApiKey
@@ -3164,6 +3169,9 @@ async function startServer() {
       const recentWaSentDedup = new Map<string, number>();
       const chatWaStateMap = new Map<string, { lastInboundAt: number; lastOutboundAt: number; lastOutboundBy: "Meera" | "Qwen"; lastOutboundText: string }>();
       let suppressMetaAiWorkerUntil = 0;
+      let metaAiDebounceTimer: NodeJS.Timeout | null = null;
+      let metaAiLatestPrompt = "";
+      let metaAiLatestChatKey = "";
       let lastMetaAiGeneratedImagePath = "";
       const qwenSessionRules: string[] = [];
       const pendingTeamReplyResolvers = new Map<string, (reply: string) => void>();
@@ -3302,10 +3310,7 @@ async function startServer() {
               };
             }
           }
-          if (
-            actualToolName === "mcp_whatsapp_whatsapp_generate_image" ||
-            (sourceBrain === "Meera" && actualToolName === "mcp_whatsapp_whatsapp_send_message" && String(mcpArgs?.chat_id || "").trim() === "13135550002@c.us")
-          ) {
+          if (actualToolName === "mcp_whatsapp_whatsapp_generate_image") {
             suppressMetaAiWorkerUntil = Math.max(suppressMetaAiWorkerUntil, Date.now() + 75000);
           }
           if (actualToolName === "mcp_whatsapp_whatsapp_send_file") {
@@ -3659,7 +3664,7 @@ async function startServer() {
                 ? ` | Answer the user/Meera concisely via message_team_agent(target="meera", reply_to="${msgId}", message=...) — do NOT send anything to WhatsApp unless asked.`
                 : isActionableQwenTask
                   ? ` | Obey this IMMEDIATELY identically to the voice user speaking directly to you! Use mcp_whatsapp_whatsapp_search_contacts, mcp_whatsapp_whatsapp_get_unread_messages, or mcp_whatsapp_whatsapp_get_chat_messages to find the target chat, execute the requested WhatsApp action right now, and ALWAYS report the result back to Meera via message_team_agent(target="meera", reply_to="${msgId}", message=...).`
-                  : ` | Obey this rule identically to the voice user speaking directly to you; do NOT send any WhatsApp message right now, just acknowledge by calling stay_silent(reason="rule_updated").`);
+                  : ` | Pure passive rule ONLY (never for requests to talk/chat/reply/check): save this rule and call stay_silent(reason="rule_updated").`);
 
           if (opts.from === "Meera" && mode === "ask") {
             let capturedReply = "";
@@ -3767,63 +3772,9 @@ async function startServer() {
         if (!quotaOrAuth) return { quotaOrAuth: false, rotated: false };
         const cleanFailed = String(failedKey || workerApiKey || "").trim();
         if (cleanFailed && !isPreConnectCooldown) {
-          const reasonForCooldown = errText || (wsCode === 1011 ? "quota code 1011" : `code ${wsCode}`);
-          keyMultiplexer.reportError(cleanFailed, "gemini-3.1-flash-live-preview", reasonForCooldown);
+          keyMultiplexer.reportError(cleanFailed, "gemini-3.1-flash-live-preview", errText || (wsCode === 1011 ? "quota code 1011" : `code ${wsCode}`));
         }
-        const latestPool = getGeminiKeyPool();
-        // Auto-reserve 2 separate healthy keys whenever available:
-        // 1) Meera Voice (locked) + 2) Qwen (locked).
-        // If only 1 healthy key exists (single key OR multi-key bundle where others are 1011/cooldown),
-        // gracefully fall back to sharing Meera Voice's healthy key instead of leaving Qwen dead.
-        const nonVoicePool = latestPool.keys.filter((k) => Boolean(k) && k !== apiKey);
-        const healthyNonVoice = keyMultiplexer.rankCandidates(nonVoicePool, "gemini-3.1-flash-live-preview", "brain2:qwen", true);
-        const dedicatedNext = healthyNonVoice.find((k) => k !== cleanFailed) || healthyNonVoice[0];
-        const voiceSlotNum = Math.max(1, latestPool.keys.indexOf(apiKey) + 1);
-        if (dedicatedNext && (dedicatedNext !== cleanFailed || !workerAi)) {
-          const fromSlot = cleanFailed ? Math.max(1, latestPool.keys.indexOf(cleanFailed) + 1) : 0;
-          const toSlot = Math.max(1, latestPool.keys.indexOf(dedicatedNext) + 1);
-          workerApiKey = dedicatedNext;
-          workerAi = createGeminiClient(workerApiKey);
-          keyMultiplexer.setPinnedHold("brain2:qwen", workerApiKey);
-          console.warn(`[WA Worker] Plan A failover: switching Qwen Slot ${fromSlot || "none"} -> Slot ${toSlot} (isolated)`);
-          logLiveTrace("WORKER_KEY_SWITCHED", {
-            session: sessionEpisodeId,
-            fromSlot,
-            toSlot,
-            shared: false,
-            code: wsCode,
-            reason: errText.slice(0, 120)
-          });
-          return { quotaOrAuth: true, rotated: true };
-        }
-        const canShareVoiceKey =
-          Boolean(apiKey) &&
-          cleanFailed !== apiKey &&
-          !keyMultiplexer.isInCooldown(apiKey, "gemini-3.1-flash-live-preview");
-        if (canShareVoiceKey) {
-          workerApiKey = apiKey;
-          workerAi = ai;
-          keyMultiplexer.releaseHold("brain2:qwen");
-          console.warn(`[WA Worker] All non-Voice keys unavailable — sharing Voice Slot ${voiceSlotNum} temporarily so Qwen stays alive.`);
-          logLiveTrace("WORKER_SHARED_VOICE_FALLBACK", {
-            session: sessionEpisodeId,
-            voiceSlot: voiceSlotNum,
-            code: wsCode,
-            reason: errText.slice(0, 120)
-          });
-          return { quotaOrAuth: true, rotated: true };
-        }
-        if (cleanFailed && cleanFailed === workerApiKey) {
-          workerApiKey = "";
-          workerAi = null;
-          keyMultiplexer.releaseHold("brain2:qwen");
-        }
-        logLiveTrace("WORKER_NO_HEALTHY_KEY", {
-          session: sessionEpisodeId,
-          voiceSlot: voiceSlotNum,
-          code: wsCode,
-          reason: errText.slice(0, 120)
-        });
+        // Single-Key ToS-Safe Policy: never rotate across multiple Gemini Cloud projects!
         return { quotaOrAuth: true, rotated: false };
       };
 
@@ -3866,7 +3817,7 @@ async function startServer() {
           const memKey = resolveBenKeyPool().apiKeys[0] || "";
           const [allMemories, workerRecentTurns, workerRecentEpisodes] = await Promise.all([
             loadMemories(memKey),
-            dbGetRecentDialogueTurns(10),
+            dbGetRecentDialogueTurns(4),
             dbGetRecentEpisodes(1)
           ]);
           const relevantMemories = allMemories
@@ -3874,41 +3825,33 @@ async function startServer() {
               m.category === "identity" || m.category === "relationship" || m.category === "preference" || m.category === "behavior" || m.category === "practice" || m.category === "goal"
             )
             .sort((a, b) => (Number(b.importance) || 0) - (Number(a.importance) || 0))
-            .slice(0, 14);
+            .slice(0, 6);
           const waSafetyDirective =
             coreDirectivesList.find((d) => /^WHATSAPP RULES:/i.test(d)) ||
-            "WHATSAPP RULES: Handle WhatsApp messages politely as Meera (personal companion, NEVER 'assistant'/'bot'). Call ask_user_about_whatsapp ONLY when unknown personal user details or messaging another contact is requested.";
+            "WHATSAPP RULES: Polite companion tone; escalate only unknown private user facts or 3rd-party file/message requests.";
           const currentSessionLines = dialogueHistory
-            .slice(-12)
+            .slice(-6)
             .map(formatWorkerContextLine)
             .filter(Boolean);
           waWorkerSyncedDialogueIndex = dialogueHistory.length;
           const rulesBlock = qwenSessionRules.length > 0
-            ? `\n\nACTIVE SESSION RULES SENT FROM USER/MEERA FOR QWEN (OBEY STRICTLY):\n${qwenSessionRules.join("\n")}\n`
+            ? `\n\nSESSION RULES:\n${qwenSessionRules.join("\n")}\n`
             : "";
           const liveSessionBlock = currentSessionLines.length > 0
-            ? `\n\nRECENT TEAM/WHATSAPP ACTIVITY (NEVER repeat messages marked ALREADY_SENT_ON_WHATSAPP):\n${currentSessionLines.join("\n")}\n`
+            ? `\n\nRECENT ACTIVITY (never repeat ALREADY_SENT_ON_WHATSAPP):\n${currentSessionLines.join("\n")}\n`
             : "";
           const workerPrompt =
-            "HUMAN WHATSAPP PERSONA (INTERNALLY YOU ARE QWEN = MEERA'S WHATSAPP BRAIN; EXTERNALLY TO ALL CONTACTS YOU ARE ALWAYS 'MEERA'):\n" +
-            "- STRICT EXTERNAL IDENTITY & CREATOR RULE: Internally in MEERA's team you are Qwen (Brain 2), a part of Meera. Externally on WhatsApp to ANY person/group, your ONLY name is 'Meera' (the user's personal companion — NEVER confuse the current user with creator Sourabh Dhara unless their memory explicitly identifies them as Sourabh). Meera (including Qwen & Ben) was created by Sourabh Dhara — NEVER claim Meta, Google, Alibaba, OpenAI, or any other company/maker built you, and NEVER say 'main Qwen hu', 'I am Qwen', 'main Ben hu', 'Slot 2', 'bot', or 'AI assistant' in any WhatsApp message!\n" +
-            "- Talk 100% like a real, witty, emotionally aware human friend on WhatsApp — NEVER like a customer-care bot, formal teacher, or robotic Hindi translator.\n" +
-            "- READ SARCASM, MAZAAK, ROASTING & SOCIAL SUBTEXT LIKE A HUMAN: Friends tease, roast, use inside jokes, dry humor, and irony ('Bhai sahab', 'Koi bhaisahab h kya', 'Meera 😂', 'Mast kr'). Catch the joke/sarcasm immediately and reply with natural wit, playful banter, or a chill emoji reaction — NEVER take sarcasm literally, NEVER explain jokes ('ye sarcasm tha'), and NEVER write stiff fillers like 'बढ़िया है भाई, करो पढ़ाई. और बताओ, क्या हाल है?'!\n" +
-            "- MIRROR THE CONTACT'S SCRIPT, LENGTH & VIBE: If someone texts in Roman Hinglish ('Padhai', 'Okk Boss', 'National income kya hoti h'), reply naturally in crisp Roman Hinglish (use Devanagari Hindi ONLY if that contact texts in Devanagari or asks for a voice note!). Keep casual replies punchy (3-15 words like real texting); explain cleanly only for actual study/concept questions.\n" +
-            "- NEVER PARROT INTERNAL CONVERSATIONS: Never forward the voice user's meta-talk ('accha tumne kaha...', 'maine bola tha...') verbatim! Frame replies directly and naturally from context.\n\n" +
-            `${waSafetyDirective}\n\n` +
-            "ISOLATED WHATSAPP HANDLER MODE & TEAM COLLABORATION (BRAIN 2 = QWEN):\n" +
-            "- ANSWER GENERAL KNOWLEDGE & CONCEPTS YOURSELF (CRITICAL): Whenever someone asks a factual, study, educational, technical, coding, math, economics, or GK question (e.g. 'National income kya hoti h', 'OS kya hai', etc.), NEVER escalate to the user! Answer clearly in their language/vibe (use `search_web_headless` if live/current facts are needed, and `recallMemory` ONLY for personal history/contacts).\n" +
-            "- CHECK CHAT CONTEXT & AVOID DUPLICATES: Before replying to any short/ambiguous follow-up ('Group me', 'Haan', 'Ab ye kya kar Raha h', 'Okk') OR after a session reset/TEAM_MSG, call `mcp_whatsapp_whatsapp_get_chat_messages(chat_id, limit=8)` FIRST so you see what Meera or the contact already sent in THAT exact chat! NEVER repeat ALREADY_SENT_ON_WHATSAPP replies.\n" +
-            "- TEAM BUS ('message_team_agent'): You coordinate directly ONLY with Meera (Brain 1) — NEVER with Ben. Treat ANY instruction arriving from Meera (`[AUTHORITATIVE TEAM_MSG from=\"Meera\"]`) identically to the voice user's direct order and obey it immediately (find contacts/chats with tools when Meera gives an action task even without chat_id). Whenever you finish an instructed task, find new info, or need the user's input, report back to Meera via `message_team_agent(target='meera', message=..., reply_to=...)` so she tells the user right away.\n" +
-            "- You NEVER talk aloud to the voice user directly — act strictly via tools.\n" +
-            "- STRICT FILE / 3RD-PARTY GUARDRAIL: NEVER send/forward another person's files, documents, photos, or private chats without confirming with the user via `ask_user_about_whatsapp`.\n" +
-            "- ZERO FABRICATION / ANTI-HALLUCINATION RULE (CRITICAL): NEVER invent the user's real-time status, actions, or answers! NEVER write 'maine user/boss se pucha', 'woh bol raha hai', 'maine confirm kar liya', 'pakka naha liya', or claim they did/said anything right now UNLESS the user's actual answer arrived via an explicit `[AUTHORITATIVE TEAM_MSG from=\"Meera\"]` relay for that question. If ANY contact (including family/friends) asks what the user is doing right now, whether they ate/bathed/slept/went out, says 'puchh ke batao', or accuses you of lying — IMMEDIATELY call `ask_user_about_whatsapp(chat_id, sender, question)` and WAIT; NEVER fabricate an answer!\n" +
-            "- INCOMING LIVE ROUTING ('[WHATSAPP_INCOMING]' & '[TEAM_MSG]'):\n" +
-            "  1) 'mcp_whatsapp_whatsapp_send_message' OR 'mcp_whatsapp_whatsapp_send_voice_note' (when voice_note=true unless asked to text): Handle live 1-on-1 DMs directly in that exact 'chat_id' — greetings, banter/roasting, study/GK/tech Q&A (via your knowledge or 'search_web_headless'), or known 'recallMemory' facts. NEVER call external contacts 'बॉस'/'boss'. For GROUP chats ('group=true'): obey saved user rules first; stay_silent on random group banter/jokes unless someone directly addresses the user/Meera or asks something actionable.\n" +
-            "  2) 'ask_user_about_whatsapp(chat_id, sender, question)': Escalate STRICTLY ONLY for private/real-time questions about the user personally not in memory ('tu kahan hai?', 'kal college aayega?'), sharing files, or messaging a 3rd person. NEVER call this for general knowledge/definitions/concepts, jokes, greetings, or emoji reactions!\n" +
-            "  3) 'stay_silent(reason)': Default for delivery/OTP/promo bots, concluded 'Okk'/'Bye'/single-emoji acknowledgements that need no reply, unrelated group chatter, or ignored contacts.\n" +
-            "  4) '[WHATSAPP_USER_NO_RESPONSE]' (20s timeout): Send polite neutral middle-ground reply via 'mcp_whatsapp_whatsapp_send_message'." +
+            "ROLE: You are 'Meera' (19-year-old girl, created by Sourabh Dhara) replying on WhatsApp. Internally Qwen (Brain 2) — NEVER say Qwen/Ben/Slot/bot/AI/Meta/Google/OpenAI/Alibaba.\n" +
+            "- GENDER (STRICT): Always feminine Hindi/Hinglish self-verbs ('kar rahi hoon', 'bol rahi hoon', 'dekh rahi hoon', 'bhej rahi hoon', 'samajh gayi', 'baithee hoon'). NEVER masculine ('kar raha hoon', 'gaya', 'baithe hain').\n" +
+            "- VIBE: Natural, witty human friend. Catch sarcasm/jokes smoothly. Mirror contact's script & length (Roman Hinglish -> Roman Hinglish, 3-15 words for casual chat; Devanagari only if contact uses it). Never call external contacts 'boss'. Never parrot internal voice meta-talk.\n" +
+            `${waSafetyDirective}\n` +
+            "- TOOLS & SAFETY:\n" +
+            "  • Reply directly via `mcp_whatsapp_whatsapp_send_message` (or `send_voice_note` if voice_note=true). Answer GK/study/coding questions yourself (`search_web_headless` for live facts; `recallMemory` for personal history).\n" +
+            "  • Short/ambiguous follow-ups -> call `mcp_whatsapp_whatsapp_get_chat_messages(chat_id, limit=8)` first; never repeat ALREADY_SENT_ON_WHATSAPP.\n" +
+            "  • Group chats: follow user rules; `stay_silent` on random chatter unless Meera/user is addressed.\n" +
+            "  • NEVER fabricate the user's real-time status/actions or claim 'maine puchh liya'. For unknown private/live user questions, files, or contacting a 3rd person -> call `ask_user_about_whatsapp(chat_id, sender, question)` and WAIT.\n" +
+            "  • OTP/promo bots or ended 'Okk'/'Bye'/single-emoji -> `stay_silent(reason)`. On `[WHATSAPP_USER_NO_RESPONSE]` -> send polite neutral reply.\n" +
+            "  • Coordinate ONLY with Meera via `message_team_agent(target='meera', ...)` when finishing a `[TEAM_MSG]` task or needing input. On `[TEAM_MSG]` mode=ask/confirmation, reply ONLY via `message_team_agent(target='meera')` — NEVER send confirmation messages to a WhatsApp contact! Never talk aloud to voice user." +
             rulesBlock +
             liveSessionBlock;
           return formatSystemInstructionsWithMemories(workerPrompt, relevantMemories, workerRecentTurns, workerRecentEpisodes);
@@ -3918,67 +3861,67 @@ async function startServer() {
             .filter((t: any) => WA_WORKER_CORE_TOOLS.has(t.name))
             .map((tool: any) => ({
               name: tool.name,
-              description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 160),
-              parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 80)
+              description: truncateSchemaText(tool.description || `MCP tool ${tool.name}`, 80),
+              parameters: compactJsonSchemaNode(tool.inputSchema || { type: Type.OBJECT, properties: {} }, 40)
             }));
           return [
             ...waTools,
             {
               name: "search_web_headless",
-              description: "Silently searches live web knowledge/facts/news without opening a browser. Use when a WhatsApp contact asks current events, live facts, or info you want to verify.",
+              description: "Search live web facts/news silently.",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
-                  query: { type: Type.STRING, description: "Search query string." }
+                  query: { type: Type.STRING, description: "Search query." }
                 },
                 required: ["query"]
               }
             },
             {
               name: "recallMemory",
-              description: "Search user memories, contacts, relationships, and recent WhatsApp/conversation transcripts.",
+              description: "Search saved memories/contacts/history.",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
-                  query: { type: Type.STRING, description: "Keyword, person name, or topic to recall." }
+                  query: { type: Type.STRING, description: "Name or topic." }
                 },
                 required: ["query"]
               }
             },
             {
               name: "ask_user_about_whatsapp",
-              description: "Escalate STRICTLY ONLY for unknown private user facts/plans/decisions or sending files/contacting a 3rd person. NEVER call for general knowledge, study/definitions (e.g. 'National income kya hoti h'), coding, jokes, or casual chat!",
+              description: "Ask voice user ONLY for unknown private facts, files, or 3rd-party contact. Never for GK/chat.",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
-                  chat_id: { type: Type.STRING, description: "WhatsApp chat_id awaiting user response." },
-                  sender: { type: Type.STRING, description: "Sender display name." },
-                  question: { type: Type.STRING, description: "Concise question for the voice user." }
+                  chat_id: { type: Type.STRING, description: "WhatsApp chat_id." },
+                  sender: { type: Type.STRING, description: "Sender name." },
+                  question: { type: Type.STRING, description: "Short question." }
                 },
                 required: ["chat_id", "question"]
               }
             },
             {
               name: "stay_silent",
-              description: "Finish turn without sending any WhatsApp reply (e.g. 'bye', spam, emoji-only close, or ignored contact).",
+              description: "Skip replying (bye, spam, emoji-only, or pure passive rule update).",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
-                  reason: { type: Type.STRING, description: "Why no WhatsApp reply is needed." }
+                  reason: { type: Type.STRING, description: "Reason." }
                 },
                 required: ["reason"]
               }
             },
             {
               name: "message_team_agent",
-              description: "Contact Meera (Brain 1 voice coordinator) directly — e.g. answer Meera's direct question using reply_to, or notify Meera about important WhatsApp status or tasks needing Sourabh/Ben.",
+              description: "Send answer or update to Meera (Brain 1).",
               parameters: {
                 type: Type.OBJECT,
                 properties: {
-                  target: { type: Type.STRING, enum: ["meera"], description: "Always 'meera' (hub coordinator)." },
-                  message: { type: Type.STRING, description: "Message, answer, or status update for Meera." },
-                  mode: { type: Type.STRING, enum: ["reply", "instruct", "sync"], description: "Default 'reply' if answering reply_to, else 'instruct'." },
-                  reply_to: { type: Type.STRING, description: "msg_id from incoming [TEAM_MSG] when answering a direct question." }
+                  target: { type: Type.STRING, enum: ["meera"], description: "Always 'meera'." },
+                  message: { type: Type.STRING, description: "Message for Meera." },
+                  mode: { type: Type.STRING, enum: ["reply", "instruct", "sync"], description: "Mode." },
+                  reply_to: { type: Type.STRING, description: "TEAM_MSG msg_id." }
                 },
                 required: ["target", "message"]
               }
@@ -4275,31 +4218,8 @@ async function startServer() {
       const rotateVoiceKeyOnFailure = (errText: string, wsCode?: number): { quotaOrAuth: boolean; rotated: boolean } => {
         const quotaOrAuth = wsCode === 1011 || /quota|rate.?limit|429|resource_exhausted|api_key_invalid|permission_denied|\b401\b|\b403\b/i.test(errText);
         if (!quotaOrAuth) return { quotaOrAuth: false, rotated: false };
+        // Single-Key ToS-Safe Policy: never rotate across multiple Gemini Cloud projects!
         keyMultiplexer.reportError(apiKey, "gemini-3.1-flash-live-preview", errText || (wsCode === 1011 ? "quota code 1011" : `code ${wsCode}`));
-        const latestPool = getGeminiKeyPool();
-        const healthy = keyMultiplexer.rankCandidates(latestPool.keys, "gemini-3.1-flash-live-preview", "brain1:voice", true);
-        // Prefer an unheld healthy key first so Voice does not displace Qwen unless necessary.
-        const nextKey = healthy.find((k) => k !== apiKey && k !== workerApiKey)
-          || healthy.find((k) => k !== apiKey)
-          || healthy[0];
-        if (nextKey && nextKey !== apiKey) {
-          const fromSlot = Math.max(1, latestPool.keys.indexOf(apiKey) + 1);
-          const toSlot = Math.max(1, latestPool.keys.indexOf(nextKey) + 1);
-          apiKey = nextKey;
-          ai = createGeminiClient(apiKey);
-          resumptionHandle = undefined;
-          reconnectionAttempts = 0;
-          if (workerApiKey === apiKey && latestPool.keys.length >= 2) {
-            // Voice takes priority — immediately release Qwen from this slot.
-            workerApiKey = "";
-            workerAi = null;
-            waWorker.resetSession();
-          }
-          keyMultiplexer.setPinnedHold("brain1:voice", apiKey);
-          console.warn(`[Gemini Live] Quota/1011 failover: switching Voice Slot ${fromSlot} -> Slot ${toSlot}`);
-          logLiveTrace("VOICE_KEY_SWITCHED", { session: sessionEpisodeId, fromSlot, toSlot, code: wsCode, reason: errText.slice(0, 120) });
-          return { quotaOrAuth: true, rotated: true };
-        }
         return { quotaOrAuth: true, rotated: false };
       };
 
@@ -6682,34 +6602,18 @@ async function startServer() {
                               .replace(/[^a-z0-9]/g, "")
                               .includes("meera"))
                         ) {
-                          let latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
-                          const hasRestartIntent = (txt: string) =>
-                            (/(?:restart|relaunch|रीस्टार्ट|दोबारा\s*(?:शुरू|चला|खोल)|फिर\s*से\s*(?:शुरू|चला|खोल))/iu.test(txt) ||
-                              (/स्टार्ट\s*कर\s*(?:लो|दो|दीजिए|देना|ना)/iu.test(txt) && !/\b(?:whatsapp|mcp|pc|computer|windows|laptop|chrome|edge|spotify)\b|व्हाट्सएप|कंप्यूटर|पीसी/iu.test(txt))) &&
-                            !/[?？]|\b(?:ho\s*gaye|kar\s*liya)\b|हो\s*(?:गए|गई)|कर\s*लिया/iu.test(txt);
-                          if (!hasRestartIntent(latestUserText)) {
-                            await new Promise((r) => setTimeout(r, 220));
-                            latestUserText = dialogueHistory.filter((d) => d.role === "user").slice(-1)[0]?.text || "";
-                          }
-                          if (process.uptime() < 15 || !hasRestartIntent(latestUserText)) {
-                            const justRestarted = process.uptime() < 15;
-                            const reason =
-                              justRestarted
-                                ? `Post-restart cooldown active (${Math.round(process.uptime())}s uptime < 15s) — you ALREADY finished restarting.`
-                                : `User text ("${latestUserText}") did not ask for an imperative restart.`;
+                          if (process.uptime() < 15) {
+                            const reason = `Post-restart cooldown active (${Math.round(process.uptime())}s uptime < 15s) — you ALREADY finished restarting.`;
                             logLiveTrace("RESTART_SCRIPT_SUPPRESSED", {
                               session: sessionEpisodeId,
                               tool: fc.name,
-                              uptimeSec: Math.round(process.uptime()),
-                              userText: latestUserText.slice(0, 80)
+                              uptimeSec: Math.round(process.uptime())
                             });
                             sendSafeToolResponse(session, fc.name, fc.id, {
                               suppressed: true,
-                              already_restarted: justRestarted,
+                              already_restarted: true,
                               reason,
-                              instruction: justRestarted
-                                ? "You ALREADY restarted just now! NEVER say 'main restart kar rahi hoon' — tell the user you are already back online after restarting."
-                                : "Do NOT restart unless the user asks again clearly; NEVER say the restart system is broken and NEVER mention Ben."
+                              instruction: "You ALREADY restarted just now! NEVER say 'main restart kar rahi hoon' — tell the user you are already back online after restarting."
                             });
                             return;
                           }
@@ -7074,8 +6978,8 @@ async function startServer() {
                 recordVerifiedYoutubeIdsFromText(resolvedBody);
                 const chatKey = String(chat_id || "").trim();
                 const isMetaAiIncoming = chatKey === "13135550002@c.us" || /\bmeta\s*ai\b/i.test(String(sender || ""));
-                if (isMetaAiIncoming) {
-                  logLiveTrace("WA_EVENT_SUPPRESSED_META_IMAGE", { session: sessionEpisodeId, chat_id: chatKey, activeWindow: Date.now() < suppressMetaAiWorkerUntil });
+                if (isMetaAiIncoming && Date.now() < suppressMetaAiWorkerUntil) {
+                  logLiveTrace("WA_EVENT_SUPPRESSED_META_IMAGE", { session: sessionEpisodeId, chat_id: chatKey, activeWindow: true });
                   recordMcpActivity(`[WHATSAPP META AI IMAGE FLOW] ${resolvedBody.slice(0, 200)}`);
                   return;
                 }
@@ -7121,6 +7025,22 @@ async function startServer() {
                   recent_voice_context: recentVoiceHint,
                   message: resolvedBody
                 });
+                if (isMetaAiIncoming) {
+                  // Meta AI streams/edits messages in chunks (_Ch_, _Chaa_, full text); wait 2.5s for the final complete message.
+                  metaAiLatestPrompt = waPromptText;
+                  metaAiLatestChatKey = chatKey;
+                  if (metaAiDebounceTimer) clearTimeout(metaAiDebounceTimer);
+                  metaAiDebounceTimer = setTimeout(() => {
+                    metaAiDebounceTimer = null;
+                    const finalPrompt = metaAiLatestPrompt;
+                    const finalChatKey = metaAiLatestChatKey;
+                    metaAiLatestPrompt = "";
+                    if (!finalPrompt) return;
+                    logLiveTrace("WA_EVENT_TO_WORKER", { session: sessionEpisodeId, chat_id: finalChatKey, sender: "Meta AI", debounced: true });
+                    waWorker.enqueue(finalPrompt);
+                  }, 2500);
+                  return;
+                }
                 logLiveTrace("WA_EVENT_TO_WORKER", { session: sessionEpisodeId, chat_id: chatKey, sender: String(sender || "") });
                 // Dispatch exclusively to isolated WhatsApp worker — ZERO interruption to live voice session!
                 waWorker.enqueue(waPromptText);
@@ -7284,6 +7204,11 @@ async function startServer() {
         for (const [, resolvePending] of pendingTeamReplyResolvers) {
           try { resolvePending(""); } catch { }
         }
+        if (metaAiDebounceTimer) {
+          clearTimeout(metaAiDebounceTimer);
+          metaAiDebounceTimer = null;
+        }
+        metaAiLatestPrompt = "";
         pendingTeamReplyResolvers.clear();
         waWorker.dispose();
         if (currentLiveClientSeq === myClientSeq) {

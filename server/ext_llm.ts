@@ -24,8 +24,32 @@ export interface BenLlmConfig {
 
 const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
-const GROQ_DEFAULT_MODEL = "openai/gpt-oss-20b";
-const GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b", "qwen/qwen3.8-27b", "llama-3.1-8b-instant"];
+const GROQ_DEFAULT_MODEL = "qwen/qwen3.8-27b";
+const GROQ_FALLBACK_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b", "openai/gpt-oss-120b"];
+const GROQ_FAST_WA_MODELS = ["qwen/qwen3.8-27b", "openai/gpt-oss-20b"];
+
+const modelCooldownUntil = new Map<string, number>();
+let nvidiaVisionCooldownUntil = 0;
+let nvidiaVisionCooldownReason = "";
+
+function isModelCoolingDown(key: string): boolean {
+  const until = modelCooldownUntil.get(key) || 0;
+  if (until && Date.now() < until) return true;
+  if (until) modelCooldownUntil.delete(key);
+  return false;
+}
+
+function markModelCooldown(key: string, res: Response, errBody: string): void {
+  const remReq = res.headers.get("x-ratelimit-remaining-requests");
+  const isDailyExhausted = remReq === "0" || /per day|tokens per day|requests per day/i.test(errBody);
+  const retryAfterSec = Number(res.headers.get("retry-after") || "0");
+  const ttlMs = isDailyExhausted
+    ? 5 * 60 * 1000
+    : retryAfterSec > 0
+      ? Math.min(retryAfterSec * 1000, 120_000)
+      : 60_000;
+  modelCooldownUntil.set(key, Date.now() + ttlMs);
+}
 
 const NVIDIA_CHAT_URL = "https://integrate.api.nvidia.com/v1/chat/completions";
 const NVIDIA_MODELS_URL = "https://integrate.api.nvidia.com/v1/models";
@@ -139,6 +163,8 @@ async function callOpenAiText(opts: {
 
   let lastErr: any = null;
   for (const model of opts.models) {
+    const cdKey = `${opts.providerLabel}:${model}`;
+    if (opts.models.length > 1 && isModelCoolingDown(cdKey)) continue;
     const body: Record<string, any> = {
       model,
       messages,
@@ -168,6 +194,7 @@ async function callOpenAiText(opts: {
       }
       if (!res.ok) {
         const errBody = await res.text().catch(() => "");
+        if (res.status === 429) markModelCooldown(cdKey, res, errBody);
         const err = new Error(`${opts.providerLabel}(${model}) HTTP ${res.status}: ${errBody.slice(0, 220)}`);
         lastErr = err;
         if ((res.status === 404 || res.status === 410 || res.status === 429) && model !== opts.models[opts.models.length - 1]) {
@@ -324,6 +351,7 @@ async function callOpenAiGeminiCompat(params: {
   systemInstruction?: string;
   tools?: any[];
   timeoutMs?: number;
+  onError?: (msg: string) => void;
 }): Promise<{ res: any; modelUsed: string } | null> {
   const messages: Array<Record<string, any>> = [];
   if (params.systemInstruction && params.systemInstruction.trim()) {
@@ -401,7 +429,13 @@ async function callOpenAiGeminiCompat(params: {
     }
   }));
 
+  const errs: string[] = [];
   for (const model of params.models) {
+    const cdKey = `${params.providerPrefix}:${model}`;
+    if (isModelCoolingDown(cdKey)) {
+      errs.push(`${model}=cooldown`);
+      continue;
+    }
     const body: Record<string, any> = {
       model,
       messages,
@@ -424,12 +458,18 @@ async function callOpenAiGeminiCompat(params: {
         signal: controller.signal
       });
       if (!res.ok) {
-        if (res.status === 404 || res.status === 410 || res.status === 429 || res.status === 413) continue;
-        return null;
+        const errBody = await res.text().catch(() => "");
+        if (res.status === 429) markModelCooldown(cdKey, res, errBody);
+        errs.push(`${model}=HTTP ${res.status}: ${errBody.slice(0, 120).replace(/\s+/g, " ")}`);
+        if (res.status === 404 || res.status === 410 || res.status === 429 || res.status === 413 || res.status === 400) continue;
+        break;
       }
       const json: any = await res.json();
       const msg = json?.choices?.[0]?.message;
-      if (!msg) continue;
+      if (!msg) {
+        errs.push(`${model}=empty_message`);
+        continue;
+      }
       const outText = typeof msg.content === "string" ? msg.content : "";
       const outParts: any[] = [];
       if (outText) outParts.push({ text: outText });
@@ -457,27 +497,33 @@ async function callOpenAiGeminiCompat(params: {
           usageMetadata: json?.usage ? { totalTokenCount: Number(json.usage.total_tokens) || 0 } : undefined
         }
       };
-    } catch {
+    } catch (e: any) {
+      errs.push(`${model}=${e?.message || e}`);
       continue;
     } finally {
       clearTimeout(timer);
     }
   }
+  if (errs.length > 0 && params.onError) {
+    params.onError(errs.join(" | ").slice(0, 320));
+  }
   return null;
 }
 
 /**
- * Gemini-compatible tool-calling adapter backed by Groq (Ben fallback on Gemini RPM/RPD exhaustion).
+ * Gemini-compatible tool-calling adapter backed by Groq (Qwen primary + fast fallback).
  */
 export async function callExtLlmGeminiCompat(params: {
   contents: any[];
   systemInstruction?: string;
   tools?: any[];
   timeoutMs?: number;
+  onError?: (msg: string) => void;
 }): Promise<{ res: any; modelUsed: string } | null> {
   const cfg = cachedExtLlmConfig;
   if (!cfg || cfg.provider !== "groq" || !cfg.apiKey) return null;
-  const models = Array.from(new Set(["openai/gpt-oss-120b", cfg.model || GROQ_DEFAULT_MODEL, "openai/gpt-oss-20b"]));
+  const preferred = cfg.model && cfg.model !== "llama-3.1-8b-instant" ? cfg.model : GROQ_DEFAULT_MODEL;
+  const models = Array.from(new Set([...GROQ_FAST_WA_MODELS, preferred])).filter((m) => m !== "openai/gpt-oss-120b");
   return callOpenAiGeminiCompat({
     chatUrl: GROQ_CHAT_URL,
     apiKey: cfg.apiKey,
@@ -486,8 +532,71 @@ export async function callExtLlmGeminiCompat(params: {
     contents: params.contents,
     systemInstruction: params.systemInstruction,
     tools: params.tools,
-    timeoutMs: params.timeoutMs
+    timeoutMs: params.timeoutMs,
+    onError: params.onError
   });
+}
+
+/**
+ * Vision-Language call backed by NVIDIA NIM Nemotron VL (single key, zero Gemini quota).
+ * Fail-fast circuit breaker skips 60s when NVIDIA's content safety screening returns 503.
+ */
+export async function callBenNvidiaVision(opts: {
+  prompt: string;
+  imgBuf: Buffer;
+  mimeType: string;
+  timeoutMs?: number;
+}): Promise<string | null> {
+  const cfg = cachedBenLlmConfig;
+  if (!cfg || cfg.provider !== "nvidia" || !cfg.apiKey) return null;
+  if (Date.now() < nvidiaVisionCooldownUntil) {
+    throw new Error(`NVIDIA_VL_COOLDOWN: ${nvidiaVisionCooldownReason || "temporarily unavailable"}`);
+  }
+  const vlModel = cfg.model && /super-vl|vl-/i.test(cfg.model) ? cfg.model : NVIDIA_DEFAULT_MODEL;
+  const dataUri = `data:${opts.mimeType || "image/jpeg"};base64,${opts.imgBuf.toString("base64")}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(4000, Math.min(opts.timeoutMs || 10000, 12000)));
+  try {
+    const res = await fetch(NVIDIA_CHAT_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Authorization": `Bearer ${cfg.apiKey}`
+      },
+      body: JSON.stringify({
+        model: vlModel,
+        temperature: 0.1,
+        max_tokens: 700,
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: opts.prompt },
+              { type: "image_url", image_url: { url: dataUri } }
+            ]
+          }
+        ]
+      }),
+      signal: controller.signal
+    });
+    if (!res.ok) {
+      const errBody = await res.text().catch(() => "");
+      const msg = `BenVision(${vlModel}) HTTP ${res.status}: ${errBody.slice(0, 180).replace(/\s+/g, " ")}`;
+      if (res.status === 503 || res.status === 429 || /content safety screening/i.test(errBody)) {
+        nvidiaVisionCooldownUntil = Date.now() + 60_000;
+        nvidiaVisionCooldownReason = msg;
+      }
+      throw new Error(msg);
+    }
+    nvidiaVisionCooldownUntil = 0;
+    nvidiaVisionCooldownReason = "";
+    const json: any = await res.json();
+    const content = json?.choices?.[0]?.message?.content;
+    if (typeof content === "string" && content.trim()) return content.trim();
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -511,5 +620,36 @@ export async function callBenNvidiaCompat(params: {
     systemInstruction: params.systemInstruction,
     tools: params.tools,
     timeoutMs: params.timeoutMs || 70000
+  });
+}
+
+const NVIDIA_QWEN_FALLBACK_MODELS = [
+  "qwen/qwen4-35b-a3b",
+  "nvidia/nemotron-3.5-super-vl-120b-a12b"
+];
+
+/**
+ * Fast NVIDIA NIM text/tool-calling fallback for Brain 2 (Qwen) when Groq hits RPM/RPD limits.
+ * Verified live: qwen/qwen4-35b-a3b (~1.3s), nemotron-3.5-super-vl-120b-a12b (~1.8s).
+ */
+export async function callQwenNvidiaFallbackCompat(params: {
+  contents: any[];
+  systemInstruction?: string;
+  tools?: any[];
+  timeoutMs?: number;
+  onError?: (msg: string) => void;
+}): Promise<{ res: any; modelUsed: string } | null> {
+  const cfg = cachedBenLlmConfig;
+  if (!cfg || cfg.provider !== "nvidia" || !cfg.apiKey) return null;
+  return callOpenAiGeminiCompat({
+    chatUrl: NVIDIA_CHAT_URL,
+    apiKey: cfg.apiKey,
+    providerPrefix: "nvidia",
+    models: NVIDIA_QWEN_FALLBACK_MODELS,
+    contents: params.contents,
+    systemInstruction: params.systemInstruction,
+    tools: params.tools,
+    timeoutMs: params.timeoutMs || 20000,
+    onError: params.onError
   });
 }

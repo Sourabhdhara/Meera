@@ -1,5 +1,6 @@
 import { GoogleGenAI, Modality, LiveServerMessage } from "@google/genai";
 import { keyMultiplexer } from "./key_vault";
+import { callExtLlmGeminiCompat, callQwenNvidiaFallbackCompat, isBenLlmConfigured, isExtLlmConfigured } from "./ext_llm";
 
 export interface WhatsAppWorkerDeps {
   ai?: GoogleGenAI;
@@ -37,6 +38,7 @@ export class WhatsAppIsolatedWorker {
   private currentPromptText = "";
   private currentTurnOutputText = "";
   private pendingSyncNotes: string[] = [];
+  private groqHistory: any[] = [];
   private activeSessionKey = "";
   private lastClosedRetryReason: "" | "quota" | "transient" = "";
   private turnSawComplete = false;
@@ -49,7 +51,9 @@ export class WhatsAppIsolatedWorker {
   }
 
   hasActiveSession(): boolean {
-    return Boolean(!this.disposed && this.session && !this.goAwayPending);
+    if (this.disposed) return false;
+    if (isExtLlmConfigured() || isBenLlmConfigured()) return true;
+    return Boolean(this.session && !this.goAwayPending);
   }
 
   enqueue(promptText: string): Promise<string> {
@@ -101,6 +105,7 @@ export class WhatsAppIsolatedWorker {
   dispose(): void {
     this.disposed = true;
     this.pendingSyncNotes = [];
+    this.groqHistory = [];
     if (this.activeTurnPostToolTimer) {
       clearTimeout(this.activeTurnPostToolTimer);
       this.activeTurnPostToolTimer = null;
@@ -335,6 +340,97 @@ export class WhatsAppIsolatedWorker {
     }
   }
 
+  private async runGroqTurn(composedPrompt: string): Promise<string | null> {
+    const systemInstruction = await this.deps.getSystemInstruction();
+    const tools = this.deps.getToolDeclarations();
+    const turnContents: any[] = [
+      ...this.groqHistory.slice(-4),
+      { role: "user", parts: [{ text: composedPrompt }] }
+    ];
+    let finalText = "";
+    let sawModelOutput = false;
+    let totalToolCalls = 0;
+
+    for (let round = 0; round < 3; round++) {
+      if (this.disposed) return finalText;
+      let lastGroqErr = "";
+      let out = isExtLlmConfigured()
+        ? await callExtLlmGeminiCompat({
+            contents: turnContents,
+            systemInstruction,
+            tools,
+            timeoutMs: 20000,
+            onError: (msg) => { lastGroqErr = msg; }
+          })
+        : null;
+      if (!out?.res && isBenLlmConfigured()) {
+        if (lastGroqErr) {
+          this.deps.logTrace("WA_WORKER_GROQ_TO_NVIDIA", { reason: lastGroqErr.slice(0, 140) });
+        }
+        let lastNvErr = "";
+        out = await callQwenNvidiaFallbackCompat({
+          contents: turnContents,
+          systemInstruction,
+          tools,
+          timeoutMs: 20000,
+          onError: (msg) => { lastNvErr = msg; }
+        });
+        if (!out?.res && lastNvErr) {
+          lastGroqErr = `${lastGroqErr ? lastGroqErr + " || " : ""}nvidia: ${lastNvErr}`;
+        }
+      }
+      if (!out?.res) {
+        if (lastGroqErr) this.deps.logError(`WA_WORKER Groq/NVIDIA failed: ${lastGroqErr}`);
+        return sawModelOutput ? finalText : null;
+      }
+      sawModelOutput = true;
+
+      const candParts = out.res.candidates?.[0]?.content?.parts || [];
+      if (out.res.text && typeof out.res.text === "string" && out.res.text.trim()) {
+        finalText = out.res.text.trim();
+      }
+      const calls = Array.isArray(out.res.functionCalls) ? out.res.functionCalls : [];
+      if (round === 0) {
+        this.deps.logTrace("WA_WORKER_GROQ_TURN", { model: out.modelUsed, toolCount: tools.length, calls: calls.length });
+      }
+      if (calls.length === 0) break;
+
+      totalToolCalls += calls.length;
+      turnContents.push({ role: "model", parts: candParts });
+      const respParts: any[] = [];
+      let performedTerminalAction = false;
+      for (const fc of calls) {
+        const toolName = String(fc.name || "");
+        try {
+          const result = await this.deps.executeToolCall(toolName, fc.args || {}, { prompt: composedPrompt });
+          respParts.push({ functionResponse: { name: toolName, response: result } });
+          if (
+            toolName === "stay_silent" ||
+            toolName === "ask_user_about_whatsapp" ||
+            (toolName.startsWith("mcp_whatsapp_whatsapp_send_") && !result?.isError) ||
+            toolName === "mcp_whatsapp_whatsapp_react_message"
+          ) {
+            performedTerminalAction = true;
+          }
+        } catch (err: any) {
+          respParts.push({ functionResponse: { name: toolName, response: { ok: false, error: err?.message || String(err) } } });
+        }
+      }
+      turnContents.push({ role: "user", parts: respParts });
+      if (performedTerminalAction) break;
+    }
+
+    if (totalToolCalls === 0) {
+      this.deps.logTrace("WA_WORKER_NO_TOOL", { provider: "groq", promptPreview: composedPrompt.slice(0, 80) });
+    }
+    this.groqHistory = [
+      ...this.groqHistory,
+      { role: "user", parts: [{ text: composedPrompt.slice(0, 700) }] },
+      ...(finalText ? [{ role: "model", parts: [{ text: finalText.slice(0, 400) }] }] : [])
+    ].slice(-6);
+    return finalText;
+  }
+
   private async runTurn(promptText: string): Promise<string> {
     if (this.disposed) return "";
     const drainedNotes = this.pendingSyncNotes.splice(0);
@@ -343,6 +439,16 @@ export class WhatsAppIsolatedWorker {
       : promptText;
     this.currentPromptText = composedPrompt;
     this.currentTurnOutputText = "";
+    // Brain 2 (Qwen) primary route: Groq -> NVIDIA NIM text (qwen4-35b-a3b) -> single Gemini key!
+    if (isExtLlmConfigured() || isBenLlmConfigured()) {
+      try {
+        const fastReply = await this.runGroqTurn(composedPrompt);
+        if (fastReply !== null) return fastReply;
+        this.deps.logError("WA_WORKER Groq+NVIDIA returned null — falling back to single Gemini key.");
+      } catch (gErr: any) {
+        this.deps.logError(`WA_WORKER Groq+NVIDIA error: ${gErr?.message || gErr}`);
+      }
+    }
     try {
       const maxAttempts = 12;
       let transientRetries = 0;
