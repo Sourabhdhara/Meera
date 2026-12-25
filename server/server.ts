@@ -20,6 +20,8 @@ import { registerSlot3Routes } from "./routes/slot3_routes";
 import { buildLiveFunctionDeclarations } from "./live/tool_declarations";
 import { evaluateMeeraHonestyGuards } from "./live/honesty_guards";
 import { formatWhatsAppLivePrompt, buildVoiceEscalationText, formatWorkerContextLine } from "./live/wa_prompts";
+import { handleDrawStudyBoardTool } from "./live/study_board_handler";
+import { handleClickByVision, handleRunDesktopPilot } from "./live/desktop_vision_handlers";
 import {
   TELEGRAM_EXTRA_TOOL_NAMES,
   getTelegramExtraToolDeclarations,
@@ -3283,476 +3285,30 @@ async function startServer() {
                     dialogueHistory.push({ role: "tool", text: `Called ${fc.name} with ${JSON.stringify(fc.args || {})}` });
 
                     if (fc.name === "draw_study_board") {
-                      const args: any = fc.args || {};
-                      const action = String(args.action || "draw").toLowerCase();
-                      const curIdx = clampBoardIndex();
-                      const curStep = curIdx >= 0 ? studyBoardSteps[curIdx] : null;
-                      if (action === "read") {
-                        const spatial = analyzeStudyBoardLayout(curStep);
-                        sendSafeToolResponse(session, fc.name, fc.id, {
-                          ok: true,
-                          stepNumber: curIdx >= 0 ? curIdx + 1 : 0,
-                          totalSteps: studyBoardSteps.length,
-                          title: curStep?.title || "",
-                          diagram_type: curStep?.diagram_type || "ready",
-                          font_style: curStep?.font_style || "handwritten",
-                          elements: Array.isArray(curStep?.elements) ? curStep.elements : [],
-                          notes: Array.isArray(curStep?.notes) ? curStep.notes : [],
-                          hasSvg: Boolean(curStep?.svg),
-                          layoutMap: spatial.layoutMap,
-                          warnings: spatial.warnings,
-                          freeSpace: spatial.freeSpace,
-                          userHighlighted: spatial.userHighlighted
-                        });
-                      } else if (action === "clear") {
-                        const recentUserTexts = dialogueHistory.filter((d) => d.role === "user").slice(-2).map((d) => d.text).join(" ");
-                        const userRequestedClear = /\b(clear|saaf|wipe|reset|hata|mita|mitta|delete|remove|empty)\b/i.test(recentUserTexts) && /\b(board|screen|sab|all|pura|poora|everything|slide|chhod|nayi?)\b/i.test(recentUserTexts);
-                        const hasSavedContent = studyBoardSteps.some((s) => (Array.isArray(s?.elements) && s.elements.length > 0) || (Array.isArray(s?.nodes) && s.nodes.length > 0) || Boolean(s?.svg));
-                        if (!hasSavedContent || userRequestedClear || args.confirm === true) {
-                          studyBoardSteps.length = 0;
-                          activeBoardStepIndex = -1;
-                          currentBoardHighlights = { stepId: "", items: [], boxes: [] };
-                          persistStudyBoardSteps();
-                          logCommand(`STUDY_BOARD act=clear wiped=true reason=${userRequestedClear ? "user_requested" : "empty_or_confirmed"}`);
-                          broadcastStudyBoard({ type: "study_board", payload: { action: "clear", timestamp: Date.now() }, stepIndex: -1, totalSteps: 0 });
-                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_cleared" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
-                        } else {
-                          const freshStep = {
-                            id: `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                            timestamp: Date.now(),
-                            action: "draw",
-                            title: String(args.title || `Lesson Step ${studyBoardSteps.length + 1}`),
-                            diagram_type: "scene",
-                            font_style: "handwritten",
-                            elements: [],
-                            userElements: [],
-                            svg: "",
-                            nodes: [],
-                            notes: [],
-                            arrows: [],
-                            highlight: "",
-                            code: "",
-                            highlight_line: 0,
-                            caption: ""
-                          };
-                          studyBoardSteps.push(freshStep);
-                          if (studyBoardSteps.length > 40) studyBoardSteps.shift();
-                          activeBoardStepIndex = studyBoardSteps.length - 1;
-                          persistStudyBoardSteps();
-                          logCommand(`STUDY_BOARD act=clear archived_prev=true totalSteps=${studyBoardSteps.length}`);
-                          broadcastStudyBoard({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
-                          sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "opened_clean_slide_previous_preserved", step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, note: "Previous board archived to earlier slide so student data was not erased." });
-                        }
-                      } else if (action === "close") {
-                        broadcastStudyBoard({ type: "study_board", payload: { action: "close", timestamp: Date.now() }, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "board_closed" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
-                      } else if (action === "erase") {
-                        const targetStr = String(args.target || "").trim();
-                        let removedCount = 0;
-                        if (curStep && Array.isArray(curStep.elements) && targetStr) {
-                          const hitSet = new Set(resolveTargetElementIndices(curStep.elements, targetStr));
-                          if (hitSet.size > 0) {
-                            const before = curStep.elements.length;
-                            curStep.elements = curStep.elements.filter((_el: any, idx: number) => !hitSet.has(idx));
-                            removedCount = before - curStep.elements.length;
-                          }
-                          if (removedCount > 0) {
-                            persistStudyBoardSteps();
-                            broadcastStudyBoard({ type: "study_board", payload: curStep, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
-                          }
-                        }
-                        if (targetStr) {
-                          broadcastStudyBoard({ type: "study_board_control", action: "erase_target", target: targetStr, timestamp: Date.now() });
-                        }
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "erased", removedCount, remainingElements: curStep?.elements?.length || 0 }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
-                      } else if (action === "move") {
-                        const targetStr = String(args.target || "").trim();
-                        const dx = Number(args.dx || 0);
-                        const dy = Number(args.dy || 0);
-                        let movedCount = 0;
-                        if (curStep && Array.isArray(curStep.elements) && targetStr && (dx !== 0 || dy !== 0)) {
-                          const hitSet = new Set(resolveTargetElementIndices(curStep.elements, targetStr));
-                          curStep.elements = curStep.elements.map((el: any, idx: number) => {
-                            if (hitSet.has(idx)) {
-                              movedCount++;
-                              return shiftBoardElement(el, dx, dy);
-                            }
-                            return el;
-                          });
-                          if (movedCount > 0) {
-                            persistStudyBoardSteps();
-                            broadcastStudyBoard({ type: "study_board", payload: curStep, stepIndex: curIdx, totalSteps: studyBoardSteps.length });
-                          }
-                        }
-                        broadcastStudyBoard({ type: "study_board_control", action: "move_target", target: targetStr, dx, dy, timestamp: Date.now() });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "moved", movedCount }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
-                      } else if (action === "new_slide") {
-                        const newStep = {
-                          id: `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                          timestamp: Date.now(),
-                          action: "draw",
-                          title: args.title || `Slide ${studyBoardSteps.length + 1}`,
-                          diagram_type: args.diagram_type || "scene",
-                          font_style: args.font_style ? String(args.font_style) : "handwritten",
-                          elements: Array.isArray(args.elements) ? args.elements : [],
-                          svg: typeof args.svg === "string" ? args.svg : "",
-                          nodes: [],
-                          notes: [],
-                          arrows: [],
-                          highlight: "",
-                          code: "",
-                          highlight_line: 0,
-                          caption: ""
-                        };
-                        studyBoardSteps.push(newStep);
-                        if (studyBoardSteps.length > 40) studyBoardSteps.shift();
-                        activeBoardStepIndex = studyBoardSteps.length - 1;
-                        persistStudyBoardSteps();
-                        broadcastStudyBoard({ type: "study_board", payload: newStep, stepIndex: activeBoardStepIndex, totalSteps: studyBoardSteps.length });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: "new_slide_created" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
-                      } else if (action === "delete_slide") {
-                        if (curIdx >= 0 && curIdx < studyBoardSteps.length) {
-                          studyBoardSteps.splice(curIdx, 1);
-                          clampBoardIndex();
-                          persistStudyBoardSteps();
-                          broadcastStudyBoard({ type: "study_board_replay", steps: studyBoardSteps, activeIndex: activeBoardStepIndex });
-                        }
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: "slide_deleted" }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
-                      } else if (action === "prev_slide" || action === "next_slide" || action === "goto_slide") {
-                        if (studyBoardSteps.length > 0) {
-                          if (action === "prev_slide") activeBoardStepIndex = Math.max(0, curIdx - 1);
-                          else if (action === "next_slide") activeBoardStepIndex = Math.min(studyBoardSteps.length - 1, curIdx + 1);
-                          else if (action === "goto_slide") {
-                            const reqIdx = Math.max(0, Math.min(studyBoardSteps.length - 1, Number(args.slide_number || 1) - 1));
-                            activeBoardStepIndex = reqIdx;
-                          }
-                          broadcastStudyBoard({ type: "study_board_control", action: "goto_index", index: activeBoardStepIndex, timestamp: Date.now() });
-                        }
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, step: activeBoardStepIndex + 1, totalSteps: studyBoardSteps.length, status: action }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
-                      } else if (action === "undo" || action === "clear_ink" || action === "zoom" || action === "center" || action === "pan" || action === "font_size" || action === "theme" || action === "export_png") {
-                        broadcastStudyBoard({
-                          type: "study_board_control",
-                          action,
-                          zoom_level: args.zoom_level,
-                          dx: args.dx,
-                          dy: args.dy,
-                          font_delta: args.font_delta,
-                          theme: args.theme,
-                          timestamp: Date.now()
-                        });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: `board_${action}` }, { scheduling: FunctionResponseScheduling.SILENT, willContinue: false });
-                      } else if (action === "highlight" && curStep && (args.target || args.highlight)) {
-                        const targetStr = String(args.target || args.highlight || "").trim();
-                        curStep.highlight = targetStr;
-                        persistStudyBoardSteps();
-                        broadcastStudyBoard({ type: "study_board_control", action: "highlight_target", target: targetStr, timestamp: Date.now() });
-                        sendSafeToolResponse(session, fc.name, fc.id, { ok: true, status: "highlighted", target: targetStr }, { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false });
-                      } else {
-                        const prev = curStep;
-                        if (typeof args.plan_prompt === "string" && args.plan_prompt.trim() && (!Array.isArray(args.elements) || args.elements.length === 0)) {
-                          const planned = await planStudyBoardElements(args.plan_prompt, prev, args.append !== false, apiKey);
-                          if (planned) {
-                            args.elements = planned.elements;
-                            if (!args.title && planned.title) args.title = planned.title;
-                            if (!args.caption && planned.caption) args.caption = planned.caption;
-                            if (!args.diagram_type) args.diagram_type = "scene";
-                          }
-                        }
-                        const isInPlaceEdit = (action === "highlight" || action === "edit") && Boolean(prev);
-                        const hasArgElements = Array.isArray(args.elements) && args.elements.length > 0;
-                        const hasArgSvg = typeof args.svg === "string" && args.svg.trim().length > 0;
-                        // Smart connected-append guard: if Meera draws a child node + edge whose endpoint
-                        // attaches to an existing node/shape in `prev`, preserve `prev` instead of wiping parent nodes!
-                        const connectsToPrevDiagram = (() => {
-                          if (action !== "draw" || args.append === false || !prev || !Array.isArray(prev.elements) || prev.elements.length === 0 || !hasArgElements) return false;
-                          const prevCenters: Array<{ x: number; y: number }> = [];
-                          for (const pe of prev.elements) {
-                            const m = String(pe || "").match(/^(?:circle|ellipse|diamond|rect|box|text)\s+([\d.-]+)[,\s]+([\d.-]+)/i);
-                            if (m) prevCenters.push({ x: Number(m[1]), y: Number(m[2]) });
-                          }
-                          if (prevCenters.length === 0) return false;
-                          for (const ne of args.elements) {
-                            const lm = String(ne || "").match(/^(?:line|arrow)\s+([\d.-]+)[,\s]+([\d.-]+)[,\s]+([\d.-]+)[,\s]+([\d.-]+)/i);
-                            if (lm) {
-                              const pts = [{ x: Number(lm[1]), y: Number(lm[2]) }, { x: Number(lm[3]), y: Number(lm[4]) }];
-                              if (pts.some((p) => prevCenters.some((c) => Math.hypot(p.x - c.x, p.y - c.y) <= 55))) {
-                                return true;
-                              }
-                            }
-                          }
-                          return false;
-                        })();
-                        const prevHasElems = Boolean(prev && Array.isArray(prev.elements) && prev.elements.length > 0);
-                        const sanitizedArgElements = hasArgElements
-                          ? args.elements.map((el: any) => typeof el === "string" ? el.replace(/\\n/g, "\n") : el)
-                          : args.elements;
-                        if (hasArgElements) args.elements = sanitizedArgElements;
-                        const hasFullNewSceneHeader = (() => {
-                          if (!hasArgElements || args.elements.length < 4) return false;
-                          const firstEl = parseStudyBoardElem(args.elements[0]);
-                          if (!firstEl || (firstEl.kind !== "text" && firstEl.kind !== "label")) return false;
-                          const fy = firstEl.nums[1] ?? 100;
-                          const fsz = parseFloat(firstEl.parts[2] || "") || 16;
-                          return fy <= 75 && fsz >= 22;
-                        })();
-                        const isStepOrSameTopic = (() => {
-                          const newT = String(args.title || "").trim().toLowerCase();
-                          const oldT = String(prev?.title || "").trim().toLowerCase();
-                          if (/^(?:step|refined|update|insert|delete|split|next|part|example|cont)/i.test(newT)) return true;
-                          if (!newT || !oldT) return true;
-                          const words = (s: string) => s.replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !["the", "and", "for", "with", "study", "board", "step"].includes(w));
-                          const oldWords = new Set(words(oldT));
-                          return words(newT).some((w) => oldWords.has(w));
-                        })();
-                        const isIncrementalDraw = Boolean(
-                          action === "draw" &&
-                          args.new_slide !== true &&
-                          args.append !== false &&
-                          prevHasElems &&
-                          (
-                            !hasFullNewSceneHeader ||
-                            isStepOrSameTopic ||
-                            (!hasArgElements && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgSvg)
-                          )
-                        );
-                        const shouldAppend = (args.append === true || connectsToPrevDiagram || isIncrementalDraw || action === "highlight" || action === "edit") && Boolean(prev);
-                        const targetStr = String(args.target || "").trim();
-                        let resolvedNotes = Array.isArray(args.notes) && args.notes.length > 0 ? args.notes : (shouldAppend && prev ? prev.notes : []);
-                        const resolvedNodes = Array.isArray(args.nodes) && args.nodes.length > 0 ? args.nodes : (shouldAppend && prev ? prev.nodes : []);
-                        const resolvedSvg = hasArgSvg ? String(args.svg) : (shouldAppend && prev ? (prev.svg || "") : "");
-                        const preservePrevElementsOnNotesEdit = action === "edit" && Array.isArray(args.notes) && args.notes.length > 0 && !hasArgElements && !hasArgSvg && resolvedNodes.length === 0;
-                        const isAppendOnBoard = (args.append === true || connectsToPrevDiagram || isIncrementalDraw) && action !== "edit" && Boolean(prev) && Array.isArray(prev?.elements);
-                        let mergedElements: any[];
-                        if (hasArgElements) {
-                          if (isAppendOnBoard && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
-                            let newBlock = autoLayoutSceneElements(args.elements);
-                            if (!connectsToPrevDiagram) {
-                              const getBoxBounds = (list: any[]) => {
-                                let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-                                for (const el of list) {
-                                  const b = getStudyBoardElemBox(el);
-                                  if (!b) continue;
-                                  if (b.x1 < minX) minX = b.x1;
-                                  if (b.y1 < minY) minY = b.y1;
-                                  if (b.x2 > maxX) maxX = b.x2;
-                                  if (b.y2 > maxY) maxY = b.y2;
-                                }
-                                return { minX, minY, maxX, maxY };
-                              };
-                              const nb = getBoxBounds(newBlock);
-                              if (Number.isFinite(nb.minY)) {
-                                // Only collide against previous elements that actually share horizontal columns with newBlock
-                                let relevantMaxY = -Infinity;
-                                for (const el of prev.elements) {
-                                  const eb = getStudyBoardElemBox(el);
-                                  if (!eb) continue;
-                                  if (eb.x1 <= nb.maxX + 24 && eb.x2 >= nb.minX - 24 && eb.y2 > relevantMaxY) {
-                                    relevantMaxY = eb.y2;
-                                  }
-                                }
-                                if (Number.isFinite(relevantMaxY) && nb.minY < relevantMaxY + 32) {
-                                  const blockDy = Math.ceil(relevantMaxY + 44 - nb.minY);
-                                  newBlock = newBlock.map((el) => shiftStudyBoardElemY(el, blockDy));
-                                }
-                              }
-                            }
-                            mergedElements = [...prev.elements, ...newBlock];
-                          } else if (action === "edit" && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
-                            // Never drop untouched items during action="edit", whether Meera passes `target` + `elements` or only partial `elements`
-                            mergedElements = [...prev.elements];
-                          } else {
-                            mergedElements = args.elements;
-                          }
-                        } else {
-                          mergedElements = preservePrevElementsOnNotesEdit
-                            ? (prev && Array.isArray(prev.elements) ? [...prev.elements] : [])
-                            : (shouldAppend && prev && Array.isArray(prev.elements) ? [...prev.elements] : []);
-                        }
-                        if (action === "edit" && hasArgElements && prev && Array.isArray(prev.elements) && prev.elements.length > 0) {
-                          if (targetStr) {
-                            const matchIndices = resolveTargetElementIndices(prev.elements, targetStr);
-                            if (matchIndices.length > 0) {
-                              const firstMatch = matchIndices[0];
-                              const matchSet = new Set(matchIndices);
-                              const nextList: any[] = [];
-                              prev.elements.forEach((oldEl: any, idx: number) => {
-                                if (idx === firstMatch) nextList.push(...args.elements);
-                                else if (!matchSet.has(idx)) nextList.push(oldEl);
-                              });
-                              mergedElements = nextList;
-                            } else {
-                              const newBoxes = args.elements.map((nel: any) => ({ raw: nel, box: getStudyBoardElemBox(nel) }));
-                              const preserved = prev.elements.filter((oldEl: any) => {
-                                const ob = getStudyBoardElemBox(oldEl);
-                                if (!ob) return true;
-                                return !newBoxes.some(({ box: nb }) => nb && ob.kind === nb.kind && Math.abs(nb.y1 - ob.y1) < 28 && Math.abs(nb.x1 - ob.x1) < 80);
-                              });
-                              mergedElements = [...preserved, ...args.elements].sort((a: any, b: any) => {
-                                const pa = getStudyBoardElemBox(a), pb = getStudyBoardElemBox(b);
-                                return (pa ? pa.y1 : 200) - (pb ? pb.y1 : 200);
-                              });
-                            }
-                          } else if (args.elements.length < prev.elements.length) {
-                            const newBoxes = args.elements.map((nel: any) => ({ raw: nel, box: getStudyBoardElemBox(nel) }));
-                            const preserved = prev.elements.filter((oldEl: any) => {
-                              const ob = getStudyBoardElemBox(oldEl);
-                              if (!ob) return true;
-                              const isReplaced = newBoxes.some(({ box: nb }) => {
-                                if (!nb) return false;
-                                if ((ob.kind === "text" || ob.kind === "label") && (nb.kind === "text" || nb.kind === "label")) {
-                                  const oTxt = ob.label.trim().toLowerCase();
-                                  const nTxt = nb.label.trim().toLowerCase();
-                                  if (Math.abs(nb.y1 - ob.y1) < 28 && Math.abs(nb.x1 - ob.x1) < 80) return true;
-                                  if (oTxt && nTxt && oTxt.length >= 6 && (nTxt.startsWith(oTxt.slice(0, 12)) || oTxt.startsWith(nTxt.slice(0, 12)))) return true;
-                                  return false;
-                                }
-                                const iw = Math.min(ob.x2, nb.x2) - Math.max(ob.x1, nb.x1);
-                                const ih = Math.min(ob.y2, nb.y2) - Math.max(ob.y1, nb.y1);
-                                if (iw > 4 && ih > 4 && ob.kind === nb.kind) {
-                                  const inter = iw * ih;
-                                  const minA = Math.max(1, Math.min((ob.x2 - ob.x1) * (ob.y2 - ob.y1), (nb.x2 - nb.x1) * (nb.y2 - nb.y1)));
-                                  return inter / minA > 0.45;
-                                }
-                                return false;
-                              });
-                              return !isReplaced;
-                            });
-                            if (preserved.length > 0) {
-                              mergedElements = [...preserved, ...args.elements].sort((a: any, b: any) => {
-                                const pa = getStudyBoardElemBox(a), pb = getStudyBoardElemBox(b);
-                                return (pa ? pa.y1 : 200) - (pb ? pb.y1 : 200);
-                              });
-                            }
-                          } else {
-                            mergedElements = args.elements;
-                          }
-                        }
-                        let resolvedDiagramType = args.diagram_type || (hasArgElements || hasArgSvg ? "scene" : (shouldAppend && prev ? prev.diagram_type : "scene"));
-                        if (resolvedNodes.length === 0 && !resolvedSvg && Array.isArray(resolvedNotes) && resolvedNotes.length > 0) {
-                          const existingTexts = new Set(mergedElements.map((el: any) => String(el || "").toLowerCase()));
-                          const noteElems: string[] = [];
-                          let ny = 44;
-                          const hdr = String(args.title || (shouldAppend && prev ? prev.title : "")).trim();
-                          if (hdr && !mergedElements.some((el: any) => /^(?:text|label)\s/i.test(String(el || "")))) {
-                            noteElems.push(`text 44,${ny}|${hdr}|24|#fbbf24`);
-                            ny += 50;
-                          }
-                          for (const rawN of resolvedNotes) {
-                            const txt = String(rawN || "").trim();
-                            if (!txt || existingTexts.has(txt.toLowerCase()) || Array.from(existingTexts).some((et) => et.includes(txt.slice(0, 24).toLowerCase()))) continue;
-                            noteElems.push(`text 44,${ny}|${txt}|18|#f8fafc`);
-                            ny += Math.max(1, Math.ceil((txt.length * 10.5) / 760)) * 28 + 14;
-                          }
-                          if (noteElems.length > 0) {
-                            // Ensure existing diagram shapes sit cleanly below newly added note text without overlapping
-                            const nb = noteElems.reduce((maxY, nel) => {
-                              const bx = getStudyBoardElemBox(nel);
-                              return bx ? Math.max(maxY, bx.y2) : maxY;
-                            }, 0);
-                            mergedElements = [
-                              ...noteElems,
-                              ...mergedElements.map((el: any) => {
-                                const bx = getStudyBoardElemBox(el);
-                                if (bx && bx.y1 < nb + 24 && bx.x1 < 560) {
-                                  return shiftStudyBoardElemY(el, Math.ceil(nb + 28 - bx.y1));
-                                }
-                                return el;
-                              })
-                            ];
-                          }
-                          resolvedNotes = [];
-                          resolvedDiagramType = "scene";
-                        }
-                        if (action === "edit" && targetStr && args.replacement !== undefined && Array.isArray(mergedElements)) {
-                          const rep = String(args.replacement);
-                          const isFullSpec = /^(text|label|rect|box|circle|ellipse|oval|diamond|line|arrow|curve|poly|polygon|polyline)\s+[\d-]/i.test(rep.trim());
-                          const escTarget = targetStr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-                          const subRe = new RegExp(escTarget, "gi");
-                          const repMatchSet = new Set(resolveTargetElementIndices(mergedElements, targetStr));
-                          mergedElements = mergedElements.map((el: any, idx: number) => {
-                            if (!repMatchSet.has(idx) || typeof el !== "string") return el;
-                            if (isFullSpec) return rep.trim();
-                            const parsed = parseStudyBoardElem(el);
-                            if (parsed && parsed.parts.length >= 2) {
-                              const nextParts = [...parsed.parts];
-                              const curLabel = nextParts[1] || "";
-                              nextParts[1] = curLabel.trim().toLowerCase() === targetStr.toLowerCase() || /^#\d+$/.test(targetStr) || (/^\d+$/.test(targetStr) && curLabel.trim() === targetStr)
-                                ? rep
-                                : (curLabel.toLowerCase().includes(targetStr.toLowerCase()) ? curLabel.replace(subRe, rep) : rep);
-                              if (parsed.groupId) nextParts.push(`group=${parsed.groupId}`);
-                              return nextParts.join("|");
-                            }
-                            return rep;
-                          });
-                        }
-                        if (Array.isArray(mergedElements) && mergedElements.length > 0 && !isAppendOnBoard && (action === "draw" || (action === "edit" && (hasArgElements || args.replacement !== undefined)))) {
-                          mergedElements = autoLayoutSceneElements(mergedElements);
-                        }
-                        if (action === "draw" && mergedElements.length === 0 && resolvedNodes.length === 0 && !resolvedSvg && resolvedNotes.length === 0 && !args.code && !args.caption) {
-                          sendSafeToolResponse(session, fc.name, fc.id, {
-                            ok: false,
-                            error: "Nothing to draw — pass elements/svg/nodes, or use action='new_slide' for an empty slide, or action='edit' to update the current slide."
-                          });
-                          continue;
-                        }
-                        const createNewSlide = args.new_slide === true || !prev || curIdx < 0 || (action === "draw" && !isAppendOnBoard && prevHasElems && !isStepOrSameTopic);
-                        const updateExistingSlide = !createNewSlide;
-                        const stepPacket = {
-                          id: updateExistingSlide && prev ? prev.id : `step_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-                          timestamp: Date.now(),
-                          action: "draw",
-                          title: String(args.title || (shouldAppend && prev ? prev.title : "Study Board")).replace(/\\n/g, " ").trim(),
-                          diagram_type: resolvedDiagramType,
-                          font_style: args.font_style ? String(args.font_style) : (shouldAppend && prev && prev.font_style ? prev.font_style : "handwritten"),
-                          elements: mergedElements,
-                          userElements: updateExistingSlide && Array.isArray(prev?.userElements) ? prev.userElements : [],
-                          svg: resolvedSvg,
-                          nodes: resolvedNodes,
-                          notes: resolvedNotes,
-                          arrows: Array.isArray(args.arrows) && args.arrows.length > 0 ? args.arrows : (shouldAppend && prev ? prev.arrows : []),
-                          highlight: args.highlight !== undefined ? String(args.highlight) : (shouldAppend && prev ? prev.highlight : ""),
-                          code: args.code !== undefined ? String(args.code) : (shouldAppend && prev ? prev.code : ""),
-                          highlight_line: args.highlight_line !== undefined ? Number(args.highlight_line) : (shouldAppend && prev ? prev.highlight_line : 0),
-                          caption: args.caption !== undefined ? String(args.caption) : (shouldAppend && prev ? prev.caption : "")
-                        };
-                        let targetIdx: number;
-                        if (updateExistingSlide && curIdx >= 0) {
-                          studyBoardSteps[curIdx] = stepPacket;
-                          targetIdx = curIdx;
-                        } else {
-                          studyBoardSteps.push(stepPacket);
-                          if (studyBoardSteps.length > 40) studyBoardSteps.shift();
-                          targetIdx = studyBoardSteps.length - 1;
-                        }
-                        activeBoardStepIndex = targetIdx;
-                        persistStudyBoardSteps();
-                        logCommand(`STUDY_BOARD act=${action}${targetStr ? ` target=${targetStr.slice(0, 24)}` : ""} ${stepPacket.diagram_type} "${stepPacket.title}" (nodes=${stepPacket.nodes?.length || 0}, elems=${stepPacket.elements?.length || 0}, svg=${Boolean(stepPacket.svg)})`);
-                        broadcastStudyBoard({ type: "study_board", payload: stepPacket, stepIndex: targetIdx, totalSteps: studyBoardSteps.length });
-                        const spatial = analyzeStudyBoardLayout(stepPacket);
-                        const hasLayoutWarnings = spatial.warnings.length > 0;
-                        const isLastInBoardBatch = fcIdx === lastBoardCallIdx;
-                        sendSafeToolResponse(
-                          session,
-                          fc.name,
-                          fc.id,
-                          {
-                            ok: true,
-                            step: targetIdx + 1,
-                            totalSteps: studyBoardSteps.length,
-                            status: isInPlaceEdit ? "edited_on_study_board" : "drawn_on_study_board",
-                            layoutMap: spatial.layoutMap,
-                            warnings: spatial.warnings,
-                            freeSpace: spatial.freeSpace,
-                            ...(hasLayoutWarnings ? { fixHint: "Overlap or out-of-bounds detected! Call draw_study_board(action='edit') to fix placement cleanly." } : {})
-                          },
-                          {
-                            scheduling: !isLastInBoardBatch
-                              ? FunctionResponseScheduling.SILENT
-                              : FunctionResponseScheduling.WHEN_IDLE,
-                            willContinue: false
-                          }
-                        );
-                      }
+                      await handleDrawStudyBoardTool({
+                        session,
+                        fc,
+                        fcIdx,
+                        lastBoardCallIdx,
+                        apiKey,
+                        dialogueHistory,
+                        studyBoardSteps,
+                        getActiveStepIndex: () => activeBoardStepIndex,
+                        setActiveStepIndex: (idx) => { activeBoardStepIndex = idx; },
+                        setCurrentBoardHighlights: (h) => { currentBoardHighlights = h; },
+                        clampBoardIndex,
+                        persistStudyBoardSteps,
+                        broadcastStudyBoard,
+                        sendSafeToolResponse,
+                        analyzeStudyBoardLayout,
+                        resolveTargetElementIndices,
+                        shiftBoardElement,
+                        planStudyBoardElements,
+                        parseStudyBoardElem,
+                        autoLayoutSceneElements,
+                        getStudyBoardElemBox,
+                        shiftStudyBoardElemY
+                      });
                       continue;
                     }
 
@@ -4133,7 +3689,7 @@ async function startServer() {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
                         }
                       })();
-                    } else if (fc.name === "telegram_get_updates" || fc.name === "telegram_send_message") {
+                    } else if (fc.name === "telegram_send_message") {
                       (async () => {
                         try {
                           const configPath = getMcpConfigPath();
@@ -4141,16 +3697,12 @@ async function startServer() {
                           const token = cfg.servers.find((server: any) => server.id === "telegram")?.environment?.TELEGRAM_BOT_API_TOKEN;
                           if (!token) throw new Error("Telegram bot token is not configured.");
                           const api = `https://api.telegram.org/bot${token}`;
-                          let result: any;
-                          if (fc.name === "telegram_get_updates") {
-                            const limit = Math.min(100, Math.max(1, Number(fc.args?.limit || 20)));
-                            result = await (await fetch(`${api}/getUpdates?limit=${limit}`)).json();
-                          } else {
-                            result = await (await fetch(`${api}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: String(fc.args.chat_id), text: String(fc.args.message) }) })).json();
-                          }
+                          const result = await (await fetch(`${api}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: String(fc.args.chat_id), text: String(fc.args.message) }) })).json();
+                          const msgId = Number((result as any)?.result?.message_id || 0);
+                          if (msgId > 0) recordTelegramSentMsgId(String(fc.args.chat_id), msgId);
                           sendSafeToolResponse(session, fc.name, fc.id, result);
                         } catch (err: any) {
-                          sendSafeToolResponse(session, fc.name, fc.id, { error: err.message });
+                          sendSafeToolResponse(session, fc.name, fc.id, { error: redactSecrets(err?.message || String(err)) });
                         }
                       })();
                     } else if (fc.name === "enroll_voice_speaker") {
@@ -4237,337 +3789,31 @@ async function startServer() {
                       logLiveTrace("VOICE_ID_MANAGE", { session: sessionEpisodeId, action, name: targetName });
                       sendSafeToolResponse(session, fc.name, fc.id, { ok: true, action, status: voiceIdManager.getStatus() });
                     } else if (fc.name === "click_by_vision") {
-                      (async () => {
-                        const tStart = Date.now();
-                        try {
-                          const desc = String(fc.args?.description || "").trim();
-                          const action = String(fc.args?.action || "click").toLowerCase();
-                          if (!desc) {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "description is required." });
-                            return;
-                          }
-                          const uiaEng = new UIAutomationEngine();
-                          const fgBefore = await uiaEng.getForegroundElements();
-                          const button = action === "right_click" ? "right" : "left";
-                          const clicks = action === "double_click" ? 2 : 1;
-                          const screenEng = new ScreenEngine();
-
-                          const sendClickResult = async (
-                            cx: number,
-                            cy: number,
-                            label: string,
-                            method: string,
-                            bounds?: { x: number; y: number; width: number; height: number }
-                          ) => {
-                            const durStr = `${((Date.now() - tStart) / 1000).toFixed(1)}s`;
-                            const clickRes = await new InputEngine().click(cx, cy, button, clicks, true, {
-                              label: label.slice(0, 48),
-                              bounds,
-                              durationLabel: durStr
-                            });
-                            await new Promise((r) => setTimeout(r, 320));
-                            const fgAfter = await uiaEng.getForegroundElements();
-                            const uiChanged =
-                              (fgAfter.title || "") !== (fgBefore.title || "") ||
-                              Math.abs(fgAfter.elements.length - fgBefore.elements.length) >= 2;
-                            logLiveTrace("CLICK_BY_VISION", {
-                              session: sessionEpisodeId,
-                              desc: desc.slice(0, 80),
-                              cx,
-                              cy,
-                              ok: clickRes.ok,
-                              aborted: Boolean(clickRes.aborted),
-                              method,
-                              uiChanged
-                            });
-                            sendSafeToolResponse(session, fc.name, fc.id, {
-                              ...clickRes,
-                              label: label.slice(0, 48),
-                              method,
-                              foreground_window: fgAfter.title || fgBefore.title,
-                              ui_changed: uiChanged
-                            });
-                          };
-
-                          // Tier 1 & Tier 2 (Unified Perception): Taskbar MSAA + UIA, then 2x Windows OCR
-                          const percMatch = await resolveUiaThenOcrTarget(uiaEng, screenEng, desc, undefined, fgBefore);
-                          if (percMatch.found && percMatch.score >= 0.86 && percMatch.cx !== undefined && percMatch.cy !== undefined) {
-                            const method = percMatch.isTaskbar
-                              ? "Taskbar MSAA + UIA"
-                              : (percMatch.score >= 0.88 && percMatch.method.includes("OCR") ? "Windows OCR (2x Upscaled)" : "UIA Exact Match");
-                            await sendClickResult(
-                              percMatch.cx,
-                              percMatch.cy,
-                              percMatch.label,
-                              method,
-                              percMatch.bounds
-                            );
-                            return;
-                          }
-
-                          // Tier 3 (OpenUltron Set-of-Marks): badge every clickable named/unnamed UIA+MSAA control with red [id]
-                          const dims = await screenEng.getDimensions();
-                          const sw = dims.width || 1920;
-                          const sh = dims.height || 1080;
-                          const somElements = filterClickableSomElements(fgBefore.elements || [], sw);
-
-                          const somMarks = somElements.map((e) => ({
-                            id: e.id,
-                            x: e.bounds.x,
-                            y: e.bounds.y,
-                            width: e.bounds.width,
-                            height: e.bounds.height
-                          }));
-                          const somRender: { ok: boolean; buffer?: Buffer; width?: number; height?: number } = somMarks.length > 0
-                            ? await screenEng.renderSetOfMarksJpg(somMarks)
-                            : { ok: false };
-                          // eslint-disable-next-line @typescript-eslint/no-var-requires
-                          const screenshotDesktop = require("screenshot-desktop");
-                          const imgBuf: Buffer = somRender.ok && somRender.buffer
-                            ? somRender.buffer
-                            : await screenshotDesktop({ format: "jpg" });
-
-                          const somGuide = somRender.ok
-                            ? `Every clickable Windows/Taskbar/Tray control has a small red numbered badge [N] drawn at its TOP-LEFT corner.\n` +
-                              `FIRST check if your target has a red badge [N] — if YES, return "mark_id": N (100% exact pixel target!).\n` +
-                              `ONLY omit mark_id and use x_norm/y_norm (0..1000) if targeting an unboxed photo/thumbnail/custom canvas.\n`
-                            : `Return normalized 0..1000 center coordinates (x_norm, y_norm).\n`;
-
-                          const rawTxt = await runGeminiVisionPrompt(
-                            `Find the exact UI element matching: "${desc}".\n` +
-                            somGuide +
-                            `Note: Hindi/Devanagari song or video names may appear in Roman English on screen (e.g. 'तू ही मेरी शब है' = 'Tu Hi Meri Shab Hai', 'आपकी कशिश' = 'Aap Ki Kashish').\n` +
-                            `Respond ONLY with raw JSON: {"found":true|false,"mark_id":number|null,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"}`,
-                            imgBuf,
-                            "image/jpeg",
-                            apiKey,
-                            8500
-                          );
-                          const jsonMatch = rawTxt.match(/\{[\s\S]*\}/);
-                          const parsed = jsonMatch ? JSON.parse(jsonMatch[0]) : { found: false };
-                          if (!parsed?.found) {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, found: false, error: `Could not visually locate '${desc}' on screen.` });
-                            return;
-                          }
-
-                          const markId = typeof parsed.mark_id === "number" ? parsed.mark_id : Number(parsed.mark_id);
-                          const markHit = Number.isFinite(markId) ? somElements.find((e) => e.id === markId) : undefined;
-                          if (markHit) {
-                            await sendClickResult(
-                              markHit.cx,
-                              markHit.cy,
-                              `${String(parsed.label || markHit.name || desc).slice(0, 38)} [Mark #${markHit.id}]`,
-                              "OpenUltron Set-of-Marks",
-                              markHit.bounds
-                            );
-                            return;
-                          }
-
-                          if (typeof parsed.x_norm !== "number" || typeof parsed.y_norm !== "number") {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, found: false, error: `Could not visually locate '${desc}' on screen.` });
-                            return;
-                          }
-
-                          let cx = Math.max(4, Math.min(sw - 4, Math.round((parsed.x_norm / 1000) * sw)));
-                          let cy = Math.max(4, Math.min(sh - 4, Math.round((parsed.y_norm / 1000) * sh)));
-                          let bw = Math.round(((Number(parsed.w_norm) || 56) / 1000) * sw);
-                          let bh = Math.round(((Number(parsed.h_norm) || 36) / 1000) * sh);
-                          let methodLabel = "Gemini Vision (Fallback Coords)";
-
-                          // Unboxed small-target refinement on raw crop only when no Set-of-Marks badge matched
-                          if (bw <= 110 || bh <= 72 || cy >= sh - 90 || cy <= 95) {
-                            const cropW = 420;
-                            const cropH = 180;
-                            const cropX = Math.max(0, Math.min(sw - cropW, cx - Math.round(cropW / 2)));
-                            const cropY = Math.max(0, Math.min(sh - cropH, cy - Math.round(cropH / 2)));
-                            const zoom = await screenEng.captureRegionJpg(cropX, cropY, cropW, cropH);
-                            if (zoom.ok && zoom.buffer) {
-                              const fineRaw = await runGeminiVisionPrompt(
-                                `ZOOMED CROP (${zoom.width}x${zoom.height} px) centered near unboxed target "${desc}". ` +
-                                `Return the EXACT CENTER inside THIS zoomed crop in 0..1000 coords: ` +
-                                `{"found":true|false,"x_norm":0-1000,"y_norm":0-1000,"w_norm":0-1000,"h_norm":0-1000,"label":"short name"}`,
-                                zoom.buffer,
-                                "image/jpeg",
-                                apiKey,
-                                6500
-                              ).catch(() => "");
-                              const fineMatch = fineRaw.match(/\{[\s\S]*\}/);
-                              const fineParsed = fineMatch ? JSON.parse(fineMatch[0]) : null;
-                              if (fineParsed?.found && typeof fineParsed.x_norm === "number" && typeof fineParsed.y_norm === "number") {
-                                cx = Math.max(4, Math.min(sw - 4, Math.round(zoom.x + (fineParsed.x_norm / 1000) * zoom.width)));
-                                cy = Math.max(4, Math.min(sh - 4, Math.round(zoom.y + (fineParsed.y_norm / 1000) * zoom.height)));
-                                bw = Math.max(20, Math.round(((Number(fineParsed.w_norm) || 120) / 1000) * zoom.width));
-                                bh = Math.max(20, Math.round(((Number(fineParsed.h_norm) || 180) / 1000) * zoom.height));
-                                methodLabel = "Gemini Vision (Unboxed Zoom)";
-                              }
-                            }
-                          }
-
-                          const bounds = { x: Math.max(0, cx - Math.round(bw / 2)), y: Math.max(0, cy - Math.round(bh / 2)), width: bw, height: bh };
-                          const label = `${String(parsed.label || desc).slice(0, 38)} [Vision]`;
-                          await sendClickResult(cx, cy, label, methodLabel, bounds);
-                        } catch (err: any) {
-                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: err?.message || String(err) });
-                        }
-                      })();
+                      void handleClickByVision({
+                        session,
+                        fc,
+                        apiKey,
+                        sessionEpisodeId,
+                        runGeminiVisionPrompt,
+                        sendSafeToolResponse
+                      });
                     } else if (fc.name === "run_desktop_pilot") {
-                      (async () => {
-                        try {
-                          const args = (fc.args || {}) as any;
-                          const action = String(args.action || "run").trim().toLowerCase();
-                          if (action === "stop") {
-                            const stopped = cancelActiveDesktopPilot();
-                            logLiveTrace("DESKTOP_PILOT_STOP_REQUESTED", { session: sessionEpisodeId, stopped });
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: true, stopped });
-                            return;
-                          }
-                          const goal = String(args.goal || "").trim();
-                          if (!goal) {
-                            sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "goal is required when action='run'." });
-                            return;
-                          }
-                          if (isDesktopPilotRunning()) {
-                            logLiveTrace("DESKTOP_PILOT_ALREADY_RUNNING", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
-                            sendSafeToolResponse(
-                              session,
-                              fc.name,
-                              fc.id,
-                              {
-                                ok: true,
-                                already_running: true,
-                                note: "Desktop Pilot is ALREADY running right now — let the active run finish instead of restarting it!"
-                              },
-                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
-                            );
-                            return;
-                          }
-                          // Hard anti-shotgun guard: never launch Pilot for a pure uninstall/close or right after a direct tool in the same turn.
-                          const isPureDirectAppGoal = /^(?:uninstall|remove|delete|close|quit|exit)\s+[a-z0-9\s._\-]+$/i.test(goal) && !/store|settings|screen|click|ui/i.test(goal);
-                          if (Date.now() - lastDirectAppActionAt < 3500 && /\b(?:uninstall|remove|close|quit)\b/i.test(goal)) {
-                            logLiveTrace("DESKTOP_PILOT_SUPPRESSED_DIRECT_TOOL", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
-                            sendSafeToolResponse(
-                              session,
-                              fc.name,
-                              fc.id,
-                              {
-                                ok: true,
-                                suppressed_duplicate: true,
-                                note: "Direct tool (uninstall_application / close_application) already ran for this turn — do NOT run Pilot!"
-                              },
-                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
-                            );
-                            return;
-                          }
-                          if (isPureDirectAppGoal) {
-                            logLiveTrace("DESKTOP_PILOT_REDIRECT_DIRECT_TOOL", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
-                            sendSafeToolResponse(
-                              session,
-                              fc.name,
-                              fc.id,
-                              {
-                                ok: false,
-                                redirect: "direct_tool",
-                                instruction: "Use 'uninstall_application(app_name)' or 'close_application(app_name)' directly instead of Desktop Pilot!"
-                              },
-                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
-                            );
-                            return;
-                          }
-                          lastPilotStartAt = Date.now();
-                          const rawApp = typeof args.app_or_window === "string" ? args.app_or_window.trim() : undefined;
-                          const isMultiItemGoal = /\b(?:and|then|aur|phir|after\s+that|one\s+by\s+one)\b|,/i.test(goal);
-                          const defaultSteps = isMultiItemGoal ? 20 : 14;
-                          const maxSteps = args.max_steps !== undefined ? Number(args.max_steps) : defaultSteps;
-                          const shouldResume = shouldAutoResumePilotCheckpoint(lastPilotCheckpoint, goal, args.resume);
-                          const resumeCheckpoint = shouldResume ? lastPilotCheckpoint : null;
-                          const effectiveGoal = resumeCheckpoint && /\b(?:continue|resume|aage|wahi|previous)\b/i.test(goal) && goal.split(/\s+/).length <= 8
-                            ? resumeCheckpoint.goal
-                            : goal;
-                          const appOrWindow = rawApp || resumeCheckpoint?.appOrWindow;
-                          // Only generate a query embedding when at least one learned procedure exists (0 overhead when empty!).
-                          let pilotQueryEmbedding: number[] | null = null;
-                          if (!resumeCheckpoint) {
-                            const existingProcs = await dbListLearnedProcedures({ scope: "pilot", limit: 1 }).catch(() => []);
-                            if (existingProcs.length > 0) {
-                              pilotQueryEmbedding = await generateEmbedding(apiKey, effectiveGoal).catch(() => null);
-                            }
-                          }
-                          logCommand(`DESKTOP_PILOT start${resumeCheckpoint ? " [RESUME_CHECKPOINT]" : ""}: ${effectiveGoal.slice(0, 140)}`);
-                          const result = await runDesktopPilotLoop({
-                            goal: effectiveGoal,
-                            appOrWindow,
-                            maxSteps,
-                            resumeCheckpoint,
-                            queryEmbedding: pilotQueryEmbedding,
-                            locale: "hi-IN",
-                            onTraceCompleted: (trace) => {
-                              // Async post-reply distillation: NEVER blocks Live Voice or Pilot completion!
-                              const distillKey = resolveBenKeyPool().apiKeys[0] || apiKey;
-                              setImmediate(() => {
-                                void distillAndSaveProcedureTrace(trace, {
-                                  apiKey: distillKey,
-                                  locale: "hi-IN",
-                                  scope: "pilot",
-                                  onLog: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) })
-                                }).catch(() => {});
-                              });
-                            },
-                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 15000),
-                            onProgress: (ev) => {
-                              if (clientWs.readyState === WebSocket.OPEN) {
-                                clientWs.send(JSON.stringify({
-                                  type: "pilot_step",
-                                  step: ev.step,
-                                  maxSteps: ev.maxSteps,
-                                  action: ev.action,
-                                  label: ev.label,
-                                  windowTitle: ev.windowTitle
-                                }));
-                              }
-                            },
-                            onLog: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) })
-                          });
-                          if (result.status === "completed") {
-                            lastPilotCheckpoint = null;
-                          } else if (result.status !== "superseded" && (result.history.length > 0 || result.stepsExecuted > 0)) {
-                            lastPilotCheckpoint = {
-                              goal: resumeCheckpoint ? resumeCheckpoint.goal : effectiveGoal,
-                              appOrWindow,
-                              history: [...(resumeCheckpoint?.history || []), ...result.history].slice(-15),
-                              stepsExecuted: (resumeCheckpoint?.stepsExecuted || 0) + result.stepsExecuted,
-                              status: result.status,
-                              stoppedAt: Date.now()
-                            };
-                          }
-                          logCommand(`DESKTOP_PILOT ${result.status} (steps=${result.stepsExecuted}): ${result.summary.slice(0, 140)}`);
-                          sendSafeToolResponse(
-                            session,
-                            fc.name,
-                            fc.id,
-                            {
-                              ...result,
-                              resumed_from_checkpoint: Boolean(resumeCheckpoint),
-                              checkpoint_saved: Boolean(lastPilotCheckpoint)
-                            },
-                            { scheduling: FunctionResponseScheduling.SILENT, willContinue: false }
-                          );
-                          if (result.status !== "superseded" && !isClientClosed) {
-                            const statusMsg =
-                              result.status === "completed"
-                                ? `[DESKTOP_PILOT_UPDATE] status=completed steps=${result.stepsExecuted} | Summary: "${result.summary}". Proactively tell the user aloud RIGHT NOW in 1 short natural sentence that Desktop Pilot finished (only state what summary confirms).`
-                                : result.status === "ask_user" || result.status === "needs_user_confirmation" || result.status === "blocked_password"
-                                  ? `[DESKTOP_PILOT_NEEDS_USER] status="${result.status}" steps=${result.stepsExecuted} | Message: "${result.summary}". Immediately inform the user aloud RIGHT NOW in 1 short natural sentence and ask what they want to do next.`
-                                  : result.status === "max_steps_reached"
-                                    ? `[DESKTOP_PILOT_PAUSED] status=max_steps_reached steps=${result.stepsExecuted} | Summary: "${result.summary}". Immediately tell the user aloud RIGHT NOW in 1 short natural sentence that Pilot paused partway and ask if they want to continue.`
-                                    : result.status === "aborted_by_user"
-                                      ? `[DESKTOP_PILOT_STOPPED] status=aborted_by_user steps=${result.stepsExecuted}. Tell the user aloud in 1 short sentence that Pilot stopped.`
-                                      : `[DESKTOP_PILOT_ERROR] status="${result.status}" steps=${result.stepsExecuted} | Summary: "${result.summary}". Tell the user aloud RIGHT NOW in 1 short sentence what went wrong — NEVER promise "phir se koshish karti hoon" unless you actually call run_desktop_pilot right now!`;
-                            deliverToVoiceWhenIdle(`pilot_status_${Date.now()}`, statusMsg, false);
-                          }
-                        } catch (err: any) {
-                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, status: "error", error: err?.message || String(err) });
-                        }
-                      })();
+                      void handleRunDesktopPilot({
+                        session,
+                        fc,
+                        apiKey,
+                        sessionEpisodeId,
+                        clientWs,
+                        isClientClosed: () => isClientClosed,
+                        lastDirectAppActionAt: () => lastDirectAppActionAt,
+                        setLastPilotStartAt: (ts) => { lastPilotStartAt = ts; },
+                        getLastPilotCheckpoint: () => lastPilotCheckpoint,
+                        setLastPilotCheckpoint: (cp) => { lastPilotCheckpoint = cp; },
+                        resolveBenKeyPool: () => resolveBenKeyPool(),
+                        runGeminiVisionPrompt,
+                        deliverToVoiceWhenIdle,
+                        sendSafeToolResponse
+                      });
                     } else if (TELEGRAM_EXTRA_TOOL_NAMES.has(fc.name)) {
                       (async () => {
                         try {
