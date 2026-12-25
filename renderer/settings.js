@@ -89,6 +89,7 @@ for (const tab of tabs) {
       void loadHealth();
       void loadLogs();
       void loadSlot3State();
+      void loadProceduresScorecard();
       syncLogAutoRefresh();
     } else {
       stopLogAutoRefresh();
@@ -512,6 +513,114 @@ async function loadSlot3State() {
 
 document.querySelector('#btn-slot3-refresh')?.addEventListener('click', () => {
   void loadSlot3State();
+});
+
+async function loadProceduresScorecard() {
+  const summaryEl = document.querySelector('#procedures-summary');
+  const listEl = document.querySelector('#procedures-list');
+  if (!summaryEl || !listEl) return;
+  try {
+    const data = await request('/api/procedures');
+    const c = data.counts || {};
+    summaryEl.textContent = c.total
+      ? `Total: ${c.total} · Verified: ${c.verified || 0} · Draft: ${c.draft || 0} · Weak: ${c.weak || 0} · Stale: ${c.stale || 0}`
+      : 'No procedures learned yet.';
+    const items = Array.isArray(data.scorecard) ? data.scorecard : [];
+    if (items.length === 0) {
+      listEl.textContent = 'Run Pilot tasks to start learning reusable procedures automatically.';
+      return;
+    }
+    listEl.innerHTML = '';
+    for (const p of items) {
+      const row = document.createElement('div');
+      row.className = 'slot3-item';
+      row.style.display = 'flex';
+      row.style.flexDirection = 'column';
+      row.style.gap = '6px';
+
+      const top = document.createElement('div');
+      top.style.display = 'flex';
+      top.style.justifyContent = 'space-between';
+      top.style.alignItems = 'center';
+      top.style.gap = '8px';
+
+      const title = document.createElement('strong');
+      title.textContent = `${p.name} (v${p.version}) · ${p.status.toUpperCase()}`;
+      const metrics = document.createElement('small');
+      metrics.textContent = p.total_runs > 0
+        ? `Success ${p.success_rate_pct}% (${p.success_count}/${p.total_runs}) · Takeover ${p.takeover_rate_pct}%`
+        : 'No replay runs yet';
+      top.append(title, metrics);
+
+      const meta = document.createElement('small');
+      const weakText = p.weakest_step
+        ? ` · Weakest step_id=${p.weakest_step.step_id} (${p.weakest_step.fail_count} fail)`
+        : '';
+      meta.textContent = `${p.scope} · ${p.locale} · ${p.embedding_model}${weakText}`;
+
+      const btns = document.createElement('div');
+      btns.className = 'vault-actions';
+
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'action vault-secondary';
+      toggleBtn.textContent = p.status === 'disabled' ? 'Enable' : 'Disable';
+      toggleBtn.addEventListener('click', async () => {
+        toggleBtn.disabled = true;
+        try {
+          await request(`/api/procedures/${encodeURIComponent(p.id)}/toggle`, post({ enabled: p.status === 'disabled' }));
+          await loadProceduresScorecard();
+        } catch (err) {
+          showFeedback(err?.message || 'Could not toggle procedure.', true);
+          toggleBtn.disabled = false;
+        }
+      });
+
+      const reverifyBtn = document.createElement('button');
+      reverifyBtn.type = 'button';
+      reverifyBtn.className = 'action';
+      reverifyBtn.textContent = 'Re-verify';
+      reverifyBtn.hidden = p.status === 'verified';
+      reverifyBtn.addEventListener('click', async () => {
+        reverifyBtn.disabled = true;
+        try {
+          await request(`/api/procedures/${encodeURIComponent(p.id)}/reverify`, post({}));
+          showFeedback(`Procedure '${p.name}' marked verified.`);
+          await loadProceduresScorecard();
+        } catch (err) {
+          showFeedback(err?.message || 'Could not re-verify procedure.', true);
+          reverifyBtn.disabled = false;
+        }
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'action vault-secondary';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', async () => {
+        delBtn.disabled = true;
+        try {
+          await request(`/api/procedures/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
+          showFeedback(`Deleted procedure '${p.name}'.`);
+          await loadProceduresScorecard();
+        } catch (err) {
+          showFeedback(err?.message || 'Could not delete procedure.', true);
+          delBtn.disabled = false;
+        }
+      });
+
+      btns.append(toggleBtn, reverifyBtn, delBtn);
+      row.append(top, meta, btns);
+      listEl.appendChild(row);
+    }
+  } catch (err) {
+    summaryEl.textContent = 'Could not load procedures.';
+    listEl.textContent = `Offline or error (${err?.message || 'unavailable'}).`;
+  }
+}
+
+document.querySelector('#btn-procedures-refresh')?.addEventListener('click', () => {
+  void loadProceduresScorecard();
 });
 
 document.querySelector('#log-file-select')?.addEventListener('change', () => {

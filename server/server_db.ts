@@ -1,10 +1,14 @@
 import initSqlJs, { Database } from "sql.js";
 import fs from "fs";
 import path from "path";
+import crypto from "crypto";
 import { fileURLToPath } from "url";
 import { dataFile } from "./server_paths";
 import { Memory, MemoryCategory, MemoryEpisode } from "./src/lib/memoryTypes";
 import { GeminiKeyPool, resolveGeminiKeyPool } from "./key_vault";
+import { dbWriter } from "./db_writer";
+
+export { dbWriter };
 
 export type DbRecoveryState = "NORMAL" | "RESTORED_FROM_BACKUP" | "FRESH_DB_CREATED";
 export let dbRecoveryState: DbRecoveryState = "NORMAL";
@@ -15,8 +19,7 @@ function getDbPath(): string {
 let dbInstance: Database | null = null;
 let initPromise: Promise<Database> | null = null;
 
-// Debounced disk flush to maximize SQLite write performance without blocking
-let saveTimer: NodeJS.Timeout | null = null;
+// Debounced disk flush routed through the single serialized DbWriter queue (500ms debounce + exit flushSync).
 let lastBackupRotateAtMs = 0;
 const BACKUP_ROTATE_INTERVAL_MS = 30_000;
 
@@ -99,12 +102,11 @@ export function flushToDiskSync(): void {
 }
 
 export function scheduleSave(): void {
-  if (saveTimer) clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    saveTimer = null;
-    flushToDiskSync();
-  }, 100);
+  dbWriter.scheduleFlush();
 }
+
+// Bind singleton DbWriter to this module's sql.js lifecycle.
+dbWriter.bind(getDb, flushToDiskSync);
 
 /**
  * Initializes SQLite database connection, applies schema, and handles one-time migration.
@@ -316,6 +318,63 @@ export async function getDb(): Promise<Database> {
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_agent_jobs_started ON agent_jobs(started_at);
+
+      -- Procedure Memory v2.2 (Qwen strictly excluded via CHECK constraint on scope)
+      CREATE TABLE IF NOT EXISTS learned_procedures (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        version INTEGER NOT NULL DEFAULT 1,
+        scope TEXT NOT NULL CHECK (scope IN ('pilot', 'desktop', 'engineering')),
+        kind TEXT NOT NULL CHECK (kind IN ('playbook', 'recipe', 'script')),
+        embedding_model TEXT NOT NULL,
+        locale TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        intent_examples_json TEXT NOT NULL,
+        param_patterns_json TEXT NOT NULL,
+        params_json TEXT NOT NULL,
+        steps_json TEXT NOT NULL,
+        pitfalls_json TEXT NOT NULL,
+        script_path TEXT,
+        status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'verified', 'deprecated', 'disabled')),
+        total_runs INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        takeover_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_fails INTEGER NOT NULL DEFAULT 0,
+        distinct_ok_params_json TEXT NOT NULL DEFAULT '[]',
+        embedding TEXT,
+        last_run_at TEXT,
+        last_verified_at TEXT,
+        updated_at TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_lp_status_scope ON learned_procedures(status, scope);
+
+      CREATE TABLE IF NOT EXISTS procedure_step_stats (
+        procedure_id TEXT NOT NULL,
+        step_id TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        ok_count INTEGER NOT NULL DEFAULT 0,
+        fail_count INTEGER NOT NULL DEFAULT 0,
+        last_error TEXT,
+        last_failed_at TEXT,
+        PRIMARY KEY (procedure_id, step_id),
+        FOREIGN KEY (procedure_id) REFERENCES learned_procedures(id) ON DELETE CASCADE
+      );
+
+      CREATE TABLE IF NOT EXISTS procedure_runs (
+        id TEXT PRIMARY KEY,
+        procedure_id TEXT NOT NULL,
+        goal TEXT NOT NULL,
+        params_json TEXT,
+        outcome TEXT NOT NULL CHECK (outcome IN ('replay_ok', 'takeover_ok', 'failed', 'aborted', 'blocked_safety')),
+        failed_step_id TEXT,
+        duration_ms INTEGER,
+        error_summary TEXT,
+        created_at TEXT NOT NULL,
+        FOREIGN KEY (procedure_id) REFERENCES learned_procedures(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_pr_proc_created ON procedure_runs(procedure_id, created_at);
     `);
 
     // Ensure importance & learning embedding columns exist for legacy databases
@@ -1353,4 +1412,269 @@ export async function dbMarkStaleRunningAgentJobsInterrupted(): Promise<number> 
     }
   }
   return count;
+}
+
+// ---------------------------------------------------------------------------
+// Procedure Memory v2.2 — Schema Types, Hashing & Serialized CRUD Helpers
+// ---------------------------------------------------------------------------
+
+export type ProcedureScope = "pilot" | "desktop" | "engineering";
+export type ProcedureKind = "playbook" | "recipe" | "script";
+export type ProcedureStatus = "draft" | "verified" | "deprecated" | "disabled";
+export type ProcedureRunOutcome = "replay_ok" | "takeover_ok" | "failed" | "aborted" | "blocked_safety";
+
+export interface LearnedProcedureDbRow {
+  id: string;
+  name: string;
+  version: number;
+  scope: ProcedureScope;
+  kind: ProcedureKind;
+  embedding_model: string;
+  locale: string;
+  summary: string;
+  intent_examples_json: string;
+  param_patterns_json: string;
+  params_json: string;
+  steps_json: string;
+  pitfalls_json: string;
+  script_path: string | null;
+  status: ProcedureStatus;
+  total_runs: number;
+  success_count: number;
+  fail_count: number;
+  takeover_count: number;
+  consecutive_fails: number;
+  distinct_ok_params_json: string;
+  embedding: string | null;
+  last_run_at: string | null;
+  last_verified_at: string | null;
+  updated_at: string;
+  created_at: string;
+}
+
+export interface ProcedureStepStatRow {
+  procedure_id: string;
+  step_id: string;
+  attempts: number;
+  ok_count: number;
+  fail_count: number;
+  last_error: string | null;
+  last_failed_at: string | null;
+}
+
+export interface ProcedureRunRow {
+  id: string;
+  procedure_id: string;
+  goal: string;
+  params_json: string | null;
+  outcome: ProcedureRunOutcome;
+  failed_step_id: string | null;
+  duration_ms: number | null;
+  error_summary: string | null;
+  created_at: string;
+}
+
+function canonicalizeValue(val: unknown): unknown {
+  if (val === null || val === undefined) return null;
+  if (Array.isArray(val)) return val.map(canonicalizeValue);
+  if (typeof val === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      const v = (val as Record<string, unknown>)[k];
+      if (v !== undefined) sorted[k] = canonicalizeValue(v);
+    }
+    return sorted;
+  }
+  return val;
+}
+
+/**
+ * Deterministic 8-char SHA-256 prefix over canonical(expect|act|target).
+ * Including `expect` prevents stat collisions when identical controls (e.g. "Next")
+ * appear on consecutive screens in a multi-page flow.
+ */
+export function computeStepId(expect: unknown, act: unknown, target: unknown): string {
+  const payload = `${JSON.stringify(canonicalizeValue(expect))}|${JSON.stringify(canonicalizeValue(act))}|${JSON.stringify(canonicalizeValue(target))}`;
+  return crypto.createHash("sha256").update(payload).digest("hex").slice(0, 8);
+}
+
+/**
+ * Enforce version-agnostic procedure IDs (strip any accidental `_vN` suffix).
+ */
+export function normalizeProcedureId(rawId: string): string {
+  const cleaned = String(rawId || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .replace(/_v\d+$/i, "");
+  return cleaned || `proc_${Date.now()}`;
+}
+
+export async function dbUpsertLearnedProcedure(row: LearnedProcedureDbRow): Promise<void> {
+  const safeId = normalizeProcedureId(row.id);
+  await dbWriter.run(
+    `INSERT OR REPLACE INTO learned_procedures (
+      id, name, version, scope, kind, embedding_model, locale, summary,
+      intent_examples_json, param_patterns_json, params_json, steps_json, pitfalls_json,
+      script_path, status, total_runs, success_count, fail_count, takeover_count,
+      consecutive_fails, distinct_ok_params_json, embedding,
+      last_run_at, last_verified_at, updated_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+    [
+      safeId,
+      row.name,
+      Math.max(1, Number(row.version) || 1),
+      row.scope,
+      row.kind,
+      row.embedding_model,
+      row.locale,
+      row.summary,
+      row.intent_examples_json || "[]",
+      row.param_patterns_json || "[]",
+      row.params_json || "{}",
+      row.steps_json || "[]",
+      row.pitfalls_json || "[]",
+      row.script_path || null,
+      row.status || "draft",
+      Number(row.total_runs) || 0,
+      Number(row.success_count) || 0,
+      Number(row.fail_count) || 0,
+      Number(row.takeover_count) || 0,
+      Number(row.consecutive_fails) || 0,
+      row.distinct_ok_params_json || "[]",
+      row.embedding || null,
+      row.last_run_at || null,
+      row.last_verified_at || null,
+      row.updated_at || new Date().toISOString(),
+      row.created_at || new Date().toISOString()
+    ]
+  );
+}
+
+export async function dbGetLearnedProcedure(id: string): Promise<LearnedProcedureDbRow | null> {
+  const rows = await dbWriter.queryAll<LearnedProcedureDbRow>(
+    "SELECT * FROM learned_procedures WHERE id = ? LIMIT 1;",
+    [normalizeProcedureId(id)]
+  );
+  return rows[0] || null;
+}
+
+export async function dbListLearnedProcedures(
+  opts?: { scope?: ProcedureScope; status?: ProcedureStatus; limit?: number }
+): Promise<LearnedProcedureDbRow[]> {
+  const where: string[] = [];
+  const params: any[] = [];
+  if (opts?.scope) {
+    where.push("scope = ?");
+    params.push(opts.scope);
+  }
+  if (opts?.status) {
+    where.push("status = ?");
+    params.push(opts.status);
+  }
+  const lim = Math.min(Math.max(1, Number(opts?.limit) || 100), 500);
+  const sql = `SELECT * FROM learned_procedures${where.length ? " WHERE " + where.join(" AND ") : ""} ORDER BY updated_at DESC LIMIT ?;`;
+  params.push(lim);
+  return dbWriter.queryAll<LearnedProcedureDbRow>(sql, params);
+}
+
+export async function dbDeleteLearnedProcedure(id: string): Promise<boolean> {
+  const safeId = normalizeProcedureId(id);
+  const existing = await dbGetLearnedProcedure(safeId);
+  if (!existing) return false;
+  await dbWriter.transaction((db) => {
+    const s1 = db.prepare("DELETE FROM procedure_step_stats WHERE procedure_id = ?;");
+    s1.run([safeId]);
+    s1.free();
+    const s2 = db.prepare("DELETE FROM procedure_runs WHERE procedure_id = ?;");
+    s2.run([safeId]);
+    s2.free();
+    const s3 = db.prepare("DELETE FROM learned_procedures WHERE id = ?;");
+    s3.run([safeId]);
+    s3.free();
+  });
+  return true;
+}
+
+export async function dbRecordProcedureStepStat(
+  procedureId: string,
+  stepId: string,
+  ok: boolean,
+  error?: string
+): Promise<void> {
+  const safeId = normalizeProcedureId(procedureId);
+  const now = new Date().toISOString();
+  await dbWriter.run(
+    `INSERT INTO procedure_step_stats (procedure_id, step_id, attempts, ok_count, fail_count, last_error, last_failed_at)
+     VALUES (?, ?, 1, ?, ?, ?, ?)
+     ON CONFLICT(procedure_id, step_id) DO UPDATE SET
+       attempts = attempts + 1,
+       ok_count = ok_count + ?,
+       fail_count = fail_count + ?,
+       last_error = CASE WHEN ? = 1 THEN last_error ELSE ? END,
+       last_failed_at = CASE WHEN ? = 1 THEN last_failed_at ELSE ? END;`,
+    [
+      safeId,
+      stepId,
+      ok ? 1 : 0,
+      ok ? 0 : 1,
+      ok ? null : (error || "step failed").slice(0, 300),
+      ok ? null : now,
+      ok ? 1 : 0,
+      ok ? 0 : 1,
+      ok ? 1 : 0,
+      ok ? null : (error || "step failed").slice(0, 300),
+      ok ? 1 : 0,
+      ok ? null : now
+    ]
+  );
+}
+
+export async function dbGetProcedureStepStats(procedureId: string): Promise<ProcedureStepStatRow[]> {
+  return dbWriter.queryAll<ProcedureStepStatRow>(
+    "SELECT * FROM procedure_step_stats WHERE procedure_id = ? ORDER BY fail_count DESC, attempts DESC;",
+    [normalizeProcedureId(procedureId)]
+  );
+}
+
+export async function dbInsertProcedureRun(run: ProcedureRunRow): Promise<void> {
+  const safeProcId = normalizeProcedureId(run.procedure_id);
+  await dbWriter.transaction((db) => {
+    const ins = db.prepare(`
+      INSERT INTO procedure_runs (id, procedure_id, goal, params_json, outcome, failed_step_id, duration_ms, error_summary, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+    `);
+    ins.run([
+      run.id,
+      safeProcId,
+      run.goal.slice(0, 400),
+      run.params_json || null,
+      run.outcome,
+      run.failed_step_id || null,
+      run.duration_ms !== null && run.duration_ms !== undefined ? Math.round(run.duration_ms) : null,
+      run.error_summary ? run.error_summary.slice(0, 400) : null,
+      run.created_at || new Date().toISOString()
+    ]);
+    ins.free();
+    // Rolling cap: keep latest 200 procedure run logs to avoid unbounded DB growth.
+    db.run(`
+      DELETE FROM procedure_runs
+      WHERE id NOT IN (SELECT id FROM procedure_runs ORDER BY created_at DESC LIMIT 200);
+    `);
+  });
+}
+
+export async function dbListProcedureRuns(procedureId?: string, limit: number = 50): Promise<ProcedureRunRow[]> {
+  const lim = Math.min(Math.max(1, Number(limit) || 50), 200);
+  if (procedureId) {
+    return dbWriter.queryAll<ProcedureRunRow>(
+      "SELECT * FROM procedure_runs WHERE procedure_id = ? ORDER BY created_at DESC LIMIT ?;",
+      [normalizeProcedureId(procedureId), lim]
+    );
+  }
+  return dbWriter.queryAll<ProcedureRunRow>(
+    "SELECT * FROM procedure_runs ORDER BY created_at DESC LIMIT ?;",
+    [lim]
+  );
 }

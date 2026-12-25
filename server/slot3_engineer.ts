@@ -26,6 +26,8 @@ import { DATA_DIR } from "./server_paths";
 import { manageSchedulesAction } from "./cron_scheduler";
 import { keyMultiplexer, maskApiKey } from "./key_vault";
 import { saveAgentLearningSemantic, searchAgentLearningsSemantic } from "./server_memory";
+import { buildDegradedProceduresReport, getProcedureScriptsDir } from "./procedure_distiller";
+import { dbGetLearnedProcedure, dbUpsertLearnedProcedure } from "./server_db";
 
 const execFileAsync = promisify(execFile);
 
@@ -1835,6 +1837,26 @@ function buildSlot3ToolDeclarations() {
       }
     },
     {
+      name: "inspect_degraded_procedures",
+      description: "List degraded or weak learned UI procedures (draft/deprecated, <70% success, or frequent Vision takeovers) along with their weakest step_id and last_error so you can heal selectors or author helper scripts.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: { limit: { type: Type.INTEGER, description: "Max procedures to return (default 10)." } }
+      }
+    },
+    {
+      name: "link_procedure_script",
+      description: "Attach a verified helper script filename inside %APPDATA%\\MEERA\\skills\\scripts\\ to an existing learned procedure row.",
+      parameters: {
+        type: Type.OBJECT,
+        properties: {
+          procedure_id: { type: Type.STRING, description: "Version-agnostic procedure ID (e.g. 'proc_install_app')." },
+          script_filename: { type: Type.STRING, description: "Relative script filename under skills/scripts/ (e.g. 'fix_store.ps1')." }
+        },
+        required: ["procedure_id", "script_filename"]
+      }
+    },
+    {
       name: "inspect_media",
       description: "Visually inspect an image (.png/.jpg/.webp/.gif), inspect a PDF visually (charts/diagrams/pages), or listen to an audio file (.mp3/.wav/.ogg/.m4a) up to 12MB using Gemini multimodal perception.",
       parameters: {
@@ -2026,6 +2048,18 @@ export const BEN_TOOLKIT_CATALOG: BenToolkitCatalogItem[] = [
     params: '{"topic":"...","problem":"...","root_cause":"...","solution_pattern":"...","verified_cmd":"..."}'
   },
   {
+    name: "inspect_degraded_procedures",
+    category: "SELF_LEARNING",
+    when_to_use: "When healing weak or deprecated Pilot procedures — inspect weakest step_id and last_error.",
+    params: '{"limit":10}'
+  },
+  {
+    name: "link_procedure_script",
+    category: "SELF_LEARNING",
+    when_to_use: "Attach a verified helper script under skills/scripts/ to a learned procedure row.",
+    params: '{"procedure_id":"...","script_filename":"..."}'
+  },
+  {
     name: "propose_meera_update",
     category: "MEERA_SANDBOX_UPDATE",
     when_to_use: "ONLY for staging a sandbox-verified fix/proposal for MEERA's own codebase when user confirms.",
@@ -2109,6 +2143,29 @@ async function dispatchSharedBenToolkitTool(
         files_touched: String(tArgs.files_touched || "")
       }, ctx.keyPoolList[0]);
       return { handled: true, output: { ok: true, id: saved.id } };
+    }
+    case "inspect_degraded_procedures": {
+      const items = await buildDegradedProceduresReport(Number(tArgs.limit) || 10);
+      return { handled: true, output: { ok: true, scripts_dir: getProcedureScriptsDir(), degraded: items } };
+    }
+    case "link_procedure_script": {
+      const procId = String(tArgs.procedure_id || "").trim();
+      const rawFile = path.basename(String(tArgs.script_filename || "").trim());
+      if (!procId || !rawFile) {
+        return { handled: true, output: { ok: false, error: "procedure_id and script_filename are required." } };
+      }
+      const existing = await dbGetLearnedProcedure(procId);
+      if (!existing) {
+        return { handled: true, output: { ok: false, error: `Procedure '${procId}' not found.` } };
+      }
+      const fullScript = path.join(getProcedureScriptsDir(), rawFile);
+      if (!fs.existsSync(fullScript)) {
+        return { handled: true, output: { ok: false, error: `Script not found at ${fullScript}` } };
+      }
+      existing.script_path = rawFile;
+      existing.updated_at = new Date().toISOString();
+      await dbUpsertLearnedProcedure(existing);
+      return { handled: true, output: { ok: true, procedure_id: existing.id, script_path: rawFile } };
     }
     case "inspect_media": {
       const mediaPath = resolvePathAgainstRoot(String(tArgs.path || ""), ctx.workingDir);

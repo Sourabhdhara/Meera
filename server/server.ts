@@ -12,6 +12,8 @@ import { redactSecrets, sanitizeToolOutput, classifyDestructiveToolCall, isAffir
 import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
 import { matchFastPathCommand, getFastPathDedupeFamilyForTool, type FastPathMatch } from "./fast_path";
 import { runDesktopPilotLoop, cancelActiveDesktopPilot, isDesktopPilotRunning, shouldAutoResumePilotCheckpoint, type PilotCheckpoint } from "./pilot_mode";
+import { distillAndSaveProcedureTrace } from "./procedure_distiller";
+import { reembedStaleProcedures, runProcedureSqlAudit } from "./procedures";
 import {
   InputEngine,
   UIAutomationEngine,
@@ -53,7 +55,8 @@ import {
   formatSystemInstructionsWithMemories,
   processConversationSlice,
   synthesizeSessionEpisode,
-  callGeminiWithFallback
+  callGeminiWithFallback,
+  generateEmbedding
 } from "./server_memory";
 import {
   getDb,
@@ -69,6 +72,10 @@ import {
   dbInsertMeeraTranscript,
   dbGetRecentDialogueTurns,
   dbGetRecentAgentLearnings,
+  dbListLearnedProcedures,
+  dbGetLearnedProcedure,
+  dbUpsertLearnedProcedure,
+  dbDeleteLearnedProcedure,
   dbListAgentProposals,
   dbPurgeStaleProposals,
   dbListAgentSchedules,
@@ -1793,6 +1800,63 @@ async function startServer() {
       : voiceIdManager.forgetOwner();
     logCommand(`VOICE_ID_FORGET role=${role} name=${name || "-"} ok=${ok}`);
     res.json({ ok, status: voiceIdManager.getStatus() });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Procedure Memory v2.2 — Scorecard & Management API (Settings UI)
+  // ---------------------------------------------------------------------------
+  app.get("/api/procedures", async (_req, res) => {
+    try {
+      const report = await runProcedureSqlAudit(30);
+      res.json({ ok: true, ...report });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/procedures/:id/toggle", async (req, res) => {
+    try {
+      const id = String(req.params.id || "").trim();
+      const row = await dbGetLearnedProcedure(id);
+      if (!row) return res.status(404).json({ ok: false, error: "Procedure not found." });
+      const enable = Boolean(req.body?.enabled);
+      row.status = enable ? (row.success_count >= 2 ? "verified" : "draft") : "disabled";
+      row.updated_at = new Date().toISOString();
+      await dbUpsertLearnedProcedure(row);
+      logCommand(`PROCEDURE_TOGGLE id=${row.id} status=${row.status}`);
+      res.json({ ok: true, id: row.id, status: row.status });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/procedures/:id/reverify", async (req, res) => {
+    try {
+      const id = String(req.params.id || "").trim();
+      const row = await dbGetLearnedProcedure(id);
+      if (!row) return res.status(404).json({ ok: false, error: "Procedure not found." });
+      row.status = "verified";
+      row.consecutive_fails = 0;
+      row.last_verified_at = new Date().toISOString();
+      row.updated_at = row.last_verified_at;
+      await dbUpsertLearnedProcedure(row);
+      logCommand(`PROCEDURE_REVERIFY id=${row.id}`);
+      res.json({ ok: true, id: row.id, status: row.status });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || String(e) });
+    }
+  });
+
+  app.delete("/api/procedures/:id", async (req, res) => {
+    try {
+      const id = String(req.params.id || "").trim();
+      const deleted = await dbDeleteLearnedProcedure(id);
+      if (!deleted) return res.status(404).json({ ok: false, error: "Procedure not found." });
+      logCommand(`PROCEDURE_DELETE id=${id}`);
+      res.json({ ok: true, id });
+    } catch (e: any) {
+      res.status(500).json({ ok: false, error: e?.message || String(e) });
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -6196,12 +6260,34 @@ async function startServer() {
                             ? resumeCheckpoint.goal
                             : goal;
                           const appOrWindow = rawApp || resumeCheckpoint?.appOrWindow;
+                          // Only generate a query embedding when at least one learned procedure exists (0 overhead when empty!).
+                          let pilotQueryEmbedding: number[] | null = null;
+                          if (!resumeCheckpoint) {
+                            const existingProcs = await dbListLearnedProcedures({ scope: "pilot", limit: 1 }).catch(() => []);
+                            if (existingProcs.length > 0) {
+                              pilotQueryEmbedding = await generateEmbedding(apiKey, effectiveGoal).catch(() => null);
+                            }
+                          }
                           logCommand(`DESKTOP_PILOT start${resumeCheckpoint ? " [RESUME_CHECKPOINT]" : ""}: ${effectiveGoal.slice(0, 140)}`);
                           const result = await runDesktopPilotLoop({
                             goal: effectiveGoal,
                             appOrWindow,
                             maxSteps,
                             resumeCheckpoint,
+                            queryEmbedding: pilotQueryEmbedding,
+                            locale: "hi-IN",
+                            onTraceCompleted: (trace) => {
+                              // Async post-reply distillation: NEVER blocks Live Voice or Pilot completion!
+                              const distillKey = resolveBenKeyPool().apiKeys[0] || apiKey;
+                              setImmediate(() => {
+                                void distillAndSaveProcedureTrace(trace, {
+                                  apiKey: distillKey,
+                                  locale: "hi-IN",
+                                  scope: "pilot",
+                                  onLog: (evName, data) => logLiveTrace(evName, { session: sessionEpisodeId, ...(data || {}) })
+                                }).catch(() => {});
+                              });
+                            },
                             callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 8500),
                             onProgress: (ev) => {
                               if (clientWs.readyState === WebSocket.OPEN) {
@@ -7609,7 +7695,19 @@ async function startServer() {
     // Pre-warm Voice ID ONNX session & violet-rose click HUD daemon in background on boot.
     void voiceIdManager.warmup();
     void new InputEngine().warmupPointerHud();
+    // Background re-embedder for any learned procedures missing vectors or stamped with an old model ID.
+    const bootEmbedKey = getGeminiKeyPool()?.keys?.[0] || "";
+    if (bootEmbedKey) {
+      void reembedStaleProcedures(bootEmbedKey)
+        .then((r) => {
+          if (r.updated > 0) console.log(`[Procedures] Re-embedded ${r.updated}/${r.checked} procedure(s) with ${r.model}.`);
+        })
+        .catch(() => {});
+    }
   });
+
+  let lastProcedureAuditAtMs = 0;
+  const PROCEDURE_AUDIT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 
   const cronTicker = setInterval(async () => {
     if (cronTickBusy) return;
@@ -7618,6 +7716,15 @@ async function startServer() {
       // Maintenance: Cleanup stale proposals
       const purged = await dbPurgeStaleProposals();
       if (purged > 0) console.log(`[Maintenance] Purged ${purged} stale proposal records.`);
+
+      // Maintenance: 0-LLM Procedure Memory SQL Audit (every 6h)
+      if (Date.now() - lastProcedureAuditAtMs >= PROCEDURE_AUDIT_INTERVAL_MS) {
+        lastProcedureAuditAtMs = Date.now();
+        const audit = await runProcedureSqlAudit(30).catch(() => null);
+        if (audit && (audit.counts.weak > 0 || audit.counts.stale > 0 || audit.counts.model_mismatch > 0)) {
+          logCommand(`PROCEDURE_AUDIT total=${audit.counts.total} verified=${audit.counts.verified} weak=${audit.counts.weak} stale=${audit.counts.stale} model_mismatch=${audit.counts.model_mismatch}`);
+        }
+      }
 
       const schedules = await dbListAgentSchedules(50);
       const nowMs = Date.now();

@@ -23,6 +23,16 @@ import {
 // 1. Vector Mathematics & Semantic Operations (MRL Optimized)
 // ---------------------------------------------------------------------------
 
+export const EMBEDDING_MODEL_ID = "gemini-embedding-2";
+
+/**
+ * Returns the exact active embedding model ID used for vector storage and matching.
+ * Never returns placeholder strings — version-gated procedure matching depends on this.
+ */
+export function getEmbeddingModelId(): string {
+  return EMBEDDING_MODEL_ID;
+}
+
 /**
  * Matryoshka Dimension for high-speed sub-linear vector search.
  * Google's gemini-embedding-2 preserves >98.5% precision at 768 dimensions

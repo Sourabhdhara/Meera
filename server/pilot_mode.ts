@@ -6,6 +6,12 @@
 
 import screenshotDesktop from "screenshot-desktop";
 import { BaseTool, InputEngine, ScreenEngine, UIAutomationEngine, WindowEngine, filterClickableSomElements, type UIElement } from "./desktop/index";
+import {
+  applyProcedureRunOutcome,
+  routeGoalToProcedure,
+  runProcedure,
+  type StepTraceSnapshot
+} from "./procedures";
 
 export type PilotActionType =
   | "click_uia"
@@ -77,6 +83,15 @@ export interface DesktopPilotOptions {
   appOrWindow?: string;
   maxSteps?: number;
   resumeCheckpoint?: PilotCheckpoint | null;
+  queryEmbedding?: number[] | null;
+  locale?: string;
+  onTraceCompleted?: (trace: {
+    goal: string;
+    history: string[];
+    snapshots: StepTraceSnapshot[];
+    windowTitle: string;
+    stepsExecuted: number;
+  }) => void;
   callVision: (prompt: string, imgBuf: Buffer, mimeType: string, timeoutMs?: number) => Promise<string>;
   onProgress?: (ev: {
     step: number;
@@ -315,6 +330,8 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
     sourceHwnd: number;
   } | null = null;
   let lastStepSwitchedWindow = false;
+  const traceSnapshots: StepTraceSnapshot[] = [];
+  let handoffProcedure: { id: string; params: Record<string, string>; failedStepId?: string; startedAt: number } | null = null;
 
   opts.onLog?.("DESKTOP_PILOT_STARTED", {
     id: token.id,
@@ -331,7 +348,109 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
     void inputEng.warmupPointerHud();
     void uiaEng.warmup();
 
-    if (opts.appOrWindow && opts.appOrWindow.trim()) {
+    // Procedure Memory v2.2 Fast Path (0-LLM deterministic replay for verified or safe trial drafts)
+    if (!resumeCp) {
+      const route = await routeGoalToProcedure(goal, {
+        scope: "pilot",
+        locale: opts.locale,
+        queryEmbedding: opts.queryEmbedding
+      }).catch(() => ({ mode: "pilot_normal" as const, reason: "router_error" }));
+
+      if (route.mode === "pilot_hint") {
+        stallWarning = route.hint;
+        opts.onLog?.("PROCEDURE_HINT", { id: token.id, procedureId: route.procedure.id, similarity: Number(route.similarity.toFixed(3)) });
+      } else if (route.mode === "runner_verified" || route.mode === "runner_trial") {
+        const isTrial = route.mode === "runner_trial";
+        opts.onLog?.("PROCEDURE_RUNNER_START", {
+          id: token.id,
+          procedureId: route.procedure.id,
+          mode: route.mode,
+          similarity: Number(route.similarity.toFixed(3))
+        });
+        const runnerRes = await runProcedure(route.procedure, goal, route.params, {
+          getSnapshot: async () => {
+            const d = await uiaEng.getForegroundElements();
+            return { hwnd: d.hwnd, title: d.title, elements: d.elements || [], texts: d.texts || [] };
+          },
+          focusWindow: (q) => winEng.focus(q),
+          launchApp: (a) => sysEng.launch(a),
+          click: async (cx, cy, clicks, meta) => {
+            const cr = await inputEng.click(cx, cy, "left", clicks, true, meta);
+            return { ok: cr.ok, aborted: cr.aborted, error: cr.ok ? undefined : cr.result };
+          },
+          typeText: async (text, clear, submit) => {
+            if (clear) {
+              await inputEng.pressHotkey("ctrl+a");
+              await sleep(35);
+              await inputEng.pressHotkey("backspace");
+              await sleep(35);
+            }
+            const tr = await inputEng.typeText(text);
+            if (!tr.ok) return { ok: false, error: tr.result };
+            if (submit) {
+              await sleep(40);
+              await inputEng.pressHotkey(submit);
+            }
+            return { ok: true };
+          },
+          pressHotkey: async (keys) => {
+            const hr = await inputEng.pressHotkey(keys);
+            return { ok: hr.ok, error: hr.ok ? undefined : hr.result };
+          },
+          scroll: async (clicks, over) => {
+            if (over) {
+              await inputEng.moveMouse(over.cx, over.cy, { label: `Hover ${over.label}`.slice(0, 40), state: "moving" });
+              await sleep(60);
+            }
+            const sr = await inputEng.scroll(clicks);
+            return { ok: sr.ok, error: sr.ok ? undefined : sr.result };
+          },
+          isCancelled: () => token.cancelled,
+          onLog: (ev, data) => opts.onLog?.(ev, { id: token.id, ...(data || {}) })
+        });
+
+        history.push(...runnerRes.history);
+        stepsExecuted += runnerRes.stepsExecuted;
+
+        if (runnerRes.status === "replay_ok") {
+          sysEng.invalidateInstalledAppsCatalog();
+          await applyProcedureRunOutcome(route.procedure.id, goal, route.params, "replay_ok", {
+            durationMs: runnerRes.durationMs
+          }).catch(() => {});
+          opts.onLog?.("PROCEDURE_REPLAY_OK", { id: token.id, procedureId: route.procedure.id, trial: isTrial, steps: runnerRes.stepsExecuted, durationMs: runnerRes.durationMs });
+          return {
+            ok: true,
+            status: "completed",
+            stepsExecuted,
+            summary: `Completed via ${isTrial ? "trial" : "verified"} procedure '${route.procedure.name}' (0 LLM).`,
+            history
+          };
+        }
+        if (runnerRes.status === "aborted") {
+          await applyProcedureRunOutcome(route.procedure.id, goal, route.params, "aborted", {
+            durationMs: runnerRes.durationMs
+          }).catch(() => {});
+          return { ok: false, status: "aborted_by_user", stepsExecuted, summary: "Procedure aborted by user.", history };
+        }
+        if (runnerRes.status === "blocked_safety") {
+          await applyProcedureRunOutcome(route.procedure.id, goal, route.params, "blocked_safety", {
+            durationMs: runnerRes.durationMs,
+            errorSummary: runnerRes.error
+          }).catch(() => {});
+          return { ok: false, status: "needs_user_confirmation", stepsExecuted, summary: runnerRes.error || "Safety gate paused replay.", history };
+        }
+        // Seamless mid-step handoff to Pilot Vision LLM (never restart from scratch!)
+        handoffProcedure = {
+          id: route.procedure.id,
+          params: route.params,
+          failedStepId: runnerRes.failedStepId,
+          startedAt: Date.now()
+        };
+        stallWarning = `Procedure '${route.procedure.name}' handed off at step ${(runnerRes.failedStepIndex ?? 0) + 1}: ${runnerRes.error || "screen mismatch"}. Continue cleanly from the CURRENT screen state.`;
+      }
+    }
+
+    if (!handoffProcedure && opts.appOrWindow && opts.appOrWindow.trim()) {
       const target = opts.appOrWindow.trim();
       const focusRes = await winEng.focus(target);
       if (focusRes.ok) {
@@ -639,6 +758,19 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         const stepLabel = plan.label || targetUiaEl?.name?.slice(0, 36) || plan.action;
         if (plan.action === "done") {
           sysEng.invalidateInstalledAppsCatalog();
+          if (handoffProcedure) {
+            // Track separately from replay_ok so true 0-LLM rate stays honest!
+            await applyProcedureRunOutcome(handoffProcedure.id, goal, handoffProcedure.params, "takeover_ok", {
+              failedStepId: handoffProcedure.failedStepId,
+              durationMs: Date.now() - handoffProcedure.startedAt
+            }).catch(() => {});
+            handoffProcedure = null;
+          }
+          if (opts.onTraceCompleted && traceSnapshots.length > 0) {
+            try {
+              opts.onTraceCompleted({ goal, history: [...history], snapshots: [...traceSnapshots], windowTitle: winTitle, stepsExecuted });
+            } catch {}
+          }
           opts.onLog?.("DESKTOP_PILOT_STEP", { id: token.id, step: stepsExecuted, action: "done", label: stepLabel, windowTitle: winTitle.slice(0, 60) });
           return {
             ok: true,
@@ -685,6 +817,17 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         }
 
         stepsExecuted++;
+        traceSnapshots.push({
+          stepIndex: stepsExecuted - 1,
+          windowTitle: winTitle,
+          elements: (uiaData.elements || []).slice(0, 120).map((e) => ({
+            name: e.name,
+            type: e.type,
+            auto_id: e.auto_id,
+            is_enabled: e.is_enabled
+          })),
+          texts: (uiaData.texts || []).slice(0, 20)
+        });
         opts.onLog?.("DESKTOP_PILOT_STEP", {
           id: token.id,
           step: stepsExecuted,
@@ -854,6 +997,14 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
       }
     }
 
+    if (handoffProcedure) {
+      await applyProcedureRunOutcome(handoffProcedure.id, goal, handoffProcedure.params, "failed", {
+        failedStepId: handoffProcedure.failedStepId,
+        durationMs: Date.now() - handoffProcedure.startedAt,
+        errorSummary: "Pilot takeover reached max_steps without completing."
+      }).catch(() => {});
+      handoffProcedure = null;
+    }
     return {
       ok: false,
       status: "max_steps_reached",
