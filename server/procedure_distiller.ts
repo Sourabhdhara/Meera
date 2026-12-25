@@ -17,7 +17,7 @@
 import path from "path";
 import fs from "fs";
 import { DATA_DIR } from "./server_paths";
-import { callExtLlmText, isExtLlmConfigured } from "./ext_llm";
+import { callExtLlmText, callQwenNvidiaText, isBenLlmConfigured, isExtLlmConfigured } from "./ext_llm";
 import {
   computeStepId,
   dbGetProcedureStepStats,
@@ -187,60 +187,121 @@ export async function distillAndSaveProcedureTrace(
     return { ok: false, action: "skipped", reason: "empty_trace" };
   }
 
-  // Call LLM: injected override -> Groq (ext_llm.ts) -> skip cleanly if unconfigured
-  const prompt = buildDistillerPrompt(trace, scope, locale);
-  let raw: string | null = null;
-  try {
+  // Helper: Groq first -> NVIDIA NIM (qwen/qwen4-35b-a3b) fallback -> never silent!
+  const invokeLlm = async (promptText: string): Promise<string | null> => {
     if (opts.llmGenerate) {
-      raw = await opts.llmGenerate(prompt, DISTILL_SYSTEM_PROMPT);
-    } else if (isExtLlmConfigured()) {
-      raw = await callExtLlmText({
+      return await opts.llmGenerate(promptText, DISTILL_SYSTEM_PROMPT);
+    }
+    if (isExtLlmConfigured()) {
+      try {
+        const gRaw = await callExtLlmText({
+          system: DISTILL_SYSTEM_PROMPT,
+          prompt: promptText,
+          jsonMode: true,
+          temperature: 0.1,
+          timeoutMs: 12000
+        });
+        if (gRaw) return gRaw;
+      } catch (gErr: any) {
+        opts.onLog?.("PROCEDURE_DISTILL_GROQ_TO_NVIDIA", { error: String(gErr?.message || gErr).slice(0, 140) });
+      }
+    }
+    if (isBenLlmConfigured()) {
+      return await callQwenNvidiaText({
         system: DISTILL_SYSTEM_PROMPT,
-        prompt,
+        prompt: promptText,
         jsonMode: true,
         temperature: 0.1,
-        timeoutMs: 12000
+        timeoutMs: 20000
       });
     }
-  } catch (err: any) {
-    opts.onLog?.("PROCEDURE_DISTILL_LLM_ERROR", { error: err?.message || String(err) });
-    return { ok: false, action: "skipped", reason: err?.message || "llm_error" };
+    return null;
+  };
+
+  // Up to 2 attempts: initial distill + 1 self-repair retry using exact v2.2 validator errors.
+  const basePrompt = buildDistillerPrompt(trace, scope, locale);
+  let prompt = basePrompt;
+  let parsed: any = null;
+  let intentExamples: string[] = [];
+  let paramPatterns: string[] = [];
+  let paramsSchema: Record<string, ProcedureParamDef> = {};
+  let steps: ProcedureStep[] = [];
+  let pitfalls: string[] = [];
+  let lastRejectErrors: string[] = [];
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let raw: string | null = null;
+    try {
+      raw = await invokeLlm(prompt);
+    } catch (err: any) {
+      opts.onLog?.("PROCEDURE_DISTILL_LLM_ERROR", { attempt: attempt + 1, error: err?.message || String(err) });
+      return { ok: false, action: "skipped", reason: err?.message || "llm_error" };
+    }
+    if (!raw) {
+      opts.onLog?.("PROCEDURE_DISTILL_SKIPPED", { attempt: attempt + 1, reason: "no_llm_response" });
+      return { ok: false, action: "skipped", reason: "no_llm_response" };
+    }
+
+    const candidate = extractJsonObject(raw);
+    if (!candidate || typeof candidate !== "object") {
+      lastRejectErrors = ["Distiller output was not valid JSON."];
+      if (attempt === 0) {
+        prompt = `${basePrompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION:\n- ${lastRejectErrors.join("\n- ")}\nReturn ONLY valid JSON matching the schema.`;
+        continue;
+      }
+      opts.onLog?.("PROCEDURE_DISTILL_REJECTED", { goal: trace.goal.slice(0, 80), errors: lastRejectErrors });
+      return { ok: false, action: "rejected", errors: lastRejectErrors };
+    }
+
+    parsed = candidate;
+    intentExamples = Array.isArray(parsed.intent_examples)
+      ? parsed.intent_examples.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
+      : [];
+    paramPatterns = Array.isArray(parsed.param_patterns)
+      ? parsed.param_patterns.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
+      : [];
+    paramsSchema = parsed.params && typeof parsed.params === "object" ? parsed.params : {};
+    steps = normalizeDraftSteps(parsed.steps);
+    pitfalls = Array.isArray(parsed.pitfalls)
+      ? parsed.pitfalls.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
+      : [];
+
+    const hasRequiredParams = Object.values(paramsSchema).some((p) => p && p.required !== false);
+    const extractedFromGoal = extractParamsFailClosed(trace.goal, paramPatterns, paramsSchema);
+    const boundParams = extractedFromGoal || {};
+    const validation = validateDraftAgainstSnapshots(
+      { intent_examples: intentExamples, param_patterns: paramPatterns, params: paramsSchema, steps },
+      trace.snapshots,
+      boundParams
+    );
+    if (hasRequiredParams && !extractedFromGoal) {
+      validation.ok = false;
+      validation.errors.unshift(`param_patterns failed to extract required params from actual GOAL: "${trace.goal}"`);
+    }
+    if (validation.ok) {
+      lastRejectErrors = [];
+      break;
+    }
+
+    lastRejectErrors = validation.errors;
+    if (attempt === 0) {
+      opts.onLog?.("PROCEDURE_DISTILL_RETRY", { goal: trace.goal.slice(0, 80), errors: lastRejectErrors });
+      prompt =
+        `${basePrompt}\n\nPREVIOUS DRAFT FAILED STRICT v2.2 VALIDATION:\n` +
+        lastRejectErrors.map((e) => `- ${e}`).join("\n") +
+        `\n\nFix ALL errors above:\n` +
+        `1) Every intent_examples entry MUST match at least one param_patterns regex and capture all required params.\n` +
+        `2) Every step MUST have a strict verify predicate (text_visible / any_text_visible / text_gone / window_title_contains / element_enabled / process_running — NEVER ui_changed).\n` +
+        `3) Every step's act.target selector text MUST literally appear in that exact step's recorded UIA snapshot elements.\n` +
+        `Return ONLY the corrected valid JSON.`;
+      continue;
+    }
+    opts.onLog?.("PROCEDURE_DISTILL_REJECTED", { goal: trace.goal.slice(0, 80), errors: lastRejectErrors });
+    return { ok: false, action: "rejected", errors: lastRejectErrors };
   }
 
-  if (!raw) {
-    return { ok: false, action: "skipped", reason: "no_llm_response" };
-  }
-
-  const parsed = extractJsonObject(raw);
-  if (!parsed || typeof parsed !== "object") {
-    opts.onLog?.("PROCEDURE_DISTILL_REJECTED", { reason: "invalid_json" });
-    return { ok: false, action: "rejected", errors: ["Distiller output was not valid JSON."] };
-  }
-
-  const intentExamples: string[] = Array.isArray(parsed.intent_examples)
-    ? parsed.intent_examples.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
-    : [];
-  const paramPatterns: string[] = Array.isArray(parsed.param_patterns)
-    ? parsed.param_patterns.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
-    : [];
-  const paramsSchema: Record<string, ProcedureParamDef> = parsed.params && typeof parsed.params === "object" ? parsed.params : {};
-  const steps = normalizeDraftSteps(parsed.steps);
-  const pitfalls: string[] = Array.isArray(parsed.pitfalls)
-    ? parsed.pitfalls.map((x: any) => String(x || "").trim()).filter(Boolean).slice(0, 8)
-    : [];
-
-  // Bind params from the real goal for snapshot selector interpolation during dry-run
-  const boundParams = extractParamsFailClosed(trace.goal, paramPatterns, paramsSchema) || {};
-
-  // Validation Gates 1 (Trace-Snapshot Dry-Run), 2 (Pattern Self-Test), and 3 (Strict Verify)
-  const validation = validateDraftAgainstSnapshots(
-    { intent_examples: intentExamples, param_patterns: paramPatterns, params: paramsSchema, steps },
-    trace.snapshots,
-    boundParams
-  );
-  if (!validation.ok) {
-    opts.onLog?.("PROCEDURE_DISTILL_REJECTED", { goal: trace.goal.slice(0, 80), errors: validation.errors });
-    return { ok: false, action: "rejected", errors: validation.errors };
+  if (!parsed || lastRejectErrors.length > 0) {
+    return { ok: false, action: "rejected", errors: lastRejectErrors };
   }
 
   const activeModel = getEmbeddingModelId();

@@ -149,6 +149,7 @@ async function callOpenAiText(opts: {
   jsonMode?: boolean;
   temperature?: number;
   timeoutMs?: number;
+  extraBody?: Record<string, any>;
 }): Promise<string | null> {
   const messages: Array<{ role: "system" | "user"; content: string }> = [];
   if (opts.system && opts.system.trim()) {
@@ -168,7 +169,8 @@ async function callOpenAiText(opts: {
     const body: Record<string, any> = {
       model,
       messages,
-      temperature: typeof opts.temperature === "number" ? opts.temperature : 0.3
+      temperature: typeof opts.temperature === "number" ? opts.temperature : 0.3,
+      ...(opts.extraBody || {})
     };
     if (opts.jsonMode) {
       body.response_format = { type: "json_object" };
@@ -651,5 +653,37 @@ export async function callQwenNvidiaFallbackCompat(params: {
     tools: params.tools,
     timeoutMs: params.timeoutMs || 20000,
     onError: params.onError
+  });
+}
+
+const NVIDIA_DISTILL_MODELS = [
+  "nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "qwen/qwen4-35b-a3b"
+];
+
+/**
+ * Fast non-thinking NVIDIA NIM JSON/text call (used by Procedure Distiller fallback).
+ * Live verified: nemotron-3.5-super-vl-120b-a12b ~2.3s with enable_thinking=false.
+ */
+export async function callQwenNvidiaText(opts: {
+  system?: string;
+  prompt: string;
+  jsonMode?: boolean;
+  temperature?: number;
+  timeoutMs?: number;
+}): Promise<string | null> {
+  const cfg = cachedBenLlmConfig;
+  if (!cfg || cfg.provider !== "nvidia" || !cfg.apiKey) return null;
+  return callOpenAiText({
+    chatUrl: NVIDIA_CHAT_URL,
+    apiKey: cfg.apiKey,
+    models: NVIDIA_DISTILL_MODELS,
+    providerLabel: "NvidiaText",
+    system: opts.system,
+    prompt: opts.prompt,
+    jsonMode: opts.jsonMode,
+    temperature: opts.temperature,
+    timeoutMs: opts.timeoutMs || 20000,
+    extraBody: { chat_template_kwargs: { enable_thinking: false } }
   });
 }

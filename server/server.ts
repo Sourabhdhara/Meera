@@ -6210,7 +6210,7 @@ async function startServer() {
                                 }).catch(() => {});
                               });
                             },
-                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 8500),
+                            callVision: (prompt, buf, mime, timeoutMs) => runGeminiVisionPrompt(prompt, buf, mime, apiKey, timeoutMs || 15000),
                             onProgress: (ev) => {
                               if (clientWs.readyState === WebSocket.OPEN) {
                                 clientWs.send(JSON.stringify({
@@ -6259,7 +6259,7 @@ async function startServer() {
                                     ? `[DESKTOP_PILOT_PAUSED] status=max_steps_reached steps=${result.stepsExecuted} | Summary: "${result.summary}". Immediately tell the user aloud RIGHT NOW in 1 short natural sentence that Pilot paused partway and ask if they want to continue.`
                                     : result.status === "aborted_by_user"
                                       ? `[DESKTOP_PILOT_STOPPED] status=aborted_by_user steps=${result.stepsExecuted}. Tell the user aloud in 1 short sentence that Pilot stopped.`
-                                      : `[DESKTOP_PILOT_ERROR] status="${result.status}" steps=${result.stepsExecuted} | Summary: "${result.summary}". Tell the user aloud RIGHT NOW in 1 short sentence what went wrong.`;
+                                      : `[DESKTOP_PILOT_ERROR] status="${result.status}" steps=${result.stepsExecuted} | Summary: "${result.summary}". Tell the user aloud RIGHT NOW in 1 short sentence what went wrong — NEVER promise "phir se koshish karti hoon" unless you actually call run_desktop_pilot right now!`;
                             deliverToVoiceWhenIdle(`pilot_status_${Date.now()}`, statusMsg, false);
                           }
                         } catch (err: any) {

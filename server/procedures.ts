@@ -784,23 +784,37 @@ export function validateDraftAgainstSnapshots(
     if ("target" in step.act && step.act.type !== "focus_or_launch" && step.act.type !== "focus_window" && step.act.type !== "launch_app") {
       const sel = step.act.target as ProcedureSelector | undefined;
       if (sel && hasSelectorField(sel)) {
-        const snap = snapshots[i];
-        if (!snap) {
+        if (snapshots.length === 0) {
           errors.push(`Step ${i} has no recorded UIA snapshot for trace verification.`);
           continue;
         }
-        const fakeEls: UIElement[] = snap.elements.map((e, idx) => ({
-          id: idx + 1,
-          name: e.name,
-          type: e.type,
-          auto_id: e.auto_id,
-          is_enabled: e.is_enabled,
-          bounds: { x: 0, y: 0, width: 40, height: 20 },
-          cx: 20,
-          cy: 10
-        }));
-        const res = resolveProcedureSelector(fakeEls, sel, boundParams);
-        if (res.status === "not_found") {
+        const matchInSnap = (snap: StepTraceSnapshot): boolean => {
+          const fakeEls: UIElement[] = snap.elements.map((e, idx) => ({
+            id: idx + 1,
+            name: e.name,
+            type: e.type,
+            auto_id: e.auto_id,
+            is_enabled: e.is_enabled,
+            bounds: { x: 0, y: 0, width: 40, height: 20 },
+            cx: 20,
+            cy: 10
+          }));
+          return resolveProcedureSelector(fakeEls, sel, boundParams).status !== "not_found";
+        };
+        // Exact step snapshot first; if distilled trace dropped wait/hotkey/recover steps,
+        // verify forward in recorded snapshots (hallucinated selectors not in ANY snapshot still fail!).
+        const directSnap = snapshots[i];
+        let matched = Boolean(directSnap && matchInSnap(directSnap));
+        if (!matched) {
+          for (let sIdx = 0; sIdx < snapshots.length; sIdx++) {
+            if (sIdx === i) continue;
+            if (matchInSnap(snapshots[sIdx])) {
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) {
           errors.push(`Step ${i} selector not present in recorded UIA snapshot (possible hallucination).`);
         }
       }

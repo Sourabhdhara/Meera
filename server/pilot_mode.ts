@@ -679,16 +679,30 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         `{"thought":"...","actions":[{"action":"click_mark|click_uia|click_vision|double_click|right_click|type_text|paste_text|hotkey|scroll|launch_app|focus_window|wait|done|ask_user","mark_id":number,"uia_id":number,"over_uia_id":number,"over":"panel","x_norm":0-1000,"y_norm":0-1000,"label":"short HUD label","text":"...","clear":true,"scroll_clicks":-4,"reason":"...","needs_confirmation":false}]}`;
 
       let rawPlan = "";
-      try {
-        rawPlan = await opts.callVision(plannerPrompt, imgBuf, "image/jpeg", 8500);
-      } catch (vErr: any) {
+      let lastVisionErr: any = null;
+      for (let vAttempt = 0; vAttempt < 3; vAttempt++) {
+        if (token.cancelled) break;
+        try {
+          rawPlan = await opts.callVision(plannerPrompt, imgBuf, "image/jpeg", 15000);
+          lastVisionErr = null;
+          break;
+        } catch (vErr: any) {
+          lastVisionErr = vErr;
+          const vMsg = String(vErr?.message || vErr);
+          const isTransient = /timeout|abort|503|502|504|fetch failed|econnreset|etimedout|network/i.test(vMsg);
+          if (!isTransient || vAttempt === 2 || token.cancelled) break;
+          opts.onLog?.("DESKTOP_PILOT_VISION_RETRY", { id: token.id, step: stepsExecuted + 1, attempt: vAttempt + 1, error: vMsg.slice(0, 140) });
+          await sleep(900);
+        }
+      }
+      if (lastVisionErr && !token.cancelled) {
         return {
           ok: false,
           status: "error",
           stepsExecuted,
-          summary: `Desktop Pilot vision step ${stepsExecuted + 1} failed: ${vErr?.message || vErr}`,
+          summary: `Desktop Pilot vision step ${stepsExecuted + 1} failed after retries: ${lastVisionErr?.message || lastVisionErr}`,
           history,
-          error: vErr?.message || String(vErr)
+          error: lastVisionErr?.message || String(lastVisionErr)
         };
       }
       if (token.cancelled) {

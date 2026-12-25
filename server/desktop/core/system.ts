@@ -548,6 +548,9 @@ export class SystemEngine {
     };
   }
 
+  private uninstallInFlight = new Map<string, Promise<any>>();
+  private uninstallRecentOk = new Map<string, { at: number; res: any }>();
+
   public async uninstallApplication(rawName: string): Promise<{
     ok: boolean;
     verified_removed: boolean;
@@ -560,6 +563,37 @@ export class SystemEngine {
     const clean = String(rawName || "").trim();
     if (!clean) return { ok: false, verified_removed: false, error: "Application name is required." };
 
+    const dedupeKey = clean.toLowerCase().replace(/[\s\-_]/g, "");
+    const recent = this.uninstallRecentOk.get(dedupeKey);
+    if (recent && Date.now() - recent.at < 15_000) {
+      return { ...recent.res };
+    }
+    const existing = this.uninstallInFlight.get(dedupeKey);
+    if (existing) {
+      return { ...(await existing) };
+    }
+
+    const runPromise = this.uninstallApplicationImpl(clean).then((res) => {
+      if (res.ok) {
+        this.uninstallRecentOk.set(dedupeKey, { at: Date.now(), res });
+      }
+      return res;
+    }).finally(() => {
+      this.uninstallInFlight.delete(dedupeKey);
+    });
+    this.uninstallInFlight.set(dedupeKey, runPromise);
+    return { ...(await runPromise) };
+  }
+
+  private async uninstallApplicationImpl(clean: string): Promise<{
+    ok: boolean;
+    verified_removed: boolean;
+    app?: string;
+    method?: string;
+    package_family_name?: string;
+    result?: string;
+    error?: string;
+  }> {
     const liveApps = await this.fetchInstalledAppsLive();
     const q = clean.toLowerCase();
     const qNorm = q.replace(/[\s\-_]/g, "");
