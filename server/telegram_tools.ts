@@ -3,6 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { Type } from "@google/genai";
 import { redactSecrets, wrapUntrustedData } from "./safety";
+import { DATA_DIR } from "./server_paths";
 
 const TG_API_BASE = "https://api.telegram.org";
 const DEFAULT_DOWNLOAD_DIR = path.join(os.homedir(), "Downloads", "MEERA_Telegram");
@@ -33,21 +34,79 @@ const MIME_BY_EXT: Record<string, string> = {
   ".webm": "video/webm"
 };
 
-const lastSentMsgIdByChat = new Map<string, number>();
+const SENT_STORE_PATH = path.join(DATA_DIR, "telegram_sent_msgs.json");
+const MSG_TTL_MS = 48 * 60 * 60 * 1000;
+const sentMsgsByChat = new Map<string, Array<{ id: number; ts: number }>>();
+let sentStoreLoaded = false;
+
+function loadSentStore(): void {
+  if (sentStoreLoaded) return;
+  sentStoreLoaded = true;
+  try {
+    if (!fs.existsSync(SENT_STORE_PATH)) return;
+    const raw = JSON.parse(fs.readFileSync(SENT_STORE_PATH, "utf8"));
+    const cutoff = Date.now() - MSG_TTL_MS;
+    for (const [cid, arr] of Object.entries(raw || {})) {
+      if (!Array.isArray(arr)) continue;
+      const fresh = arr
+        .map((it: any) => ({ id: Number(it?.id || 0), ts: Number(it?.ts || 0) }))
+        .filter((it) => it.id > 0 && it.ts >= cutoff)
+        .slice(-100);
+      if (fresh.length > 0) sentMsgsByChat.set(cid, fresh);
+    }
+  } catch { }
+}
+
+function saveSentStore(): void {
+  try {
+    const obj: Record<string, Array<{ id: number; ts: number }>> = {};
+    const cutoff = Date.now() - MSG_TTL_MS;
+    for (const [cid, arr] of sentMsgsByChat.entries()) {
+      const fresh = arr.filter((it) => it.ts >= cutoff).slice(-100);
+      if (fresh.length > 0) obj[cid] = fresh;
+    }
+    fs.mkdirSync(path.dirname(SENT_STORE_PATH), { recursive: true });
+    fs.writeFileSync(SENT_STORE_PATH, JSON.stringify(obj), "utf8");
+  } catch { }
+}
 
 export function recordTelegramSentMsgId(chatId: string, messageId: number): void {
+  loadSentStore();
   const cid = String(chatId || "").trim();
   const mid = Number(messageId || 0);
   if (!cid || !Number.isFinite(mid) || mid <= 0) return;
-  lastSentMsgIdByChat.set(cid, mid);
-  if (lastSentMsgIdByChat.size > 100) {
-    const oldest = lastSentMsgIdByChat.keys().next().value;
-    if (oldest) lastSentMsgIdByChat.delete(oldest);
+  const list = (sentMsgsByChat.get(cid) || []).filter((it) => it.id !== mid);
+  list.push({ id: mid, ts: Date.now() });
+  sentMsgsByChat.set(cid, list.slice(-100));
+  if (sentMsgsByChat.size > 100) {
+    const oldest = sentMsgsByChat.keys().next().value;
+    if (oldest) sentMsgsByChat.delete(oldest);
   }
+  saveSentStore();
 }
 
 export function getLastTelegramSentMsgId(chatId: string): number {
-  return lastSentMsgIdByChat.get(String(chatId || "").trim()) || 0;
+  loadSentStore();
+  const list = sentMsgsByChat.get(String(chatId || "").trim()) || [];
+  return list.length > 0 ? list[list.length - 1].id : 0;
+}
+
+export function getAllTelegramSentMsgIds(chatId: string): number[] {
+  loadSentStore();
+  const cutoff = Date.now() - MSG_TTL_MS;
+  return (sentMsgsByChat.get(String(chatId || "").trim()) || [])
+    .filter((it) => it.ts >= cutoff)
+    .map((it) => it.id);
+}
+
+function removeTelegramSentMsgIds(chatId: string, ids: number[]): void {
+  loadSentStore();
+  const cid = String(chatId || "").trim();
+  const drop = new Set(ids);
+  const next = (sentMsgsByChat.get(cid) || []).filter((it) => !drop.has(it.id));
+  if (next.length > 0) sentMsgsByChat.set(cid, next);
+  else sentMsgsByChat.delete(cid);
+  saveSentStore();
 }
 
 export function expandLocalUserPath(rawPath: string): string {
@@ -281,13 +340,14 @@ export function getTelegramExtraToolDeclarations(): any[] {
     },
     {
       name: "telegram_delete_message",
-      description: "Delete one or multiple Telegram messages (bot's own messages within 48h, or any message in groups where bot is admin). Omit message_id/message_ids to delete the last sent message in chat.",
+      description: "DELETE FOR EVERYONE on Telegram (Bot API deletes for both sides within 48h, or any message in groups where bot is admin). When user says 'jo TUMNE bheje / sab delete kar do', call delete_all_sent=true directly — NEVER pick a message_id from telegram_get_updates (those are incoming user messages, NOT bot-sent!). Omit message_id to delete the last message MEERA sent.",
       parameters: {
         type: Type.OBJECT,
         properties: {
           chat_id: { type: Type.STRING, description: "Target Telegram chat_id or @username." },
           message_id: { type: Type.INTEGER, description: "Single message_id to delete." },
-          message_ids: { type: Type.ARRAY, items: { type: Type.INTEGER }, description: "Multiple message_ids (up to 100) to batch delete." }
+          message_ids: { type: Type.ARRAY, items: { type: Type.INTEGER }, description: "Multiple message_ids (up to 100) to batch delete." },
+          delete_all_sent: { type: Type.BOOLEAN, description: "Set true to delete ALL messages MEERA sent in this chat within the last 48h (Delete for everyone)." }
         },
         required: ["chat_id"]
       }
@@ -433,7 +493,13 @@ export async function executeTelegramExtraTool(
         const nextOffset = Number(updates[updates.length - 1].update_id) + 1;
         await callTelegramJson(token, "getUpdates", { offset: nextOffset, limit: 1, timeout: 0 });
       }
-      return { ok: true, count: formatted.length, updates: formatted };
+      return {
+        ok: true,
+        direction: "incoming_from_user",
+        note: "These are INCOMING messages sent TO the bot (NOT bot-sent messages). To delete messages MEERA sent, call telegram_delete_message(chat_id, delete_all_sent=true).",
+        count: formatted.length,
+        updates: formatted
+      };
     }
 
     case "telegram_send_media": {
@@ -464,16 +530,29 @@ export async function executeTelegramExtraTool(
     case "telegram_delete_message": {
       const chatId = String(args?.chat_id || "").trim();
       if (!chatId) return { ok: false, error: "chat_id is required." };
-      const idsRaw = Array.isArray(args?.message_ids) ? args.message_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0) : [];
+      const idsRaw = args?.delete_all_sent === true
+        ? getAllTelegramSentMsgIds(chatId)
+        : (Array.isArray(args?.message_ids) ? args.message_ids.map(Number).filter((n) => Number.isFinite(n) && n > 0) : []);
+      if (args?.delete_all_sent === true && idsRaw.length === 0) {
+        return {
+          ok: false,
+          error: "No tracked bot-sent message IDs found for this chat (messages sent before persistent tracking was enabled cannot be bulk-deleted via Bot API without their message_id)."
+        };
+      }
       if (idsRaw.length > 0) {
-        const res = await callTelegramJson(token, "deleteMessages", { chat_id: chatId, message_ids: idsRaw.slice(0, 100) });
-        return res.ok ? { ok: true, deleted_count: idsRaw.length, chat_id: chatId, message_ids: idsRaw.slice(0, 100) } : { ok: false, error: res.error };
+        const batch = idsRaw.slice(0, 100);
+        const res = await callTelegramJson(token, "deleteMessages", { chat_id: chatId, message_ids: batch });
+        if (res.ok) {
+          removeTelegramSentMsgIds(chatId, batch);
+          return { ok: true, deleted_for_everyone: true, deleted_count: batch.length, chat_id: chatId, message_ids: batch };
+        }
+        return { ok: false, error: res.error };
       }
       const msgId = Number(args?.message_id || 0) || getLastTelegramSentMsgId(chatId);
       if (!msgId) return { ok: false, error: "message_id is required (no recently sent Telegram message_id cached for this chat)." };
       const res = await callTelegramJson(token, "deleteMessage", { chat_id: chatId, message_id: msgId });
-      if (res.ok && getLastTelegramSentMsgId(chatId) === msgId) lastSentMsgIdByChat.delete(chatId);
-      return res.ok ? { ok: true, deleted: true, chat_id: chatId, message_id: msgId } : { ok: false, chat_id: chatId, message_id: msgId, error: res.error };
+      if (res.ok) removeTelegramSentMsgIds(chatId, [msgId]);
+      return res.ok ? { ok: true, deleted: true, deleted_for_everyone: true, chat_id: chatId, message_id: msgId } : { ok: false, chat_id: chatId, message_id: msgId, error: res.error };
     }
 
     case "telegram_react_message": {

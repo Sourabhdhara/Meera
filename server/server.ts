@@ -187,9 +187,8 @@ function registerMcpTools(rawTools: any[]): void {
     });
   }
 
-  if (activeConfigs.has("telegram") && !dynamicMcpTools.some((t: any) => t.name === "telegram_get_updates")) {
+  if (activeConfigs.has("telegram") && !dynamicMcpTools.some((t: any) => t.name === "telegram_send_message")) {
     dynamicMcpTools.push(
-      { name: "telegram_get_updates", description: "Fetch recent Telegram bot updates to find chat IDs after a user sends /start.", inputSchema: { type: Type.OBJECT, properties: { limit: { type: Type.NUMBER } } } },
       { name: "telegram_send_message", description: "Send a Telegram message to a numeric chat ID.", inputSchema: { type: Type.OBJECT, properties: { chat_id: { type: Type.STRING }, message: { type: Type.STRING } }, required: ["chat_id", "message"] } }
     );
   }

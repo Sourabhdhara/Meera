@@ -20,7 +20,7 @@ export function buildLiveFunctionDeclarations(params: BuildLiveToolsParams): any
     baseGeminiMcpTools
   } = params;
 
-  return [
+  const rawList = [
     {
       name: "stay_silent",
       ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
@@ -350,4 +350,11 @@ export function buildLiveFunctionDeclarations(params: BuildLiveToolsParams): any
       };
     })
   ];
+  const seenToolNames = new Set<string>();
+  return rawList.filter((decl: any) => {
+    const nm = String(decl?.name || "");
+    if (!nm || seenToolNames.has(nm)) return false;
+    seenToolNames.add(nm);
+    return true;
+  });
 }
