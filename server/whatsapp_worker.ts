@@ -40,6 +40,10 @@ export class WhatsAppIsolatedWorker {
   private pendingSyncNotes: string[] = [];
   private groqHistoryByChat = new Map<string, any[]>();
   private pendingQueueDepth = 0;
+  private inboundSeq = 0;
+  private latestInboundSeqByChat = new Map<string, number>();
+  private supersededMsgsByChat = new Map<string, string[]>();
+  private lastMeeraSyncAtByChat = new Map<string, number>();
   private activeSessionKey = "";
   private lastClosedRetryReason: "" | "quota" | "transient" = "";
   private turnSawComplete = false;
@@ -62,17 +66,37 @@ export class WhatsAppIsolatedWorker {
     return (m?.[1] || "__team__").trim();
   }
 
+  private extractMessageBody(promptText: string): string {
+    const m = promptText.match(/\|\s*message="([\s\S]*)"$/);
+    return (m?.[1] || "").trim();
+  }
+
+  private isInboundWhatsAppPrompt(promptText: string): boolean {
+    return /^\[WHATSAPP_INCOMING\]/i.test(promptText.trim());
+  }
+
   enqueue(promptText: string): Promise<string> {
     if (this.disposed || !promptText.trim()) return Promise.resolve("");
+    const chatKey = this.extractChatKey(promptText);
+    const isInbound = this.isInboundWhatsAppPrompt(promptText);
+    const enqueuedAt = Date.now();
+    const seq = isInbound ? ++this.inboundSeq : 0;
+    if (isInbound && chatKey !== "__team__") {
+      this.latestInboundSeqByChat.set(chatKey, seq);
+      if (this.latestInboundSeqByChat.size > 50) {
+        const oldestKey = this.latestInboundSeqByChat.keys().next().value;
+        if (oldestKey) this.latestInboundSeqByChat.delete(oldestKey);
+      }
+    }
     this.pendingQueueDepth++;
     if (this.pendingQueueDepth > 1) {
       this.deps.logTrace("WA_WORKER_QUEUED", {
-        chat_id: this.extractChatKey(promptText),
+        chat_id: chatKey,
         depth: this.pendingQueueDepth
       });
     }
     const run = this.queue
-      .then(() => this.runTurn(promptText))
+      .then(() => this.runTurn(promptText, { chatKey, isInbound, enqueuedAt, seq }))
       .catch((err: any) => {
         this.deps.logError(`WA_WORKER queue error: ${err?.message || err}`);
         return "";
@@ -92,6 +116,16 @@ export class WhatsAppIsolatedWorker {
     const clean = String(syncText || "").trim();
     if (this.disposed || !clean) {
       return Promise.resolve();
+    }
+    if (/Meera already replied in chat_id=/i.test(clean)) {
+      const syncChat = this.extractChatKey(clean);
+      if (syncChat && syncChat !== "__team__") {
+        this.lastMeeraSyncAtByChat.set(syncChat, Date.now());
+        if (this.lastMeeraSyncAtByChat.size > 50) {
+          const oldestKey = this.lastMeeraSyncAtByChat.keys().next().value;
+          if (oldestKey) this.lastMeeraSyncAtByChat.delete(oldestKey);
+        }
+      }
     }
     this.pendingSyncNotes.push(clean);
     if (this.pendingSyncNotes.length > 10) this.pendingSyncNotes.shift();
@@ -122,6 +156,9 @@ export class WhatsAppIsolatedWorker {
     this.disposed = true;
     this.pendingSyncNotes = [];
     this.groqHistoryByChat.clear();
+    this.latestInboundSeqByChat.clear();
+    this.supersededMsgsByChat.clear();
+    this.lastMeeraSyncAtByChat.clear();
     this.pendingQueueDepth = 0;
     if (this.activeTurnPostToolTimer) {
       clearTimeout(this.activeTurnPostToolTimer);
@@ -456,11 +493,65 @@ export class WhatsAppIsolatedWorker {
     return finalText;
   }
 
-  private async runTurn(promptText: string): Promise<string> {
+  private async runTurn(
+    promptText: string,
+    meta?: { chatKey: string; isInbound: boolean; enqueuedAt: number; seq: number }
+  ): Promise<string> {
     if (this.disposed) return "";
+    const nowMs = Date.now();
+    const chatKey = meta?.chatKey || this.extractChatKey(promptText);
+    const isInbound = meta?.isInbound ?? this.isInboundWhatsAppPrompt(promptText);
+    const queueDelayMs = meta?.enqueuedAt ? Math.max(0, nowMs - meta.enqueuedAt) : 0;
+
+    if (isInbound && chatKey !== "__team__") {
+      const meeraRepliedAt = this.lastMeeraSyncAtByChat.get(chatKey) || 0;
+      if (meta?.enqueuedAt && meeraRepliedAt > meta.enqueuedAt) {
+        this.supersededMsgsByChat.delete(chatKey);
+        this.deps.logTrace("WA_WORKER_SKIPPED_STALE", {
+          chat_id: chatKey,
+          reason: "meera_already_replied",
+          delayMs: queueDelayMs
+        });
+        return "";
+      }
+      const latestSeq = this.latestInboundSeqByChat.get(chatKey) || 0;
+      if (meta?.seq && latestSeq > meta.seq) {
+        const skippedBody = this.extractMessageBody(promptText);
+        if (skippedBody) {
+          const prev = this.supersededMsgsByChat.get(chatKey) || [];
+          prev.push(skippedBody.slice(0, 180));
+          if (prev.length > 5) prev.shift();
+          this.supersededMsgsByChat.set(chatKey, prev);
+        }
+        this.deps.logTrace("WA_WORKER_COALESCED", {
+          chat_id: chatKey,
+          seq: meta.seq,
+          latestSeq,
+          delayMs: queueDelayMs
+        });
+        return "";
+      }
+    }
+
+    const earlierMsgs = (isInbound && chatKey !== "__team__")
+      ? (this.supersededMsgsByChat.get(chatKey) || [])
+      : [];
+    if (earlierMsgs.length > 0) this.supersededMsgsByChat.delete(chatKey);
+
     const drainedNotes = this.pendingSyncNotes.splice(0);
-    const composedPrompt = drainedNotes.length > 0
-      ? `[RECENT MEERA SYNC UPDATES:\n${drainedNotes.join("\n")}\n]\n\n${promptText}`
+    const extraNotices: string[] = [];
+    if (earlierMsgs.length > 0) {
+      extraNotices.push(`[EARLIER MESSAGES FROM THIS SAME CHAT (answer together in ONE fresh reply, don't double-reply): ${earlierMsgs.map((m) => `"${m}"`).join(" -> ")}]`);
+    }
+    if (isInbound && queueDelayMs >= 15000) {
+      extraNotices.push(`[QUEUE_DELAY=${Math.round(queueDelayMs / 1000)}s: Call mcp_whatsapp_whatsapp_get_chat_messages(chat_id="${chatKey}", limit=8) BEFORE replying so you don't send an outdated answer!]`);
+    }
+    const prefixBlocks = [
+      ...(drainedNotes.length > 0 ? [`[RECENT MEERA SYNC UPDATES:\n${drainedNotes.join("\n")}\n]`] : []),
+      ...extraNotices
+    ];
+    const composedPrompt = prefixBlocks.length > 0
+      ? `${prefixBlocks.join("\n")}\n\n${promptText}`
       : promptText;
     this.currentPromptText = composedPrompt;
     this.currentTurnOutputText = "";

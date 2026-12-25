@@ -478,16 +478,6 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
       }
 
       let uiaData = await uiaEng.getForegroundElements();
-      if (uiaData.ok && uiaData.elements.some((e) => e.is_password)) {
-        opts.onLog?.("DESKTOP_PILOT_PASSWORD_BLOCKED", { id: token.id, step: stepsExecuted + 1 });
-        return {
-          ok: false,
-          status: "blocked_password",
-          stepsExecuted,
-          summary: "Paused safely: a password/credential field became visible on screen, so no screenshot was sent to cloud Vision.",
-          history
-        };
-      }
 
       let winTitle = uiaData.title || "(Unknown Foreground Window)";
 

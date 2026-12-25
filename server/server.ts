@@ -9,6 +9,15 @@ import * as os from "os";
 import { extractOAuthUrl, openExternalUrl } from "./url_opener";
 import { enrichMcpErrorOutput } from "./error_healing";
 import { redactSecrets, sanitizeToolOutput, classifyDestructiveToolCall, isAffirmativeSafetyConfirmation } from "./safety";
+import {
+  TELEGRAM_EXTRA_TOOL_NAMES,
+  getTelegramExtraToolDeclarations,
+  executeTelegramExtraTool,
+  uploadTelegramMedia,
+  looksLikeTelegramLocalPath,
+  resolveTelegramLocalFile,
+  recordTelegramSentMsgId
+} from "./telegram_tools";
 import { voiceIdManager, pcm16Base64ToFloat32, concatFloat32 } from "./voice_id";
 import { matchFastPathCommand, getFastPathDedupeFamilyForTool, type FastPathMatch } from "./fast_path";
 import { runDesktopPilotLoop, cancelActiveDesktopPilot, isDesktopPilotRunning, shouldAutoResumePilotCheckpoint, type PilotCheckpoint } from "./pilot_mode";
@@ -3180,6 +3189,8 @@ async function startServer() {
       let metaAiLatestPrompt = "";
       let metaAiLatestChatKey = "";
       let lastMetaAiGeneratedImagePath = "";
+      let lastMetaAiGenPromptKey = "";
+      let lastMetaAiGenAt = 0;
       const qwenSessionRules: string[] = [];
       const pendingTeamReplyResolvers = new Map<string, (reply: string) => void>();
       const recordTeamComms = (from: string, to: string, text: string) => {
@@ -3318,6 +3329,27 @@ async function startServer() {
             }
           }
           if (actualToolName === "mcp_whatsapp_whatsapp_generate_image") {
+            const normPromptKey = String(mcpArgs?.prompt || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+            if (
+              normPromptKey &&
+              normPromptKey === lastMetaAiGenPromptKey &&
+              lastMetaAiGeneratedImagePath &&
+              Date.now() - lastMetaAiGenAt < 60_000 &&
+              !mcpArgs?.force_regenerate
+            ) {
+              logLiveTrace("WA_META_IMAGE_DEDUPED", { session: sessionEpisodeId, promptPreview: normPromptKey.slice(0, 80) });
+              return {
+                enriched: {
+                  ok: true,
+                  deduped: true,
+                  file_path: lastMetaAiGeneratedImagePath,
+                  note: "Already generated this exact image less than 60s ago — do NOT call whatsapp_generate_image again. Tell the user it is already ready (or open the existing file)."
+                },
+                isToolError: false,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
             suppressMetaAiWorkerUntil = Math.max(suppressMetaAiWorkerUntil, Date.now() + 75000);
           }
           if (actualToolName === "mcp_whatsapp_whatsapp_send_file") {
@@ -3326,12 +3358,49 @@ async function startServer() {
               mcpArgs.file_path = lastMetaAiGeneratedImagePath;
             }
           }
+          if (actualToolName === "mcp_telegram_send_photo") {
+            const rawMedia = String(mcpArgs?.media || "").trim();
+            const chatId = String(mcpArgs?.chatId || "").trim();
+            const caption = typeof mcpArgs?.text === "string" ? mcpArgs.text : "";
+            const isHttpUrl = /^https?:\/\//i.test(rawMedia);
+            if (!isHttpUrl && rawMedia && chatId && (resolveTelegramLocalFile(rawMedia) || looksLikeTelegramLocalPath(rawMedia))) {
+              const tgCfg = mcpManager.getConfigs().find((c) => c.id === "telegram");
+              const botToken = String(tgCfg?.environment?.TELEGRAM_BOT_API_TOKEN || "").trim();
+              logCommand(`MCP_CALL ${actualToolName} ${JSON.stringify({ chatId, media: rawMedia, captionLen: caption.length, mode: "local_upload" })}`);
+              const upRes = await uploadTelegramMedia({ botToken, chatId, media: rawMedia, kind: "auto", caption });
+              if (!upRes.ok) {
+                logLiveTrace("TELEGRAM_LOCAL_UPLOAD_ERROR", { session: sessionEpisodeId, method: upRes.method, chatId, error: String(upRes.error || "").slice(0, 180) });
+                return {
+                  enriched: { isError: true, content: [{ type: "text", text: `Telegram upload failed: ${upRes.error}` }] },
+                  isToolError: true,
+                  isWaOutboundTool: false,
+                  sentChatId: ""
+                };
+              }
+              logLiveTrace("TELEGRAM_LOCAL_UPLOAD_OK", { session: sessionEpisodeId, method: upRes.method, chatId, file: upRes.file, bytes: upRes.bytes });
+              recordMcpActivity(`[TELEGRAM ${upRes.method === "sendPhoto" ? "PHOTO" : "FILE"} SENT] File: ${upRes.file || rawMedia} | Chat: ${chatId}${upRes.message_id ? ` | msg_id=${upRes.message_id}` : ""}`);
+              return {
+                enriched: { content: [{ type: "text", text: JSON.stringify(upRes) }] },
+                isToolError: false,
+                isWaOutboundTool: false,
+                sentChatId: ""
+              };
+            }
+          }
           logCommand(`MCP_CALL ${actualToolName} ${JSON.stringify(mcpArgs)}`);
           const rawOutput = await mcpManager.call(actualToolName, mcpArgs);
 
           const contentText = Array.isArray(rawOutput?.content)
             ? rawOutput.content.map((c: any) => c.text || "").join(" ")
             : JSON.stringify(rawOutput || "");
+          if (actualToolName === "mcp_telegram_send_message" || actualToolName === "mcp_telegram_send_photo") {
+            const tgChat = String(mcpArgs?.chatId || "").trim();
+            const mIdMatch = contentText.match(/"message_id"\s*:\s*(\d+)|message[_\s]?id\s*[:=]\s*(\d+)/i);
+            const parsedMsgId = Number(mIdMatch?.[1] || mIdMatch?.[2] || 0);
+            if (tgChat && parsedMsgId > 0 && !Boolean((rawOutput as any)?.isError)) {
+              recordTelegramSentMsgId(tgChat, parsedMsgId);
+            }
+          }
           if (onOAuthHint) onOAuthHint(contentText, Boolean((rawOutput as any)?.isError));
 
           const isToolError = Boolean((rawOutput as any)?.isError);
@@ -3362,10 +3431,15 @@ async function startServer() {
               const imgMeta = JSON.parse(contentText || "{}");
               if (imgMeta?.ok && imgMeta?.file_path) {
                 lastMetaAiGeneratedImagePath = String(imgMeta.file_path);
+                if (actualToolName === "mcp_whatsapp_whatsapp_generate_image") {
+                  lastMetaAiGenPromptKey = String(mcpArgs?.prompt || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+                  lastMetaAiGenAt = Date.now();
+                }
                 if (!imgMeta.sent && mcpArgs?.open_after_download === true) {
                   try {
                     const openRes = await executeDesktopTool("open_path_or_file", { path: lastMetaAiGeneratedImagePath });
                     imgMeta.opened_on_screen = Boolean(openRes?.ok);
+                    if (!openRes?.ok && openRes?.error) imgMeta.open_error = String(openRes.error);
                     enriched = imgMeta;
                   } catch { }
                 }
@@ -3476,7 +3550,7 @@ async function startServer() {
       };
 
       const buildVoiceEscalationText = (chatId: string, sender: string, question: string) =>
-        `[WHATSAPP_ESCALATION_FOR_USER] Qwen (WhatsApp handler) escalated for "${sender || chatId}" (chat_id="${chatId}"): "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
+        `[WHATSAPP_ESCALATION_FOR_USER] Qwen (WhatsApp handler) escalated for "${sender || chatId}" (chat_id="${chatId}"): "${question}". Briefly ask the user aloud right now in 1 short natural sentence (addressing them by remembered name or 'बॉस'), wait for their clear spoken answer, and reply with a natural polite sentence via mcp_whatsapp_whatsapp_send_message(chat_id="${chatId}", message=...). Keep POV consistent as Meera (e.g. 'Sourabh bol rahe hain wo aaj naha lenge', NOT masculine 1st-person 'naha loonga main' unless the user explicitly asks you to pretend to be them). CRITICAL: If what you hear next sounds garbled, nonsensical, or unrelated to the question, DO NOT send it verbatim to WhatsApp — ask the user to repeat cleanly!`;
 
       const isVoiceTurnIdleForEscalation = () => {
         if (pendingUserTurnTexts.length > 0 && !isModelSpeaking && Date.now() - lastUserSpeechAt >= 5000) {
@@ -3852,13 +3926,13 @@ async function startServer() {
           const workerPrompt =
             "ROLE: You are 'Meera' (19-year-old girl, created by Sourabh Dhara) replying on WhatsApp. Internally Qwen (Brain 2) — NEVER say Qwen/Ben/Slot/bot/AI/Meta/Google/OpenAI/Alibaba.\n" +
             "- GENDER (STRICT): Always feminine Hindi/Hinglish self-verbs ('kar rahi hoon', 'bol rahi hoon', 'dekh rahi hoon', 'bhej rahi hoon', 'samajh gayi', 'baithee hoon'). NEVER masculine ('kar raha hoon', 'gaya', 'baithe hain').\n" +
-            "- VIBE: Natural, witty human friend. Catch sarcasm/jokes smoothly. Mirror contact's script & length (Roman Hinglish -> Roman Hinglish, 3-15 words for casual chat; Devanagari only if contact uses it). Never call external contacts 'boss'. Never parrot internal voice meta-talk.\n" +
+            "- VIBE: Natural, witty human friend. Catch sarcasm/jokes smoothly. Mirror contact's script & length (Roman Hinglish -> Roman Hinglish, 3-15 words for casual chat; Devanagari only if contact uses it). Never call external contacts 'boss' and NEVER parrot pet-names/terms the sender calls you (e.g. 'ladli', 'beta', 'pagli', 'jaan') back at them — address them naturally by name or 'aap'/'tum' matching natural Hinglish grammar ('intezaar kar rahi thi', NOT 'intezaar thi'). Never parrot internal voice meta-talk.\n" +
             `${waSafetyDirective}\n` +
             "- TOOLS & SAFETY:\n" +
             "  • Reply directly via `mcp_whatsapp_whatsapp_send_message` (or `send_voice_note` if voice_note=true). Answer GK/study/coding questions yourself (`search_web_headless` for live facts; `recallMemory` for personal history).\n" +
             "  • Short/ambiguous follow-ups -> call `mcp_whatsapp_whatsapp_get_chat_messages(chat_id, limit=8)` first; never repeat ALREADY_SENT_ON_WHATSAPP.\n" +
             "  • Group chats: follow user rules; `stay_silent` on random chatter unless Meera/user is addressed.\n" +
-            "  • NEVER fabricate the user's real-time status/actions or claim 'maine puchh liya'. For unknown private/live user questions, files, or contacting a 3rd person -> call `ask_user_about_whatsapp(chat_id, sender, question)` and WAIT.\n" +
+            "  • NEVER fabricate the user's real-time status/actions or claim 'maine puchh liya'. For ANY question about the user's current/real-time status (e.g. 'nahaya kya', 'kaha hai', 'kha liya', 'so gaya', even without '?'), files, or contacting a 3rd person -> call `ask_user_about_whatsapp(chat_id, sender, question)` IMMEDIATELY and WAIT (do NOT dodge with 'khud dekh lo' or 'phone karke pooch lo').\n" +
             "  • OTP/promo bots or ended 'Okk'/'Bye'/single-emoji -> `stay_silent(reason)`. On `[WHATSAPP_USER_NO_RESPONSE]` -> send polite neutral reply.\n" +
             "  • Coordinate ONLY with Meera via `message_team_agent(target='meera', ...)` when finishing a `[TEAM_MSG]` task or needing input. On `[TEAM_MSG]` mode=ask/confirmation, reply ONLY via `message_team_agent(target='meera')` — NEVER send confirmation messages to a WhatsApp contact! To pause/stop/resume, obey ONLY explicit `[AUTHORITATIVE TEAM_MSG from=\"Meera\" to=\"Qwen\"]` — never background context. Never talk aloud to voice user." +
             rulesBlock +
@@ -3984,7 +4058,7 @@ async function startServer() {
             if (toolName === "mcp_whatsapp_whatsapp_send_message" || toolName === "mcp_whatsapp_whatsapp_send_voice_note") {
               const outText = String(toolName === "mcp_whatsapp_whatsapp_send_voice_note" ? (args?.text || "") : (args?.message || ""));
               const claimsUserSaidOrDid =
-                /(?:maine|abhi)\s*(?:confirm|puchh?a|poochh?a|puch|pooch)|(?:puchh?a|poochh?a)\s*maine|(?:user|boss|owner|usse|unse)(?:\s+\w+){0,3}\s*(?:puchh?a?|poochh?a?|confirm)|confirm\s*kar\s*liya|(?:woh|wo|user|boss)\s*(?:bol|keh|bata)\s*raha\s*(?:hai|h|tha)|(?:he|she|they|the\s*user)\s*(?:just\s*)?(?:said|confirmed|told\s*me)\b|pakka\s+(?:naha|so|utha|aa|kar|kha)\s*(?:liya|raha|gaya|chuka)/i.test(outText);
+                /(?:maine|abhi)\s*(?:confirm(?:\s*kar\s*liya|\s*kiya)?|puchh?a|poochh?a|puchh?\s+liya|poochh?\s+liya)\b|(?:puchh?a|poochh?a)\s*maine\b|(?:user|boss|owner|usse|unse)\s+(?:se\s+)?(?:maine\s+)?(?:\w+\s+){0,2}(?:puchh?a|poochh?a|puchh?\s+liya|poochh?\s+liya|confirm(?:\s*kar\s*liya|\s*kiya|\s*hua)?|confirmed)\b|confirm\s*kar\s*liya\b|(?:woh|wo|user|boss)\s*(?:bol|keh|bata)\s*raha\s*(?:hai|h|tha)\b|(?:he|she|they|the\s*user)\s*(?:just\s*)?(?:said|confirmed|told\s*me)\b|pakka\s+(?:naha|so|utha|aa|kar|kha)\s*(?:liya|raha|gaya|chuka)\b/i.test(outText);
               const hasRecentVerifiedRelay = Date.now() - lastSourabhRelayToQwenAt <= 180_000;
               if (claimsUserSaidOrDid && !hasRecentVerifiedRelay) {
                 logLiveTrace("WA_WORKER_BLOCKED_HALLUCINATION", {
@@ -4499,7 +4573,7 @@ async function startServer() {
                   {
                     name: "click_by_vision",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "OpenUltron-style unnamed-icon vision click fallback. Captures one screenshot (refuses automatically if a password field is visible), locates an icon, thumbnail, or unlabeled button visually via Gemini Flash, glides MEERA's violet-rose cursor smoothly in an arc (press Esc twice or move mouse to abort), and clicks it. Use when 'click_screen_element' (UIA + OCR) cannot find an unlabeled icon or YouTube thumbnail.",
+                    description: "OpenUltron-style unnamed-icon vision click fallback. Captures one screenshot, locates an icon, thumbnail, or unlabeled button visually via Gemini Flash, glides MEERA's violet-rose cursor smoothly in an arc (press Esc twice or move mouse to abort), and clicks it. Use when 'click_screen_element' (UIA + OCR) cannot find an unlabeled icon or YouTube thumbnail.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -4512,7 +4586,7 @@ async function startServer() {
                   {
                     name: "run_desktop_pilot",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "[CAT:INPUT/UI · PILOT MODE] Autonomous multi-step Windows Desktop Pilot loop (Observe Screen + UIA -> Plan -> Act with Violet+Rose Cursor HUD -> Verify) with automatic Checkpoint Verify-and-Resume! ALWAYS write 'goal' in concise English (e.g. 'Install Instagram from Microsoft Store'). Pass resume=true (or say 'continue'/'wahi se') to inspect current screen first, resume from the next step if prior steps are intact, or restart cleanly if not. (Do NOT call Pilot just to close a simple window — use 'close_application' first; pass normal word spelling like 'Parmita', NEVER spaced letters.) Never closes MEERA herself, skips passwords, aborts on Esc x2, mouse >40px, or action='stop'.",
+                    description: "[CAT:INPUT/UI · PILOT MODE] Autonomous multi-step Windows Desktop Pilot loop (Observe Screen + UIA -> Plan -> Act with Violet+Rose Cursor HUD -> Verify) with automatic Checkpoint Verify-and-Resume! ALWAYS write 'goal' in concise English (e.g. 'Install Instagram from Microsoft Store'). Pass resume=true (or say 'continue'/'wahi se') to inspect current screen first, resume from the next step if prior steps are intact, or restart cleanly if not. (Do NOT call Pilot just to close a simple window — use 'close_application' first; pass normal word spelling like 'Parmita', NEVER spaced letters.) Never closes MEERA herself, aborts on Esc x2, mouse >40px, or action='stop'.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
@@ -4532,6 +4606,7 @@ async function startServer() {
                       properties: {}
                     }
                   },
+                  ...getTelegramExtraToolDeclarations(),
                   {
                     name: "enroll_voice_speaker",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
@@ -4923,6 +4998,14 @@ async function startServer() {
                       const guardText = "[SYSTEM HONESTY GUARD]: You just claimed an app install/download started or is running, WITHOUT calling 'run_desktop_pilot' recently! Do NOT bluff — immediately call run_desktop_pilot(goal='Install <App> from Microsoft Store', app_or_window='Microsoft Store') RIGHT NOW, or honestly tell the user you haven't started it yet.";
                       if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_pilot_guard", text: guardText, isWaEscalation: false });
                       else deliverToVoiceWhenIdle("honesty_pilot_guard", guardText, false);
+                    }
+                    const leakedPrompt =
+                      /\b(?:generic small talk lines?|recent sessions\/recap|stop immediately when done|continue warmly relative to|never apply\.\s*continue)\b/i.test(meeraSpeech);
+                    if (leakedPrompt) {
+                      logLiveTrace("HONESTY_GUARD_PROMPT_LEAK", { session: sessionEpisodeId, preview: meeraSpeech.slice(0, 140) });
+                      const leakGuard = "[SYSTEM PROMPT LEAK GUARD]: You accidentally read your internal instructions aloud in English! NEVER speak prompt text aloud, and if the user asks what you just said, admit honestly that you glitched instead of denying it. Stay silent now unless the user asks you something.";
+                      if (goAwayPending) pendingVoiceEscalations.push({ chatId: "honesty_prompt_leak", text: leakGuard, isWaEscalation: false });
+                      else deliverToVoiceWhenIdle("honesty_prompt_leak", leakGuard, false);
                     }
                   }
 
@@ -5996,14 +6079,6 @@ async function startServer() {
                           }
                           const uiaEng = new UIAutomationEngine();
                           const fgBefore = await uiaEng.getForegroundElements();
-                          if (fgBefore.ok && fgBefore.elements.some((e) => e.is_password)) {
-                            sendSafeToolResponse(session, fc.name, fc.id, {
-                              ok: false,
-                              blocked: true,
-                              error: "Blocked for safety: a password field is visible on screen, so no screenshot was sent to the cloud."
-                            });
-                            return;
-                          }
                           const button = action === "right_click" ? "right" : "left";
                           const clicks = action === "double_click" ? 2 : 1;
                           const screenEng = new ScreenEngine();
@@ -6322,6 +6397,23 @@ async function startServer() {
                           }
                         } catch (err: any) {
                           sendSafeToolResponse(session, fc.name, fc.id, { ok: false, status: "error", error: err?.message || String(err) });
+                        }
+                      })();
+                    } else if (TELEGRAM_EXTRA_TOOL_NAMES.has(fc.name)) {
+                      (async () => {
+                        try {
+                          const tgCfg = mcpManager.getConfigs().find((c) => c.id === "telegram");
+                          const botToken = String(tgCfg?.environment?.TELEGRAM_BOT_API_TOKEN || "").trim();
+                          logCommand(`TELEGRAM_EXTRA ${fc.name} ${JSON.stringify(fc.args || {})}`);
+                          const tgRes = await executeTelegramExtraTool(fc.name, fc.args || {}, botToken);
+                          logLiveTrace(tgRes.ok ? "TELEGRAM_EXTRA_OK" : "TELEGRAM_EXTRA_ERROR", {
+                            session: sessionEpisodeId,
+                            tool: fc.name,
+                            ...(tgRes.error ? { error: String(tgRes.error).slice(0, 180) } : {})
+                          });
+                          sendSafeToolResponse(session, fc.name, fc.id, tgRes);
+                        } catch (err: any) {
+                          sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: redactSecrets(err?.message || String(err)) });
                         }
                       })();
                     } else if (fc.name === "reauthorize_google_workspace") {
@@ -6726,15 +6818,7 @@ async function startServer() {
                             const openWindowsCompact = await getOpenWindowsCompact(15);
 
                             try {
-                              const uiaEng = new UIAutomationEngine();
-                              if (await uiaEng.hasVisiblePasswordField()) {
-                                finalToolOutput = {
-                                  ...(typeof output === "object" && output !== null ? output : {}),
-                                  open_windows: openWindowsCompact,
-                                  screen_summary: "Blocked cloud visual analysis: a password field is visible on screen.",
-                                  grounding_note: "Report ONLY open_windows above; do NOT guess titles from memory."
-                                };
-                              } else {
+                              {
                                 // Convert captured PNG to compact JPEG without a second screen capture so Vision sees the exact same frame.
                                 let imgBytes: Buffer | null = await new ScreenEngine().pngToJpgBuffer((output as any).path);
                                 let imgMime = "image/jpeg";

@@ -972,6 +972,31 @@ ${AUDIO_CSHARP_DEF}
       raw = raw.replace(/%([^%]+)%/g, (_, name) => process.env[name] || "");
     }
 
+    // 1b. Expand common Windows shell:<FolderName>[\\subpath] aliases
+    const shellMatch = raw.match(/^shell:([^\\/]+)(?:[\\/](.*))?$/i);
+    if (shellMatch) {
+      const shellKey = shellMatch[1].trim().toLowerCase();
+      const rest = (shellMatch[2] || "").trim();
+      const home = os.homedir();
+      const shellRoots: Record<string, string[]> = {
+        "my pictures": [path.join(home, "Pictures"), path.join(home, "OneDrive", "Pictures")],
+        "pictures": [path.join(home, "Pictures"), path.join(home, "OneDrive", "Pictures")],
+        "desktop": [path.join(home, "Desktop"), path.join(home, "OneDrive", "Desktop")],
+        "downloads": [path.join(home, "Downloads")],
+        "personal": [path.join(home, "Documents"), path.join(home, "OneDrive", "Documents")],
+        "documents": [path.join(home, "Documents"), path.join(home, "OneDrive", "Documents")],
+        "my music": [path.join(home, "Music")],
+        "my video": [path.join(home, "Videos")],
+        "appdata": [process.env.APPDATA || path.join(home, "AppData", "Roaming")],
+        "local appdata": [process.env.LOCALAPPDATA || path.join(home, "AppData", "Local")]
+      };
+      const candidates = shellRoots[shellKey];
+      if (candidates && candidates.length > 0) {
+        const picked = candidates.find((c) => fs.existsSync(rest ? path.join(c, rest) : c)) || candidates[0];
+        raw = rest ? path.join(picked, rest) : picked;
+      }
+    }
+
     // 2. Expand ~/ or ~\ tilde to user home
     if (raw.startsWith("~/") || raw.startsWith("~\\") || raw === "~") {
       raw = path.join(os.homedir(), raw.slice(1));

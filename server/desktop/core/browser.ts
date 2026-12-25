@@ -513,14 +513,7 @@ export class BrowserEngine {
       };
     }
 
-    // Hard safety guard: never type into password / credential fields automatically
-    if (resolved.inputType === "password" || PASSWORD_FIELD_RX.test(`${resolved.label} ${args.field || ""}`)) {
-      return {
-        ok: false,
-        blocked: true,
-        result: `Blocked for safety: "${resolved.label}" is a password/credential field. Ask Sourabh to type it directly in the browser window.`
-      };
-    }
+    // Allow user-commanded typing into password/credential fields (browser_read keeps existing values masked as "***").
 
     const payload = String(args.text ?? "");
     if (resolved.tag === "select") {

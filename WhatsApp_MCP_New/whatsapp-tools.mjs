@@ -644,14 +644,27 @@ export const normalizeExtractedMedia = (media) => {
   return { ...media, mimetype, buf };
 };
 
+const expandUserDir = (dirPath) => {
+  let raw = String(dirPath || "").trim();
+  if (!raw) return WA_IMAGES_DEFAULT_DIR;
+  if (raw.includes("%")) {
+    raw = raw.replace(/%([^%]+)%/g, (_, name) => process.env[name] || "");
+  }
+  if (raw === "~" || raw.startsWith("~/") || raw.startsWith("~\\")) {
+    raw = path.join(os.homedir(), raw.slice(1));
+  }
+  return path.resolve(raw);
+};
+
 export async function saveMediaPayloadToFile(media, { targetDir = WA_IMAGES_DEFAULT_DIR, prefix = "wa_media", pruneTemp = false } = {}) {
   const norm = normalizeExtractedMedia(media);
   if (!norm) return null;
-  await fs.mkdir(targetDir, { recursive: true });
+  const resolvedDir = expandUserDir(targetDir);
+  await fs.mkdir(resolvedDir, { recursive: true });
   if (pruneTemp) void pruneVoiceTmpDir();
   const mimeType = String(norm.mimetype || "application/octet-stream");
   const ext = extFromMediaMime(mimeType) === ".bin" && /^audio\//i.test(mimeType) ? ".ogg" : extFromMediaMime(mimeType);
-  const filePath = path.join(targetDir, `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
+  const filePath = path.join(resolvedDir, `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}${ext}`);
   await fs.writeFile(filePath, norm.buf);
   return { filePath, mimeType };
 }

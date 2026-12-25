@@ -898,17 +898,6 @@ export async function runProcedure(
     }
 
     let snap = await deps.getSnapshot();
-    if (snap.elements.some((e) => e.is_password)) {
-      return {
-        status: "blocked_safety",
-        procedureId: proc.id,
-        stepsExecuted,
-        history: [...history, "Paused safely: password field visible."],
-        error: "Password field visible on screen.",
-        durationMs: Date.now() - startedAt,
-        windowTitle: snap.title
-      };
-    }
 
     // 1. skip_if (idempotent fast skip if already done)
     if (step.skip_if && await evaluatePredicate(step.skip_if, snap, params, deps.isProcessRunning)) {
