@@ -4511,7 +4511,7 @@ async function startServer() {
                   {
                     name: "run_desktop_pilot",
                     ...(useNonBlockingToolBehavior ? { behavior: Behavior.NON_BLOCKING } : {}),
-                    description: "[CAT:INPUT/UI · PILOT MODE] Autonomous multi-step Windows Desktop Pilot loop (Observe Screen + UIA -> Plan -> Act with Violet+Rose Cursor HUD -> Verify) with automatic Checkpoint Verify-and-Resume! Pass resume=true (or say 'continue'/'wahi se') to inspect current screen first, resume from the next step if prior steps are intact, or restart cleanly if not. (Do NOT call Pilot just to close a simple window — use 'close_application' first; pass normal word spelling like 'Parmita', NEVER spaced letters.) Never closes MEERA herself, skips passwords, aborts on Esc x2, mouse >40px, or action='stop'.",
+                    description: "[CAT:INPUT/UI · PILOT MODE] Autonomous multi-step Windows Desktop Pilot loop (Observe Screen + UIA -> Plan -> Act with Violet+Rose Cursor HUD -> Verify) with automatic Checkpoint Verify-and-Resume! ALWAYS write 'goal' in concise English (e.g. 'Install Instagram from Microsoft Store'). Pass resume=true (or say 'continue'/'wahi se') to inspect current screen first, resume from the next step if prior steps are intact, or restart cleanly if not. (Do NOT call Pilot just to close a simple window — use 'close_application' first; pass normal word spelling like 'Parmita', NEVER spaced letters.) Never closes MEERA herself, skips passwords, aborts on Esc x2, mouse >40px, or action='stop'.",
                     parameters: {
                       type: Type.OBJECT,
                       properties: {
