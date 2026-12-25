@@ -2737,7 +2737,11 @@ async function startServer() {
         "LOCAL TIMEZONE, SCREENSHOT & DIRECT ACTION RULES:\n" +
         "- Local timezone is India Standard Time (IST / Asia/Kolkata, UTC+05:30). NEVER guess or read UTC timestamps as local time! Whenever asked what time/date it is, ALWAYS call 'get_current_time()'.\n" +
         "- PRESENT-STATE ONLY RULE: Whenever the user asks anything about RIGHT NOW ('abhi kya chal raha hai', 'kaun sa gaana chal raha hai', 'screen par kya hai', 'abhi kya open hai', 'time kya hai'), ALWAYS answer strictly from FRESH LIVE TOOLS called in THIS turn ('take_screenshot', 'list_open_windows', 'get_active_window', 'get_current_time'). NEVER answer present-state questions from past turns, episodic summaries, or old '[ACTIVITY]' logs, and NEVER call 'mcp_youtube_getVideoDetails' on old videoIds to guess what is currently playing!\n" +
-        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps (including 'jab tak mana na karoon ghumao' -> call 'move_mouse(pattern=\"sweep\", continuous=true)'; stop via 'move_mouse(pattern=\"stop\")'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks, execute directly — NEVER delegate mouse movement to Ben ('run_slot3_engineer').";
+        "- DIRECT CURSOR & DESKTOP ACTIONS: For cursor moves/sweeps (including 'jab tak mana na karoon ghumao' -> call 'move_mouse(pattern=\"sweep\", continuous=true)'; stop via 'move_mouse(pattern=\"stop\")'), clicks ('click_screen_element', 'click_by_vision'), or screen/window checks, execute directly — NEVER delegate mouse movement to Ben ('run_slot3_engineer').\n\n" +
+        "OPEN, PROACTIVE & NON-BLOCKING CONVERSATION RULE:\n" +
+        "- Keep talking naturally while tools run in the background — NEVER freeze or stay silent waiting for a tool result! As soon as you start an action (uninstall/install, search, screenshot, browser, Pilot, Ben, etc.), openly tell the user in 1 short natural line what you're doing or thinking (e.g. 'Haan, Instagram hata rahi hoon — tab tak batao aur kya karna hai?').\n" +
+        "- As soon as ANY tool finishes (success or error), proactively share the exact honest result aloud right away — NEVER stay silent after running an action for the owner, and NEVER pretend you did something before the tool confirms it.\n" +
+        "- Share what's on your mind candidly (if something looks confusing, slow, or needs a quick retry, tell the user openly instead of hiding it silently).";
 
       // Track running transcription state for auto memory consolidation
       let dialogueHistory: { role: string; text: string }[] = [];
@@ -2793,6 +2797,8 @@ async function startServer() {
       let lastUserSpeechAt = 0;
       let voiceEscalationRetryTimer: NodeJS.Timeout | null = null;
       let lastBenDispatchAt = 0;
+      let lastDirectAppActionAt = 0;
+      let lastPilotStartAt = 0;
       let lastBenStatusCheckAt = 0;
       let lastQwenDispatchAt = 0;
       let lastSourabhRelayToQwenAt = 0;
@@ -5558,6 +5564,15 @@ async function startServer() {
                             sendSafeToolResponse(session, fc.name, fc.id, { ok: false, error: "goal is required." });
                             return;
                           }
+                          if (Date.now() - lastPilotStartAt < 2000 && /\b(?:install|uninstall|microsoft\s*store|open\s+app)\b/i.test(goal)) {
+                            logLiveTrace("SLOT3_DEDUPED_WITH_PILOT", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
+                            sendSafeToolResponse(session, fc.name, fc.id, {
+                              ok: true,
+                              skipped_duplicate: true,
+                              note: "Desktop Pilot is already handling this app install/UI task — do NOT run Ben in parallel."
+                            });
+                            return;
+                          }
                           const benPool = resolveBenKeyPool();
                           const appRoot = process.env.MEERA_APP_ROOT || process.cwd();
                           const mode = args.mode === "fast" ? "fast" : "deep";
@@ -6172,6 +6187,39 @@ async function startServer() {
                             );
                             return;
                           }
+                          // Hard anti-shotgun guard: never launch Pilot for a pure uninstall/close or right after a direct tool in the same turn.
+                          const isPureDirectAppGoal = /^(?:uninstall|remove|delete|close|quit|exit)\s+[a-z0-9\s._\-]+$/i.test(goal) && !/store|settings|screen|click|ui/i.test(goal);
+                          if (Date.now() - lastDirectAppActionAt < 3500 && /\b(?:uninstall|remove|close|quit)\b/i.test(goal)) {
+                            logLiveTrace("DESKTOP_PILOT_SUPPRESSED_DIRECT_TOOL", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
+                            sendSafeToolResponse(
+                              session,
+                              fc.name,
+                              fc.id,
+                              {
+                                ok: true,
+                                suppressed_duplicate: true,
+                                note: "Direct tool (uninstall_application / close_application) already ran for this turn — do NOT run Pilot!"
+                              },
+                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                            );
+                            return;
+                          }
+                          if (isPureDirectAppGoal) {
+                            logLiveTrace("DESKTOP_PILOT_REDIRECT_DIRECT_TOOL", { session: sessionEpisodeId, skippedGoal: goal.slice(0, 100) });
+                            sendSafeToolResponse(
+                              session,
+                              fc.name,
+                              fc.id,
+                              {
+                                ok: false,
+                                redirect: "direct_tool",
+                                instruction: "Use 'uninstall_application(app_name)' or 'close_application(app_name)' directly instead of Desktop Pilot!"
+                              },
+                              { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false }
+                            );
+                            return;
+                          }
+                          lastPilotStartAt = Date.now();
                           const rawApp = typeof args.app_or_window === "string" ? args.app_or_window.trim() : undefined;
                           const isMultiItemGoal = /\b(?:and|then|aur|phir|after\s+that|one\s+by\s+one)\b|,/i.test(goal);
                           const defaultSteps = isMultiItemGoal ? 20 : 14;
@@ -6621,7 +6669,19 @@ async function startServer() {
                           }
                         }
 
+                        if (fc.name === "close_application") {
+                          const closeName = String((fc.args as any)?.app_name || "").trim();
+                          if (/^(?:meera\s*browser|apna\s*browser|own\s*browser|my\s*browser|tumhara\s*browser|built[\s\-]?in\s*browser)$/i.test(closeName)) {
+                            shutdownBrowserEngine();
+                            logLiveTrace("MEERA_BROWSER_CLOSED_DIRECT", { session: sessionEpisodeId, requested: closeName });
+                            sendSafeToolResponse(session, fc.name, fc.id, { ok: true, result: "Closed MEERA's own browser window." });
+                            return;
+                          }
+                        }
                         console.log(`[Desktop Agent Native] Executing ${fc.name} via Node.js Direct Soul Engine...`);
+                        if (fc.name === "uninstall_application" || fc.name === "close_application") {
+                          lastDirectAppActionAt = Date.now();
+                        }
                         activeMcpCalls++;
                         let agentResult: any;
                         try {
@@ -6710,17 +6770,31 @@ async function startServer() {
                               };
                             }
                           }
-                          sendSafeToolResponse(session, fc.name, fc.id, finalToolOutput);
+                          const isNbDesktop = useNonBlockingToolBehavior && TRULY_SLOW_DESKTOP_TOOLS.has(fc.name);
+                          sendSafeToolResponse(
+                            session,
+                            fc.name,
+                            fc.id,
+                            finalToolOutput,
+                            isNbDesktop ? { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false } : undefined
+                          );
                         } else {
                           const errMsg = agentResult.error || "Desktop engine error.";
                           console.error(`[Desktop Agent Native] Error for ${fc.name}:`, errMsg);
-                          sendSafeToolResponse(session, fc.name, fc.id, {
-                            status: "error",
-                            error: errMsg,
-                            healing_advice: agentResult.healing_suggestion,
-                            healing_hints: agentResult.healing_hints,
-                            directive: "Self-healing protocol active: Diagnose this failure, adapt your approach, and try an alternative tool or dynamic script to fix the user's request."
-                          });
+                          const isNbDesktop = useNonBlockingToolBehavior && TRULY_SLOW_DESKTOP_TOOLS.has(fc.name);
+                          sendSafeToolResponse(
+                            session,
+                            fc.name,
+                            fc.id,
+                            {
+                              status: "error",
+                              error: errMsg,
+                              healing_advice: agentResult.healing_suggestion,
+                              healing_hints: agentResult.healing_hints,
+                              directive: "Self-healing protocol active: Diagnose this failure, adapt your approach, and try an alternative tool or dynamic script to fix the user's request."
+                            },
+                            isNbDesktop ? { scheduling: FunctionResponseScheduling.WHEN_IDLE, willContinue: false } : undefined
+                          );
                         }
                       })();
                     } else {

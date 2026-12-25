@@ -418,8 +418,9 @@ export function resolveProcedureSelector(
   }
 
   if (sel.name) {
-    const nmNorm = normalizeText(sel.name);
-    const res = pickSingle(candidates.filter((e) => normalizeText(e.name) === nmNorm));
+    const stripPunct = (s: string) => normalizeText(s).replace(/[.,:!?]+$/g, "").trim();
+    const nmNorm = stripPunct(sel.name);
+    const res = pickSingle(candidates.filter((e) => stripPunct(e.name) === nmNorm));
     if (res) return res;
   }
 
@@ -788,7 +789,7 @@ export function validateDraftAgainstSnapshots(
           errors.push(`Step ${i} has no recorded UIA snapshot for trace verification.`);
           continue;
         }
-        const matchInSnap = (snap: StepTraceSnapshot): boolean => {
+        const matchInSnap = (snap: StepTraceSnapshot, ignoreType = false): UIElement | null => {
           const fakeEls: UIElement[] = snap.elements.map((e, idx) => ({
             id: idx + 1,
             name: e.name,
@@ -799,23 +800,34 @@ export function validateDraftAgainstSnapshots(
             cx: 20,
             cy: 10
           }));
-          return resolveProcedureSelector(fakeEls, sel, boundParams).status !== "not_found";
+          const probeSel = ignoreType ? { ...sel, type: undefined } : sel;
+          const r = resolveProcedureSelector(fakeEls, probeSel, boundParams);
+          return r.status === "matched" ? r.element : (r.status === "ambiguous" ? fakeEls[0] : null);
         };
-        // Exact step snapshot first; if distilled trace dropped wait/hotkey/recover steps,
-        // verify forward in recorded snapshots (hallucinated selectors not in ANY snapshot still fail!).
-        const directSnap = snapshots[i];
-        let matched = Boolean(directSnap && matchInSnap(directSnap));
-        if (!matched) {
+        const findInTrace = (ignoreType: boolean): { found: boolean; el: UIElement | null } => {
+          const directSnap = snapshots[i];
+          if (directSnap) {
+            const dEl = matchInSnap(directSnap, ignoreType);
+            if (dEl) return { found: true, el: dEl };
+          }
           for (let sIdx = 0; sIdx < snapshots.length; sIdx++) {
             if (sIdx === i) continue;
-            if (matchInSnap(snapshots[sIdx])) {
-              matched = true;
-              break;
-            }
+            const el = matchInSnap(snapshots[sIdx], ignoreType);
+            if (el) return { found: true, el };
+          }
+          return { found: false, el: null };
+        };
+        let check = findInTrace(false);
+        if (!check.found && sel.type) {
+          // Ground-truth auto-sync: real element exists in trace snapshot, only LLM guessed wrong UIA type (e.g. Button vs ListItem).
+          const loose = findInTrace(true);
+          if (loose.found && loose.el?.type) {
+            sel.type = loose.el.type;
+            check = loose;
           }
         }
-        if (!matched) {
-          errors.push(`Step ${i} selector not present in recorded UIA snapshot (possible hallucination).`);
+        if (!check.found) {
+          errors.push(`Step ${i} selector ${JSON.stringify(sel)} not present in recorded UIA snapshot (possible hallucination).`);
         }
       }
     }

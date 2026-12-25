@@ -2,7 +2,7 @@ import { BaseTool } from "../base";
 
 export class OpenUrlTool extends BaseTool {
   name = "open_web_url";
-  description = "Opens a website URL or named website (e.g. 'openai', 'netflix', 'github', 'https://example.com') in the default browser. Dynamically resolves official URLs headless.";
+  description = "DEFAULT tool for opening any website URL or named site (e.g. 'youtube', 'openai', 'netflix', 'github') in the USER's default browser (Chrome/Edge). Always use this for normal 'open X' requests.";
 
   async run(args: { url: string }) {
     const res = await this.network.openUrl(args.url);
@@ -61,7 +61,7 @@ export class PlayYouTubeTool extends BaseTool {
 
 export class BrowserOpenTool extends BaseTool {
   name = "browser_open";
-  description = "Opens or navigates to any website/URL in MEERA's interactive login-persistent browser window (supports full DOM reading, clicking, typing, scrolling, and multi-tab control).";
+  description = "MEERA's OWN isolated automation browser (Edge/Chromium profile). ONLY use when the user EXPLICITLY asks to open in 'apne browser me' / 'MEERA browser' / 'own browser' or explicitly needs DOM automation. For normal 'YouTube kholo' / 'open site' requests, ALWAYS use 'open_web_url' instead!";
 
   async run(args: { url: string; new_tab?: boolean }) {
     if (!args?.url || !String(args.url).trim()) this.fail("url is required.");

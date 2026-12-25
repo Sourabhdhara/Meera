@@ -74,15 +74,20 @@ export function getProcedureScriptsDir(): string {
 }
 
 function buildCompactSnapshotDigest(snapshots: StepTraceSnapshot[]): string {
+  const priorityRe = /button|edit|listitem|hyperlink|menuitem|tabitem|combobox/i;
   return (snapshots || [])
     .slice(0, 12)
     .map((s) => {
-      const topEls = (s.elements || [])
-        .filter((e) => e.is_enabled && (e.name?.trim() || e.auto_id?.trim()))
-        .slice(0, 28)
-        .map((e) => `${e.type}(name=${JSON.stringify((e.name || "").slice(0, 40))}${e.auto_id ? `,id=${JSON.stringify(e.auto_id.slice(0, 32))}` : ""})`)
+      const filtered = (s.elements || []).filter((e) => e.is_enabled && (e.name?.trim() || e.auto_id?.trim()));
+      const sorted = [
+        ...filtered.filter((e) => priorityRe.test(e.type || "")),
+        ...filtered.filter((e) => !priorityRe.test(e.type || ""))
+      ];
+      const topEls = sorted
+        .slice(0, 40)
+        .map((e) => `${e.type}(name=${JSON.stringify((e.name || "").slice(0, 90))}${e.auto_id ? `,id=${JSON.stringify(e.auto_id.slice(0, 64))}` : ""})`)
         .join(", ");
-      const txts = (s.texts || []).slice(0, 8).map((t) => JSON.stringify(t.slice(0, 40))).join(", ");
+      const txts = (s.texts || []).slice(0, 10).map((t) => JSON.stringify(t.slice(0, 48))).join(", ");
       return `Step ${s.stepIndex} [win=${JSON.stringify((s.windowTitle || "").slice(0, 48))}]:\n  ELS: ${topEls || "(none)"}\n  TEXTS: ${txts || "(none)"}`;
     })
     .join("\n");
@@ -105,12 +110,12 @@ function extractJsonObject(raw: string): any | null {
 const DISTILL_SYSTEM_PROMPT =
   "You are MEERA's Procedure Distiller. Convert a successful Windows UI Pilot trace into a clean, reusable, parameterized JSON procedure draft.\n" +
   "STRICT RULES:\n" +
-  "1. NEVER invent or hallucinate selectors. Every act.target selector MUST match an element actually shown in that step's recorded ELS snapshot.\n" +
+  "1. NEVER invent or hallucinate selectors. Every act.target selector MUST match an element actually shown in that step's recorded ELS snapshot (use exact full name/auto_id from ELS, or name_contains like 'Install' / '{{app_name}}' — NEVER truncated text!).\n" +
   "2. NEVER include fixed pixel coordinates (x, y, cx, cy). Use semantic targets (auto_id, name, name_contains, name_regex, type).\n" +
-  "3. Parameterize dynamic values (e.g. app names, search queries) using {{param_name}} placeholders.\n" +
+  "3. Parameterize dynamic values (e.g. app names, search queries) using {{param_name}} placeholders. NEVER hardcode the sample app's literal name, subtitle, or rating text (e.g. 'Spotify - Music and Podcasts. Average rating...') in skip_if, verify, or act.target — for dynamic search/product cards ALWAYS use name_contains: '{{param_name}}'.\n" +
   "4. Provide BOTH English and Hinglish regexes in param_patterns using named capture groups (?<param_name>.+?), and ensure EVERY string in intent_examples matches at least one regex in param_patterns.\n" +
-  "5. Every step MUST have a strict verify predicate (text_visible, any_text_visible, text_gone, window_title_contains, element_enabled, or uia_exists). NEVER use ui_changed alone.\n" +
-  "6. Keep id version-agnostic snake_case (e.g. 'proc_install_app', NO '_v1' or '_v2' suffix).\n" +
+  "5. Every step MUST have a strict verify predicate (text_visible, any_text_visible, text_gone, window_title_contains, element_enabled, or uia_exists). NEVER use ui_changed alone. For download/install steps, use any_text_visible: ['Downloading','Installing','Queued','Cancel','Open'] with timeout_ms: 15000.\n" +
+  "6. For hotkey steps, ALWAYS set act.keys (e.g. 'win', 'enter', 'ctrl+f'). Keep id version-agnostic snake_case (e.g. 'proc_install_app', NO '_v1' or '_v2' suffix).\n" +
   "7. Output strict JSON only matching the requested schema.";
 
 export function buildDistillerPrompt(trace: PilotTracePayload, scope: ProcedureScope, locale: string): string {
@@ -127,14 +132,14 @@ export function buildDistillerPrompt(trace: PilotTracePayload, scope: ProcedureS
     `  "id": "proc_<short_snake_case>",\n` +
     `  "name": "<short human name>",\n` +
     `  "summary": "<1 concise sentence>",\n` +
-    `  "intent_examples": ["<2-4 realistic English/Hinglish examples>"],\n` +
-    `  "param_patterns": ["^(?<param>.+?)\\\\s+(?:...)$", "^(?:...)\\\\s+(?<param>.+?)$"],\n` +
+    `  "intent_examples": ["Open Microsoft Store and search for Instagram and install it", "Install Spotify from Microsoft Store", "Instagram install karo"],\n` +
+    `  "param_patterns": ["(?:open|launch).+?(?:search for|find)\\\\s+(?<app_name>.+?)\\\\s+and\\\\s+install", "^(?:install|download)\\\\s+(?<app_name>.+?)(?:\\\\s+from|$)", "^(?<app_name>.+?)\\\\s+(?:install|download)\\\\s+karo$"],\n` +
     `  "params": { "<param>": { "type": "string", "required": true } },\n` +
     `  "steps": [\n` +
     `    {\n` +
     `      "expect": { "window_title_contains": "..." },\n` +
     `      "skip_if": { "any_text_visible": ["..."] },\n` +
-    `      "act": { "type": "click_uia|double_click_uia|type_uia|hotkey|focus_or_launch|focus_window|launch_app|scroll", "target": { "name": "...", "type": "..." } },\n` +
+    `      "act": { "type": "click_uia|double_click_uia|type_uia|hotkey|focus_or_launch|focus_window|launch_app|scroll", "target": { "name": "...", "name_contains": "...", "type": "..." }, "text": "...", "keys": "win|enter|..." },\n` +
     `      "verify": { "any_text_visible": ["..."], "timeout_ms": 8000, "abort_check_ms": 250 },\n` +
     `      "on_verify_true": "next|done",\n` +
     `      "on_verify_false": "fail_to_pilot",\n` +
@@ -187,38 +192,38 @@ export async function distillAndSaveProcedureTrace(
     return { ok: false, action: "skipped", reason: "empty_trace" };
   }
 
-  // Helper: Groq first -> NVIDIA NIM (qwen/qwen4-35b-a3b) fallback -> never silent!
+  // Helper: prefer fast non-thinking NVIDIA Nemotron (~2.3s) for Distiller JSON; fallback to Groq.
   const invokeLlm = async (promptText: string): Promise<string | null> => {
     if (opts.llmGenerate) {
       return await opts.llmGenerate(promptText, DISTILL_SYSTEM_PROMPT);
     }
-    if (isExtLlmConfigured()) {
+    if (isBenLlmConfigured()) {
       try {
-        const gRaw = await callExtLlmText({
+        const nvRaw = await callQwenNvidiaText({
           system: DISTILL_SYSTEM_PROMPT,
           prompt: promptText,
           jsonMode: true,
           temperature: 0.1,
-          timeoutMs: 12000
+          timeoutMs: 20000
         });
-        if (gRaw) return gRaw;
-      } catch (gErr: any) {
-        opts.onLog?.("PROCEDURE_DISTILL_GROQ_TO_NVIDIA", { error: String(gErr?.message || gErr).slice(0, 140) });
+        if (nvRaw) return nvRaw;
+      } catch (nvErr: any) {
+        opts.onLog?.("PROCEDURE_DISTILL_NVIDIA_FALLBACK", { error: String(nvErr?.message || nvErr).slice(0, 140) });
       }
     }
-    if (isBenLlmConfigured()) {
-      return await callQwenNvidiaText({
+    if (isExtLlmConfigured()) {
+      return await callExtLlmText({
         system: DISTILL_SYSTEM_PROMPT,
         prompt: promptText,
         jsonMode: true,
         temperature: 0.1,
-        timeoutMs: 20000
+        timeoutMs: 12000
       });
     }
     return null;
   };
 
-  // Up to 2 attempts: initial distill + 1 self-repair retry using exact v2.2 validator errors.
+  // Up to 3 attempts: initial distill + up to 2 self-repair retries using exact v2.2 validator errors.
   const basePrompt = buildDistillerPrompt(trace, scope, locale);
   let prompt = basePrompt;
   let parsed: any = null;
@@ -229,7 +234,7 @@ export async function distillAndSaveProcedureTrace(
   let pitfalls: string[] = [];
   let lastRejectErrors: string[] = [];
 
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     let raw: string | null = null;
     try {
       raw = await invokeLlm(prompt);
@@ -245,7 +250,7 @@ export async function distillAndSaveProcedureTrace(
     const candidate = extractJsonObject(raw);
     if (!candidate || typeof candidate !== "object") {
       lastRejectErrors = ["Distiller output was not valid JSON."];
-      if (attempt === 0) {
+      if (attempt < 2) {
         prompt = `${basePrompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION:\n- ${lastRejectErrors.join("\n- ")}\nReturn ONLY valid JSON matching the schema.`;
         continue;
       }
@@ -269,6 +274,13 @@ export async function distillAndSaveProcedureTrace(
     const hasRequiredParams = Object.values(paramsSchema).some((p) => p && p.required !== false);
     const extractedFromGoal = extractParamsFailClosed(trace.goal, paramPatterns, paramsSchema);
     const boundParams = extractedFromGoal || {};
+    // Keep only intent_examples that strictly match param_patterns (never discard a whole valid procedure for 1 stray phrase).
+    if (hasRequiredParams && paramPatterns.length > 0 && intentExamples.length > 0) {
+      const matchedExamples = intentExamples.filter((ex) => extractParamsFailClosed(ex, paramPatterns, paramsSchema) !== null);
+      if (matchedExamples.length > 0) {
+        intentExamples = matchedExamples;
+      }
+    }
     const validation = validateDraftAgainstSnapshots(
       { intent_examples: intentExamples, param_patterns: paramPatterns, params: paramsSchema, steps },
       trace.snapshots,
@@ -278,14 +290,33 @@ export async function distillAndSaveProcedureTrace(
       validation.ok = false;
       validation.errors.unshift(`param_patterns failed to extract required params from actual GOAL: "${trace.goal}"`);
     }
+    // Automatic genericization guardrails (no hardcoded sample values, no empty hotkeys!)
+    const paramEntries = Object.entries(boundParams).filter(([, v]) => String(v || "").trim().length >= 3);
+    for (let si = 0; si < steps.length; si++) {
+      const st = steps[si];
+      if (st.act?.type === "hotkey" && !String((st.act as any).keys || "").trim()) {
+        validation.ok = false;
+        validation.errors.push(`Step ${si} hotkey is missing act.keys (e.g. "win", "enter", "ctrl+f").`);
+      }
+      if (paramEntries.length > 0) {
+        const stepJson = JSON.stringify({ skip_if: st.skip_if, verify: st.verify, act: st.act });
+        for (const [pk, pv] of paramEntries) {
+          const valEsc = String(pv).trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          if (new RegExp(`\\b${valEsc}\\b`, "i").test(stepJson)) {
+            validation.ok = false;
+            validation.errors.push(`Step ${si} hardcodes sample value "${pv}" instead of {{${pk}}} — replace it with {{${pk}}} (and use name_contains for dynamic product cards).`);
+          }
+        }
+      }
+    }
     if (validation.ok) {
       lastRejectErrors = [];
       break;
     }
 
     lastRejectErrors = validation.errors;
-    if (attempt === 0) {
-      opts.onLog?.("PROCEDURE_DISTILL_RETRY", { goal: trace.goal.slice(0, 80), errors: lastRejectErrors });
+    if (attempt < 2) {
+      opts.onLog?.("PROCEDURE_DISTILL_RETRY", { goal: trace.goal.slice(0, 80), attempt: attempt + 1, errors: lastRejectErrors });
       prompt =
         `${basePrompt}\n\nPREVIOUS DRAFT FAILED STRICT v2.2 VALIDATION:\n` +
         lastRejectErrors.map((e) => `- ${e}`).join("\n") +

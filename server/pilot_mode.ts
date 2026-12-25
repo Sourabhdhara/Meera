@@ -530,7 +530,7 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
         }
       }
 
-      if (uiaData.hwnd > 0 && uiaData.title && (!workingWinTitle || lastStepSwitchedWindow || (lastClickInfo?.wasTaskbar) || sharesMeaningfulToken(workingWinTitle, uiaData.title))) {
+      if (uiaData.hwnd > 0 && uiaData.title && (!workingWinTitle || lastStepSwitchedWindow || (lastClickInfo?.wasTaskbar) || sharesMeaningfulToken(workingWinTitle, uiaData.title) || sharesMeaningfulToken(goal, uiaData.title))) {
         workingWinTitle = uiaData.title;
       }
 
@@ -1006,7 +1006,13 @@ export async function runDesktopPilotLoop(opts: DesktopPilotOptions): Promise<De
           stopBatch = true;
         }
 
-        history.push(`Step ${stepsExecuted} (${plan.action} "${stepLabel}"): ${outcome}`);
+        const fullStepLabel = (targetUiaEl?.name || plan.label || plan.action).slice(0, 120);
+        const extraDetail = plan.action === "hotkey" && plan.text
+          ? ` keys="${plan.text}"`
+          : (plan.action === "type_text" || plan.action === "paste_text") && plan.text
+            ? ` text="${String(plan.text).slice(0, 80)}"`
+            : "";
+        history.push(`Step ${stepsExecuted} (${plan.action} "${fullStepLabel}"${extraDetail}): ${outcome}`);
         if (stopBatch) break;
       }
     }

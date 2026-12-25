@@ -715,6 +715,11 @@ export class BrowserEngine {
         if (target && !target.isClosed()) {
           await target.close();
           this.activePage = null;
+          const remaining = this.browser ? (await this.browser.pages().catch(() => [])).filter((p) => !p.isClosed()) : [];
+          if (remaining.length === 0 && !this.isAttachedExternal) {
+            this.shutdownSync();
+            return { ok: true, result: "Closed the last tab and shut down MEERA's browser window." };
+          }
           await this.pickValidPage(this.browser).catch(() => null);
         }
         return { ok: true, result: "Closed the active browser tab." };

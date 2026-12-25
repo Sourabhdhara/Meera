@@ -268,19 +268,19 @@ class MeeraLiveClient {
                 return await navigator.mediaDevices.getUserMedia({
                   audio: {
                     channelCount: 1,
-                    sampleRate: 16000,
                     echoCancellation: true,
                     noiseSuppression: true,
-                    autoGainControl: false
+                    autoGainControl: true
                   }
                 });
               } catch {
                 return await navigator.mediaDevices.getUserMedia({
-                  audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false }
+                  audio: true
                 });
               }
             } catch (e) {
               console.warn('[Meera Live] Mic not accessible, using silent link:', e);
+              this.sendDiag('mic_error', { err: e?.message || String(e) });
               return this.inputAudioCtx.createMediaStreamDestination().stream;
             }
           })();
@@ -293,6 +293,24 @@ class MeeraLiveClient {
           }
 
           this.micStream = stream;
+          try {
+            const track = stream.getAudioTracks()[0];
+            const micLabel = track?.label || 'unknown';
+            if (this._lastMicLabel && this._lastMicLabel !== micLabel) {
+              // New mic/headphone detected -> reset adaptive noise floor for clean re-calibration
+              this._noiseFloorRms = 0.006;
+            }
+            this._lastMicLabel = micLabel;
+            this.sendDiag('mic_active', {
+              label: micLabel,
+              enabled: Boolean(track?.enabled),
+              muted: Boolean(track?.muted),
+              readyState: track?.readyState || 'unknown',
+              settings: track?.getSettings ? track.getSettings() : undefined
+            });
+          } catch {}
+          this._micPeakSample = 0;
+          this._micDiagSentAt = Date.now();
           this.micSourceNode = this.inputAudioCtx.createMediaStreamSource(this.micStream);
           // 85Hz high-pass removes fan/desk rumble so quiet vowels stay crisp for ASR
           this.micFilterNode = this.inputAudioCtx.createBiquadFilter();
@@ -325,6 +343,12 @@ class MeeraLiveClient {
               sumSquares += inputData[i] * inputData[i];
             }
             const rms = Math.sqrt(sumSquares / inputData.length);
+            if (rms > (this._micPeakSample || 0)) this._micPeakSample = rms;
+            if (this._micDiagSentAt && Date.now() - this._micDiagSentAt >= 4000) {
+              const peak = Number((this._micPeakSample || 0).toFixed(4));
+              this.sendDiag('mic_level', { peakRms: peak, noiseFloor: Number((this._noiseFloorRms || 0).toFixed(4)) });
+              this._micDiagSentAt = 0;
+            }
 
             // Buffer startup speech captured while Gemini Live is still connecting so first words are never lost.
             if (this.currentState === 'connecting') {
@@ -399,13 +423,13 @@ class MeeraLiveClient {
               if (this._isOutputDucked) this.setOutputDucking(false);
             }
 
-            // While listening, gate out distant low-RMS room voices (autoGainControl=false keeps real distance dropoff)
-            // while preserving near-mic Hindi/English onset via a 2-frame pre-buffer.
+            // While listening, keep quiet lead/rear-jack mics audible (autoGainControl=true)
+            // while still gating dead-silent room floor.
             let frameToSend = inputData;
             let preFramesToSend = [];
             if (!isEchoProtected) {
-              const speechThreshold = Math.max(0.017, Math.min(0.038, this._noiseFloorRms * 3.0));
-              const strongOnsetThreshold = Math.max(0.026, speechThreshold * 1.45);
+              const speechThreshold = Math.max(0.008, Math.min(0.042, this._noiseFloorRms * 2.5));
+              const strongOnsetThreshold = Math.max(0.012, speechThreshold * 1.4);
               if (rms >= strongOnsetThreshold) {
                 this._speechAttackStreak = Math.min(3, this._speechAttackStreak + 2);
                 if (this._speechAttackStreak >= 3 || this._speechHoldFrames > 0) {
@@ -439,10 +463,10 @@ class MeeraLiveClient {
                 if (this._speechHoldFrames > 0) {
                   this._speechHoldFrames--;
                 } else {
-                  if (rms > 0.0005 && rms < 0.018) {
+                  if (rms > 0.0005 && rms < 0.028) {
                     this._noiseFloorRms = Math.max(
                       0.003,
-                      Math.min(0.013, this._noiseFloorRms * 0.94 + rms * 0.06)
+                      Math.min(0.018, this._noiseFloorRms * 0.94 + rms * 0.06)
                     );
                   }
                   frameToSend = new Float32Array(inputData.length);
